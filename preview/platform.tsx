@@ -1,6 +1,6 @@
 import { useContext, useEffect, useRef } from 'react';
 import type { CSSProperties, KeyboardEvent } from 'react';
-import { FocusTarget } from '../src/control-types';
+import { FocusTarget, useReturnTarget } from '../src/control-types';
 import type { ActionProps, GroupProps, InputProps, RangeProps } from '../src/control-types';
 export function Action({ children, label, className = '', onClick, disabled, selected, preferredFocus, onSecondary, secondaryLabel }: ActionProps) {
   const target = useContext(FocusTarget);
@@ -44,18 +44,20 @@ function navigate(event: KeyboardEvent<HTMLDivElement>) {
   next?.scrollIntoView?.({ block: 'nearest' });
 }
 export function Group({ children, className, onBack, flow = 'column', focusTarget }: GroupProps) {
-  const content = <div className={className} data-sp-flow={flow} onKeyDown={event => {
+  const ref = useRef<HTMLDivElement>(null);
+  const target = useReturnTarget(focusTarget, ref);
+  const content = <div ref={ref} className={className} data-sp-flow={flow} onKeyDown={event => {
     if (event.key === 'Escape' && onBack) { event.preventDefault(); event.stopPropagation(); onBack(); }
     else if (focusTarget !== undefined) navigate(event);
   }}>{children}</div>;
-  return focusTarget === undefined ? content : <FocusTarget.Provider value={focusTarget}>{content}</FocusTarget.Provider>;
+  return target === undefined ? content : <FocusTarget.Provider value={target}>{content}</FocusTarget.Provider>;
 }
 export function Input({ value, label, placeholder, secret, onChange, onSubmit }: InputProps) {
   return <div className="sp-input"><input aria-label={label} value={value} placeholder={placeholder} type={secret ? 'password' : 'text'} onChange={event => onChange(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') onSubmit?.(); }}/></div>;
 }
-export function Range({ value, max, step = 1, label, valueLabel, hideLabel, edgeLabels, disabled, onChange }: RangeProps) {
+export function Range({ value, max, step = 1, dpadStep = step, label, valueLabel, hideLabel, edgeLabels, disabled, onChange }: RangeProps) {
   return <label className={`sp-range${hideLabel ? ' sp-range-unlabelled' : ''}${disabled ? ' sp-range-disabled' : ''}`}><span className={`sp-range-caption${hideLabel ? ' sp-visually-hidden' : ''}`}><span>{label}</span>{valueLabel && <span aria-hidden="true">{valueLabel}</span>}</span><input type="range" aria-label={label} min={0} max={max} step={step} value={value} disabled={disabled} style={{ '--range-progress': `${value / Math.max(1, max) * 100}%` } as CSSProperties}
-    onKeyDown={event => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); event.stopPropagation(); onChange(Math.max(0, Math.min(max, value + (event.key === 'ArrowRight' ? step : -step)))); } }}
+    onKeyDown={event => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); event.stopPropagation(); onChange(Math.max(0, Math.min(max, value + (event.key === 'ArrowRight' ? dpadStep : -dpadStep)))); } }}
     onChange={event => onChange(Number(event.target.value))}/>{edgeLabels && <span className="sp-time-labels"><span>{edgeLabels[0]}</span><span>{edgeLabels[1]}</span></span>}</label>;
 }
 export function openExternal(url: string) { window.open(url, '_blank', 'noopener,noreferrer'); }

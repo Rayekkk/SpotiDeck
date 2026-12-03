@@ -3,6 +3,7 @@ dist/
 build/
 output/
 artifacts/
+*.zip
 __pycache__/
 *.pyc
 .env*

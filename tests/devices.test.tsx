@@ -13,17 +13,18 @@ it('confirms one click after stale device reads without resending the transfer',
   const original = baseline.playback!.device!;
   const phone: Device = { ...original, id: 'phone', name: 'Phone', active: false };
   let requested = false, confirmed = false;
-  client.snapshot = vi.fn(async () => requested ? {
+  const selecting = () => ({
     ...baseline, playback: confirmed ? { ...baseline.playback!, device: { ...phone, active: true } } : null,
     playbackPending: !confirmed, deviceSelection: { device: phone, pending: !confirmed, error: null },
-  } : baseline);
+  });
+  client.snapshot = vi.fn(async () => requested ? selecting() : baseline);
   let reads = 0;
   client.devices = vi.fn(async () => {
     reads++;
     if (requested && reads >= 4) confirmed = true;
     return [{ ...original, active: !confirmed }, { ...phone, active: confirmed }];
   });
-  client.command = vi.fn(async () => { requested = true; });
+  client.command = vi.fn(async () => { requested = true; return selecting(); });
   render(<App client={client}/>);
   await act(async () => {});
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Playback device' })); });

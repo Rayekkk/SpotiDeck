@@ -6,9 +6,9 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from backend.service import Service
-from backend.spotify import SpotifyError
-from backend.storage import Store
+from spotideck.service import Service
+from spotideck.spotify import SpotifyError
+from spotideck.storage import Store
 
 
 class DeviceSelectionTests(unittest.IsolatedAsyncioTestCase):
@@ -141,7 +141,7 @@ class DeviceSelectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.service.device_selection_status()['pending'])
 
     async def test_empty_session_selects_destination_without_starting_or_waiting_for_music(self):
-        from backend.service import playback
+        from spotideck.service import playback
         self.service.cache['playback'] = (time.monotonic() + 10, playback({'device': self.old}))
         await self.service.command('transfer', 'new')
         status = self.service.device_selection_status()
@@ -164,7 +164,7 @@ class DeviceSelectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.service.device_selection_status()['error'])
 
     async def test_actual_external_playback_replaces_idle_destination(self):
-        from backend.service import playback
+        from spotideck.service import playback
         self.service.cache['playback'] = (time.monotonic() + 10, playback({'device': self.old}))
         await self.service.command('transfer', 'new')
         self.spotify.request.return_value = None

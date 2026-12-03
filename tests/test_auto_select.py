@@ -6,9 +6,9 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from backend.service import Service
-from backend.spotify import SpotifyError
-from backend.storage import Store
+from spotideck.service import Service
+from spotideck.spotify import SpotifyError
+from spotideck.storage import Store
 
 
 class AutoSelectTests(unittest.IsolatedAsyncioTestCase):

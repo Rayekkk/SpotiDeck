@@ -1,0 +1,95 @@
+import { Action, Group } from '../platform';
+import { Icon } from '../icons';
+import { Cover, MenuRow } from '../components/media';
+import { DeferredRange } from '../components/DeferredRange';
+import { useClock } from '../state/hooks';
+import type { Run } from '../state/snapshot';
+import { common, player } from '../texts';
+import type { AudioState, Client, Playback } from '../types';
+import { SaveRow } from './ItemActions';
+
+const playbackPosition = (playback: Playback | null, now: number) => Math.min(playback?.track?.duration ?? 0,
+  Math.max(0, (playback?.progress ?? 0) + (playback?.playing ? Math.max(0, now - playback.updatedAt) : 0)));
+
+/** The track position, ticking each second while playing and visible; only the player redraws with it. */
+function useProgress(playback: Playback | null, visible: boolean) {
+  return playbackPosition(playback, useClock(visible && !!playback?.playing, playback));
+}
+
+export function Player({ playback, playbackPending, visible, canControl, command, audio, adjustMusic, adjustAudio }: {
+  playback: Playback | null; playbackPending: boolean; visible: boolean; canControl: boolean; command(name: string, value?: unknown): void;
+  audio: AudioState; adjustMusic(name: 'seek' | 'volume', value: number): Promise<void>; adjustAudio(action: 'other' | 'balance', value: number): Promise<void>;
+}) {
+  const progress = useProgress(playback, visible);
+  const track = playback?.track ?? null;
+  const canAdjustMusic = canControl && !!playback?.device && !playback.device.restricted;
+  const volumeSupported = canAdjustMusic && !!playback?.device?.supportsVolume;
+  // Balance changes only music playing on this handheld; elsewhere the device keeps its own volume slider.
+  const playsHere = playback?.source === 'soloist' || playback?.source === 'flatpak';
+  const balance = audio.mode === 'balance' && playsHere;
+  const seekDisabled = !canAdjustMusic || playback?.disallows.seeking;
+  return <section className="sp-player" aria-label={player.section}>
+    <div className="sp-track">
+      <Cover item={track}/>
+      <div>
+        <h1>{track?.title ?? (playbackPending ? player.gettingReady : player.nothingPlaying)}</h1>
+        <p className="sp-muted" role={!track && playbackPending ? 'status' : undefined}>
+          {track?.subtitle ?? (playbackPending ? player.connecting : player.chooseMusic)}
+        </p>
+      </div>
+    </div>
+    <DeferredRange key={`${playback?.device?.id}:${track?.uri ?? 'no-track'}`} value={progress} max={track?.duration ?? 1} step={1000} dpadStep={10000}
+      label={player.position} kind="time" disabled={!canAdjustMusic || !track || playback?.disallows.seeking} change={value => adjustMusic('seek', value)}/>
+    <Group flow="row" className="sp-transport">
+      <Action label={player.previous} className="sp-transport-button" onClick={() => command('previous')}
+        disabled={!canControl || playback?.disallows.skipping_prev}>
+        <Icon name="previous" size={24}/>
+      </Action>
+      <Action label={playback?.playing ? player.pause : player.play} className="sp-transport-button sp-play" preferredFocus
+        onClick={() => command(playback?.playing ? 'pause' : 'resume')}
+        disabled={!canControl || playback?.disallows[playback.playing ? 'pausing' : 'resuming']}>
+        <Icon name={playback?.playing ? 'pause' : 'play'} size={26}/>
+      </Action>
+      <Action label={player.next} className="sp-transport-button" onClick={() => command('next')}
+        disabled={!canControl || playback?.disallows.skipping_next}>
+        <Icon name="next" size={24}/>
+      </Action>
+    </Group>
+    {track?.kind === 'episode' && <Group flow="row" className="sp-podcast-skip">
+      <Action label={player.rewindLabel} className="sp-secondary" disabled={seekDisabled}
+        onClick={() => void adjustMusic('seek', Math.max(0, progress - 15000))}>{player.rewind}</Action>
+      <Action label={player.forwardLabel} className="sp-secondary" disabled={seekDisabled}
+        onClick={() => void adjustMusic('seek', Math.min(track.duration ?? progress + 15000, progress + 15000))}>{player.forward}</Action>
+    </Group>}
+    <div className="sp-volume" key={audio.mode}>
+      {balance
+        ? <DeferredRange key={`balance-${playback?.device?.id ?? 'none'}`} value={audio.balance} max={100} step={5} label={player.balance}
+          kind="balance" disabled={!audio.supported || !volumeSupported} change={value => adjustAudio('balance', value)}/>
+        : <>
+          <DeferredRange key={`music-${playback?.device?.id ?? 'none'}`} value={playback?.device?.volume ?? 50} max={100} step={5}
+            label={player.music} disabled={!volumeSupported} change={value => adjustMusic('volume', value)}/>
+          {audio.mode === 'separate' && <DeferredRange value={audio.otherVolume} max={100} step={5} label={player.other}
+            disabled={!audio.supported} change={value => adjustAudio('other', value)}/>}
+        </>}
+      {audio.error && <p className="sp-audio-message" role="status">{audio.error}</p>}
+      {!audio.supported && !audio.error && <p className="sp-audio-message">{player.otherUnavailable}</p>}
+      {audio.mode === 'balance' && !playsHere && <p className="sp-audio-message">{player.balanceHereOnly}</p>}
+      {balance && audio.supported && !volumeSupported && <p className="sp-audio-message">{player.balanceNeedsVolume}</p>}
+    </div>
+  </section>;
+}
+
+export function PlaybackOptions({ playback, canControl, command, client, run, busy }: {
+  playback: Playback | null; canControl: boolean; command(name: string, value?: unknown): void; client: Client; run: Run; busy: boolean;
+}) {
+  if (!playback?.track) return null;
+  const repeat = playback.repeat;
+  return <section className="sp-options">
+    <MenuRow label={player.shuffle} icon="shuffle" value={playback.shuffle ? common.on : common.off} selected={playback.shuffle}
+      onClick={() => command('shuffle', !playback.shuffle)} disabled={!canControl || playback.disallows.toggling_shuffle} preferredFocus/>
+    <MenuRow label={player.repeat} icon="repeat" value={repeat === 'off' ? common.off : repeat === 'track' ? player.repeatTrack : player.repeatAll}
+      selected={repeat !== 'off'} onClick={() => command('repeat', repeat === 'off' ? 'context' : repeat === 'context' ? 'track' : 'off')}
+      disabled={!canControl || playback.disallows[repeat === 'context' ? 'toggling_repeat_track' : 'toggling_repeat_context']}/>
+    <SaveRow client={client} item={playback.track} run={run} busy={busy}/>
+  </section>;
+}

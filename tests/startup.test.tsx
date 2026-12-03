@@ -77,7 +77,7 @@ describe('SpotiDeck startup', () => {
       .mockResolvedValue(state);
     render(<App client={client}/>);
     await act(async () => {});
-    expect(screen.getByRole('button', { name: 'Retry connection' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
     await advance(999);
     expect(client.snapshot).toHaveBeenCalledTimes(1);
     await advance(1);
@@ -177,7 +177,7 @@ describe('SpotiDeck startup', () => {
     expect(screen.getByRole('button', { name: 'Pause' })).toBeTruthy();
   });
 
-  it('honors a rate-limit RPC cooldown even when Retry is pressed', async () => {
+  it('counts down Try again during a rate-limit RPC cooldown, then reads again', async () => {
     vi.useFakeTimers();
     const client = previewClient();
     const state = await client.snapshot();
@@ -185,8 +185,12 @@ describe('SpotiDeck startup', () => {
       .mockResolvedValue(state);
     render(<App client={client}/>);
     await act(async () => {});
+    const retry = () => screen.getByRole('button', { name: /^Try again/ }) as HTMLButtonElement;
+    expect(retry().textContent).toBe('Try again in 30s');
+    expect(retry().disabled).toBe(true);
     await advance(29000);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry connection' })); });
+    expect(retry().textContent).toBe('Try again in 1s');
+    await act(async () => { fireEvent.click(retry()); });
     expect(client.snapshot).toHaveBeenCalledTimes(1);
     await advance(999);
     expect(client.snapshot).toHaveBeenCalledTimes(1);
@@ -201,7 +205,8 @@ describe('SpotiDeck startup', () => {
     const oldRead = deferred<Snapshot>();
     client.snapshot = vi.fn().mockResolvedValueOnce({ ...state, refreshing: true })
       .mockReturnValueOnce(oldRead.promise).mockResolvedValue(pending(state));
-    client.command = vi.fn().mockResolvedValue(undefined);
+    // The acknowledgement keeps the fast poll, whose pending answers must not erase it.
+    client.command = vi.fn(async () => ({ ...state, refreshing: true, playback: { ...state.playback!, playing: false, updatedAt: Date.now() } }));
     const view = render(<App client={client}/>);
     await act(async () => {});
     await advance(1000);
@@ -212,6 +217,7 @@ describe('SpotiDeck startup', () => {
     await act(async () => { oldRead.resolve({ ...state, playback: { ...state.playback!, track: tracks[1] } }); });
     expect(screen.queryByRole('heading', { name: 'Silver Horizon' })).toBeNull();
     await advance(2000);
+    expect(client.snapshot).toHaveBeenCalledTimes(4);
     expect((screen.getByRole('button', { name: 'Play' }) as HTMLButtonElement).disabled).toBe(false);
     expect(view.container.querySelector('.sp-time-labels')!.textContent).toBe(position);
   });

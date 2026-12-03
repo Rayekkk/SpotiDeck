@@ -11,18 +11,22 @@
   "type": "module",
   "private": true,
   "scripts": {
-    "build": "rollup -c",
-    "typecheck": "tsc --noEmit",
+    "build": "rollup -c && node scripts/check-build.mjs",
+    "watch": "rollup -c -w",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json",
+    "test:backend": "python -W error -m unittest discover -s tests -p \"test_*.py\"",
+    "test:frontend": "vitest run",
+    "package": "node scripts/package.mjs",
+    "check": "npm run typecheck && npm run test:backend && npm run test:frontend && npm run build && npm run package",
     "dev": "vite --host 127.0.0.1",
-    "build:preview": "vite build",
-    "test": "python -m unittest discover -s tests -p test_*.py",
-    "test:ui": "vitest run",
-    "package": "python scripts/package.py"
+    "build:preview": "vite build"
   },
   "devDependencies": {
     "@decky/api": "1.1.3",
-    "@decky/rollup": "1.0.2",
     "@decky/ui": "4.12.0",
+    "@rollup/plugin-commonjs": "^29.0.3",
+    "@rollup/plugin-node-resolve": "^16.0.3",
+    "@rollup/plugin-typescript": "^12.3.1",
     "@testing-library/react": "^16.3.0",
     "@testing-library/user-event": "^14.6.1",
     "@types/qrcode": "^1.5.6",
@@ -30,12 +34,45 @@
     "@types/react-dom": "^19.1.1",
     "@vitejs/plugin-react": "^4.7.0",
     "jsdom": "^26.1.0",
+    "magic-string": "^0.30.21",
     "qrcode": "^1.5.4",
     "react": "^19.1.1",
     "react-dom": "^19.1.1",
     "rollup": "^4.0.0",
+    "rollup-plugin-external-globals": "^0.13.0",
+    "tslib": "^2.9.1",
     "typescript": "^5.9.2",
-    "vite": "^6.4.0",
-    "vitest": "^3.2.4"
+    "vite": "^6.4.6",
+    "vitest": "^4.1.12"
+  },
+  "decky": {
+    "files": [
+      "main.py",
+      "spotideck",
+      "dk_fs.py",
+      "dk_net.py",
+      "dk_process.py",
+      "dk_rpc.py",
+      "dk_update.py",
+      "plugin.json",
+      "package.json",
+      "README.md",
+      "CHANGELOG.md",
+      "LICENSE",
+      "NOTICE",
+      "dist"
+    ],
+    "forbidden": [
+      "(^|/)account\\.json$",
+      "(^|/)soloist$",
+      "soloist_release",
+      "\\.tar\\.gz$",
+      "(^|/)preview(/|$)"
+    ],
+    "folder": "SpotiDeck",
+    "python": [
+      "3.14"
+    ],
+    "flags": []
   }
 }

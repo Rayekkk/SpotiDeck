@@ -4,8 +4,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from backend.process_owner import _identity, retire_orphan
-from backend.spotify import SpotifyError
+from spotideck.process_owner import _identity, retire_orphan
+from spotideck.spotify import SpotifyError
 
 
 class IdentityTests(unittest.TestCase):
@@ -17,7 +17,7 @@ class IdentityTests(unittest.TestCase):
                     b'--device-name', b'SpotiDeck', b'--ws', b'127.0.0.1:0']
             (proc / 'cmdline').write_bytes(b'\0'.join(args))
             (proc / 'status').write_text('PPid:\t1\nUid:\t1000\t1000\t1000\t1000\n')
-            with patch('backend.process_owner.os.readlink', return_value=str(binary.resolve())), \
+            with patch('spotideck.process_owner.os.readlink', return_value=str(binary.resolve())), \
                  patch.object(Path, 'stat', return_value=SimpleNamespace(st_uid=1000)):
                 self.assertEqual(_identity(proc, binary, session, 1000), 1)
                 self.assertIsNone(_identity(proc, binary, session / 'other', 1000))
@@ -29,14 +29,14 @@ class IdentityTests(unittest.TestCase):
 
 class RetirementTests(unittest.IsolatedAsyncioTestCase):
     async def run_retirement(self, parent, ready=True):
-        with patch('backend.process_owner.platform.system', return_value='Linux'), \
-             patch('backend.process_owner.os.pidfd_open', return_value=42, create=True) as opened, \
-             patch('backend.process_owner.os.geteuid', return_value=1000, create=True), \
-             patch('backend.process_owner._identity', return_value=parent), \
-             patch('backend.process_owner.signal.SIGKILL', 9, create=True), \
-             patch('backend.process_owner.signal.pidfd_send_signal', create=True) as sent, \
-             patch('backend.process_owner.select.select', return_value=([42] if ready else [], [], [])), \
-             patch('backend.process_owner.os.close') as closed:
+        with patch('spotideck.process_owner.platform.system', return_value='Linux'), \
+             patch('spotideck.process_owner.os.pidfd_open', return_value=42, create=True) as opened, \
+             patch('spotideck.process_owner.os.geteuid', return_value=1000, create=True), \
+             patch('spotideck.process_owner._identity', return_value=parent), \
+             patch('spotideck.process_owner.signal.SIGKILL', 9, create=True), \
+             patch('spotideck.process_owner.signal.pidfd_send_signal', create=True) as sent, \
+             patch('spotideck.process_owner.select.select', return_value=([42] if ready else [], [], [])), \
+             patch('spotideck.process_owner.os.close') as closed:
             try:
                 await retire_orphan(Path('/plugin/soloist'), Path('/plugin/session'), '1234')
             finally:
@@ -59,8 +59,8 @@ class RetirementTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.run_retirement(None), [])
 
     async def test_stale_pid_is_harmless(self):
-        with patch('backend.process_owner.platform.system', return_value='Linux'), \
-             patch('backend.process_owner.os.pidfd_open', side_effect=ProcessLookupError, create=True), \
-             patch('backend.process_owner.signal.pidfd_send_signal', create=True) as sent:
+        with patch('spotideck.process_owner.platform.system', return_value='Linux'), \
+             patch('spotideck.process_owner.os.pidfd_open', side_effect=ProcessLookupError, create=True), \
+             patch('spotideck.process_owner.signal.pidfd_send_signal', create=True) as sent:
             await retire_orphan(Path('/plugin/soloist'), Path('/plugin/session'), '1234')
             sent.assert_not_called()

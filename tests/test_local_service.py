@@ -6,10 +6,10 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from backend.local_state import LOCAL_DEVICE
-from backend.service import Service, playback
-from backend.spotify import SpotifyError
-from backend.storage import Store
+from spotideck.local_state import LOCAL_DEVICE
+from spotideck.service import Service, playback
+from spotideck.spotify import SpotifyError
+from spotideck.storage import Store
 
 ID = "a" * 22
 URI = "spotify:track:" + ID

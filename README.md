@@ -9,7 +9,7 @@
 **Your Spotify library and game audio balance in one Steam overlay.**
 Play your music, browse playlists and adjust the mix without leaving Gaming Mode.
 
-[Features](#features) · [Requirements](#requirements) · [Installation](#installation) · [Spotify setup](#spotify-setup) · [Usage](#usage) · [How it works](#how-it-works) · [Troubleshooting](#troubleshooting)
+[Features](#features) · [Requirements](#requirements) · [Installation](#installation) · [Spotify setup](#spotify-setup) · [Usage](#usage) · [Plugin updates](#plugin-updates) · [How it works](#how-it-works) · [Troubleshooting](#troubleshooting) · [Development](#development) · [License](#license) · [AI disclaimer](#ai-disclaimer)
 
 </div>
 
@@ -27,7 +27,7 @@ Play your music, browse playlists and adjust the mix without leaving Gaming Mode
 | **Playlist editing** | Create playlists, add tracks or episodes, remove unique items and move items in playlists you can edit |
 | **Playback options** | Shuffle, repeat and save the current track to Liked Songs |
 | **Sleep timer** | Pause after 1–240 minutes, including while QAM is closed |
-| **Phone sign-in** | A locally generated QR code connects a phone on the same network directly to the handheld |
+| **Paste from phone** | A locally generated QR code opens a page on the handheld where a phone on the same network pastes the Client ID and Soloist key |
 | **Playback devices** | Start and select the handheld on request; switch to another available Spotify Connect device when needed |
 | **Separate audio controls** | Adjust Spotify and all other handheld audio independently |
 | **Game / Spotify balance** | One slider with both sources at full volume in the centre; moving either way lowers only the opposite source |
@@ -51,32 +51,25 @@ Play your music, browse playlists and adjust the mix without leaving Gaming Mode
 | Local playback | **Soloist:** your own API key, Linux x86_64 or AArch64. **Spotify Flatpak:** `com.spotify.Client`, `busctl` and a signed-in desktop app |
 | Other audio / Balance | PipeWire with `pw-dump` and `pw-cli`; Balance also requires a Spotify device with remote volume control |
 
-The player and mixer have been exercised in the real Legion Go 2 QAM. The device owner
-confirmed A/B/D-pad navigation and audible game/Spotify balance during gameplay.
-
 ---
 
 ## Installation
 
 1. Install [Decky Loader](https://decky.xyz) if it is not already installed.
-2. Download **SpotiDeck-1.1.1.zip** from the [latest release](https://github.com/Rayekkk/SpotiDeck/releases/latest), or build it from source below.
-3. In Gaming Mode, open **Quick Access Menu → Decky → Settings → Developer**.
-4. Choose **Install Plugin from ZIP** and select the archive.
+2. Download **SpotiDeck-&lt;version&gt;.zip** from the [latest release](https://github.com/Rayekkk/SpotiDeck/releases/latest), or build it from source below.
+3. In Gaming Mode, open **Quick Access Menu → Decky → Settings**, turn on **Developer mode** under **General**, then open **Developer**.
+4. Choose **Install Plugin from ZIP File** and select the archive.
 5. Open the plugin and complete [Spotify setup](#spotify-setup).
 
-The package is `artifacts/SpotiDeck-1.1.1.zip`, containing one `SpotiDeck`
-folder. Open **SpotiDeck** in the Decky menu after installation.
-
-For an existing installation of the earlier alpha named Spotify, use the
-[development deployment helper](#development) to migrate its account settings and local
-player data. Installing the ZIP alongside the old plugin would leave two copies.
+The package contains one `SpotiDeck` folder. Open **SpotiDeck** in the Decky menu after
+installation.
 
 <details>
 <summary><b>Building from source</b></summary>
 
 <br>
 
-Requires Node.js 20+ and Python 3.10+. Clone the repository and build the plugin:
+Requires Node.js 22+. Clone the repository and build the plugin:
 
 ```bash
 git clone https://github.com/Rayekkk/SpotiDeck.git
@@ -86,12 +79,13 @@ npm run build
 npm run package
 ```
 
-Run **build before package**. Packaging uses the existing frontend build and creates the
-ZIP under `artifacts/`. Install that archive through Decky; a checkout containing
-`node_modules` is not an installation package.
+Run **build before package**. Packaging checks the existing frontend build and creates
+`artifacts/SpotiDeck-<version>.zip` with its `.sha256`. Install that archive through Decky;
+a checkout containing `node_modules` is not an installation package.
 
-The ZIP includes plugin source and dependency notices. Credentials, preview fixtures,
-Python caches and the Soloist executable are excluded.
+The ZIP contains the backend, the built panel with its source map, and the licences (and
+for `@decky/api` the source) of bundled dependencies under `third_party/`. Credentials,
+the browser preview, Python caches and the Soloist executable are excluded.
 
 </details>
 
@@ -135,38 +129,38 @@ playback; SpotiDeck can also control an existing Spotify Connect device.
 
 ### Connect your account
 
-1. Open the [Spotify developer dashboard](https://developer.spotify.com/dashboard) and choose **Create app** with Web API access.
-2. Add this exact redirect URI: `http://127.0.0.1:43891/callback`.
-3. Add the Spotify account you will use to the app's user allowlist if required.
-4. In the plugin, open **Connect Spotify**, or **More → Settings** if already connected.
-5. Paste the app's **Client ID**, select **Connect to Spotify**, and finish signing in through Spotify's browser page.
+In the plugin, open **Connect Spotify**, or **More → Settings** if already connected. Settings lists the same steps:
+
+1. **Create a Spotify app:** open the [Spotify developer dashboard](https://developer.spotify.com/dashboard), choose **Create app** and select Web API.
+   If you sign in with another Spotify account than the app's owner, add it under **User Management**.
+2. **Add the redirect URI:** add exactly `http://127.0.0.1:43891/callback` in the app's settings and save.
+   If Spotify shows "Invalid redirect URI", the address in your app does not match this one exactly.
+3. **Enter the Client ID:** type it, or choose **Paste from phone** (below).
+4. **Connect:** select **Connect to Spotify** and finish signing in on Spotify's page in the handheld's browser.
 
 No Client Secret is used. Your Spotify password is entered on Spotify's own sign-in page.
-With the default setup, complete sign-in in a browser on the handheld: the callback points
-to that device. A browser on another computer needs the SSH forwarding option below.
-After updating from an earlier alpha, reconnect once when Settings asks for updated
-permissions. Existing playback remains available while new library permissions are pending.
+The callback points to the handheld, so sign-in happens in its browser; a browser on
+another computer needs the SSH forwarding option below. Spotify ends a sign-in after six
+months; Settings then asks you to connect again. After updating from an earlier alpha,
+reconnect once when Settings asks for updated permissions.
 
-### Sign in by phone
+### Paste from phone
 
-1. Connect the phone and handheld to the same trusted Wi-Fi network.
-2. In **Settings**, choose phone sign-in. Add the exact HTTPS redirect shown there to
-   the redirect list of your Spotify developer app; retain the existing loopback redirect.
-3. Scan the QR code. The handheld uses its own local certificate, so the browser will
-   ask you to trust it on first use. The certificate fingerprint is available in Settings.
-4. Choose **Continue to Spotify** on the phone and approve access. Spotify returns directly
-   to the handheld; no external relay receives the authorization.
+Typing a 32-character Client ID or a Soloist key on the handheld is slow. Choose
+**Paste from phone** next to the Client ID or the player key and scan the QR code with a
+phone on the same Wi-Fi. The page links to the Spotify dashboard, copies the redirect URI
+and takes the Client ID, the Soloist key or both; select **Send** and Settings fills in by itself.
 
-The listener is open only during a five-minute sign-in attempt and closes on completion,
-cancellation or unload. Phone sign-in requires `openssl` on the handheld. If the handheld's
-LAN IP changes, update the HTTPS redirect shown in Settings. Account tokens stay on the
-handheld; QR generation is local. Phone sign-in does not replace the Client ID or Soloist key.
+The page is served by the handheld only on its private LAN address, for five minutes, and
+closes after one successful send, on **Cancel** and when SpotiDeck stops. It is plain HTTP,
+so the phone encrypts what you paste with a one-time key that only the QR code carries
+(after `#`, which a browser never sends). A Soloist key cannot be replaced while the player runs.
 
 ### Play on the handheld
 
 1. In **Settings → Listen on this handheld**, choose **Install player from Spotify**.
 2. Generate your personal key using [Spotify's Soloist authentication guide](https://developer.spotify.com/documentation/soloist/concepts/authentication).
-3. Paste it into **Player key**, choose **Save key**, then **Start player**.
+3. Paste it into **Player key** and choose **Save key** (or use **Paste from phone**), then **Start player**.
 4. Open the Spotify app on the same local network and select **SpotiDeck** once to pair the local player.
 5. On later sessions, use **Start player on this handheld** on the main page, or **Start player** in Settings. This starts and selects the local receiver; choose Play or a song when ready.
 
@@ -176,7 +170,8 @@ Soloist or transfer playback from your phone. The regular Play button controls t
 currently selected Spotify device. Once started, local playback continues when QAM closes.
 
 The executable is downloaded separately from Spotify's servers. It is not included in
-the plugin ZIP. Your Soloist key stays in the handheld's private settings.
+the plugin ZIP. Your Soloist key is saved in the handheld's private settings; while the
+player runs it is also on Soloist's command line (see [How it works](#how-it-works)).
 
 <details>
 <summary><b>Optional sign-in from a Windows browser</b></summary>
@@ -194,7 +189,7 @@ Start **Connect to Spotify** in the installed plugin and open its newly generate
 Spotify authorization URL in the Windows browser. Keep the tunnel open until the plugin
 confirms the connection. Each sign-in attempt expires after five minutes.
 
-The local UI mockup does not configure the handheld or complete its sign-in flow.
+The browser preview (`npm run dev`) does not configure the handheld or complete its sign-in flow.
 
 </details>
 
@@ -266,7 +261,7 @@ compares its installed version with the latest stable release in this repository
 If a newer version has a verified installation ZIP, choose **Download VERSION**.
 
 The ZIP is saved to the handheld user's Downloads folder; the panel shows its full path.
-Install it through **Decky Settings → Developer → Install Plugin from ZIP**. Checking and
+Install it through **Decky Settings → Developer → Install Plugin from ZIP File**. Checking and
 downloading do not restart playback or replace the running plugin automatically.
 
 Release downloads verify GitHub's SHA-256 digest, size, plugin identity and version before
@@ -303,14 +298,17 @@ contains no music, a remote choice shows **Selected · Choose a song to play**; 
 explicit playback action targets that device without starting music merely to select it.
 
 Other-audio adjustments leave the system output volume, microphones and Spotify streams
-alone. New playback streams are picked up about once per second while attenuation is
-active. Normal application volumes are not saved at the reduced level, so a game closed
+alone. New playback streams are lowered within a fraction of a second while attenuation
+is active. Streams of virtual outputs such as DeckyEQ are left alone, because Spotify plays
+through them too. Normal application volumes are not saved at the reduced level, so a game closed
 while muted is not permanently remembered as muted by the plugin.
 
 Tokens, the Soloist key and settings live outside the plugin's code directory, with
 private file permissions and atomic saves. Signing out clears account credentials and
-local-player pairing and stops local playback; the music cache may remain. Soloist's
-startup arguments contain its key, so raw process listings should not be shared publicly.
+local-player pairing and stops local playback; the music cache may remain. SpotiDeck hands
+the Soloist key to Soloist on its standard input (`soloist setup-api-key`), so the key does
+not appear in process listings such as `ps`. Only a Soloist build older than 1.4, which
+cannot read it that way, gets the key as a startup argument.
 
 ---
 
@@ -381,53 +379,24 @@ downloads, lyrics, quality selection and the Spotify Home feed are not implement
 
 ## Development
 
+Requires Node.js 22+ and Python 3.14.
+
 ```bash
 npm ci
+npm run check          # everything below in order
 npm run typecheck
-npm run test:ui
-npm test
-npm run build
-npm run package
+npm run test:backend   # Python unittest, warnings as errors
+npm run test:frontend  # Vitest panel tests
+npm run build          # rollup, then scripts/check-build.mjs
+npm run package        # artifacts/SpotiDeck-<version>.zip and .sha256
 ```
 
 The backend suite uses isolated settings and mocked service/audio calls. Frontend tests
-exercise navigation, pending requests, playback state and both volume modes. Live QAM
-checks on the Legion Go 2 cover sign-in, library reads, transport, seeking and the balance
-curve.
-
-<details>
-<summary><b>Interactive UI preview</b></summary>
-
-<br>
+exercise navigation, pending requests, playback state and both volume modes.
 
 Run `npm run dev` and open [the local preview](http://127.0.0.1:5173/). It renders the same
-App component in an interactive Legion Go 2 mockup with a 16:10 screen. Use **Cały Legion**
-or **Ekran 16:10** to change the view, and the mock controls or keyboard to navigate.
-
-The preview uses fictional music and simulated playback. It does not play audio or
-connect to your Spotify account. See [preview asset notes](preview/ASSETS.md).
-
-</details>
-
-<details>
-<summary><b>Development deployment over SSH</b></summary>
-
-<br>
-
-The [deployment helper](scripts/deploy_live.py) targets the verified Legion Go 2 model
-83N0 and its standard Decky layout. It requires Paramiko, the rebuilt ZIP and a verified
-SSH host key:
-
-```bash
-python scripts/deploy_live.py --host HANDHELD_HOST
-```
-
-It stages outside Decky's plugin directory, stops the loader and its remaining workers,
-installs atomically, and checks the live non-root backend. The previous plugin is retained
-for rollback. When upgrading the earlier Spotify alpha, it also migrates the private
-settings and player data to SpotiDeck, preserving sign-in, pairing and volume preferences.
-
-</details>
+App component in a QAM-sized frame with fictional music and simulated playback. It does
+not play audio or connect to your Spotify account.
 
 ---
 
@@ -450,8 +419,30 @@ Spotify's terms.
 
 ---
 
-<div align="left">
+## AI disclaimer
 
-*Vibe coded with AI assistance 🤖*
+This project was built with substantial help from AI coding assistants. Most of the code,
+tests and documentation were written by AI agents (first OpenAI Codex, later Anthropic's
+Claude Code) working under my direction: I defined what each feature should do, made the
+design and safety decisions, reviewed the results and chose what was released.
 
-</div>
+The AI was used to:
+
+- write the Python backend, the Spotify Web API, Soloist and PipeWire integration and the
+  Decky panel;
+- build the automated test suites (about 425 tests; the backend's run on Linux and Windows);
+- audit the code for bugs, security issues and wasted work, with every finding checked by
+  independent review passes and, where possible, reproduced before it was fixed;
+- research Spotify's Web API, Soloist and the Spotify Flatpak app, and write this
+  documentation.
+
+Nothing here is untested AI output. I tested the plugin on my Legion Go 2 in the real QAM:
+sign-in, library reads, transport and seeking, A/B/D-pad navigation, and the game/Spotify
+balance by ear during gameplay. Features were held back until they behaved correctly on the
+real device, and two rules were kept as hard requirements: account tokens and keys stay in
+private files and never reach logs or the panel, and the player never starts or takes over
+playback unless you ask.
+
+Even so, this plugin controls your Spotify account and playback and changes the volume of
+other audio on your console. It is provided as is, without warranty (see
+[License](#license)); use it at your own risk.

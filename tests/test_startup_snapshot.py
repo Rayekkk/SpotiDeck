@@ -7,9 +7,9 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from backend.service import Service, playback
-from backend.spotify import SpotifyError
-from backend.storage import Store
+from spotideck.service import Service, playback
+from spotideck.spotify import SpotifyError
+from spotideck.storage import Store
 
 
 def remote_playback(title="Current track", playing=True):
@@ -26,7 +26,7 @@ class StartupSnapshotTests(unittest.IsolatedAsyncioTestCase):
         self.store.update(client_id="a" * 32, refresh_token="private-refresh",
                           soloist_key="private-player-key")
         self.now = 1000.0
-        self.clock = patch("backend.service.time", SimpleNamespace(monotonic=lambda: self.now, time=time.time))
+        self.clock = patch("spotideck.service.time", SimpleNamespace(monotonic=lambda: self.now, time=time.time))
         self.clock.start()
         self.spotify = SimpleNamespace(store=self.store, connected=True, pending=None, auth_error=None,
                                        epoch=0, backoff_until=0, request=AsyncMock(side_effect=self.request))
@@ -228,28 +228,16 @@ class StartupSnapshotTests(unittest.IsolatedAsyncioTestCase):
         await self.until(lambda: not self.service._quick_tasks)
         self.assertIsNotNone((await self.service.quick_snapshot())["playback"])
 
-    async def test_balance_restoration_does_not_hide_ready_playback_or_duplicate_writes(self):
+    async def test_balance_never_writes_the_volume_of_remote_playback(self):
         self.store.update(audio_mode="balance", audio_balance=50)
-        volume_gate = asyncio.Event()
-
-        async def delayed_balance(method, path, *args):
-            if method == "PUT":
-                await volume_gate.wait()
-            return await self.request(method, path, *args)
-
-        self.spotify.request.side_effect = delayed_balance
         await self.service.quick_snapshot()
-        await self.until(lambda: self.calls("PUT", "/me/player/volume") == 1)
-        for _ in range(10):
-            result = await asyncio.wait_for(self.service.quick_snapshot(), 0.1)
+        await self.until(lambda: not self.service._quick_tasks)
+        result = await self.service.quick_snapshot()
         self.assertEqual(result["playback"]["device"]["id"], "handheld")
         self.assertFalse(result["playbackPending"])
-        self.assertTrue(result["refreshing"])
-        self.assertEqual(self.calls("PUT", "/me/player/volume"), 1)
-        self.mixer.set_volume.assert_not_awaited()
-        volume_gate.set()
-        await self.until(lambda: self.service.balance_target == (0, "handheld"))
-        self.mixer.set_volume.assert_awaited_once_with(100)
+        self.assertEqual(self.calls("PUT", "/me/player/volume"), 0)
+        self.mixer.set_volume.assert_not_awaited()  # the other apps already play at full volume
+        self.assertEqual(self.service.balance_target, (0, None))
 
     async def test_old_account_read_cannot_replace_new_account_status(self):
         old_gate = asyncio.Event()

@@ -22,7 +22,7 @@ class DeckyImportTests(unittest.TestCase):
             temporary = Path(sys.argv[2])
             assert Path.cwd() != plugin_path.parent
             assert str(plugin_path.parent) not in sys.path
-            assert "backend" not in sys.modules
+            assert "spotideck" not in sys.modules
             # Match Decky's only plugin-specific path and its injected module.
             sys.path.append(str(plugin_path.parent / "py_modules"))
             sys.modules["decky"] = types.SimpleNamespace(
@@ -38,11 +38,11 @@ class DeckyImportTests(unittest.TestCase):
                 plugin = module.Plugin()
                 try:
                     await plugin._main()
-                    result = await plugin.dispatch("snapshot", {})
+                    result = await plugin.get_state()
                     assert result["ok"], result
-                    assert result["data"]["connected"] is False
-                    assert result["data"]["playback"] is None
-                    assert result["data"]["player"]["installed"] is False
+                    assert result["state"]["connected"] is False
+                    assert result["state"]["playback"] is None
+                    assert result["state"]["player"]["installed"] is False
                 finally:
                     await plugin._unload()
 

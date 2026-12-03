@@ -34,7 +34,7 @@ export const episodes: Media[] = ['Music Behind the Game', 'The Art of Explorati
 export function previewClient(connected = true): Client {
   const devices: Device[] = [{ id: 'decky', name: 'SpotiDeck', type: 'Computer', active: true, restricted: false, volume: 55, supportsVolume: true }, { id: 'speakers', name: 'Living room', type: 'Speaker', active: false, restricted: false, volume: 35, supportsVolume: true }];
   const state: Snapshot = { connected, connecting: false, clientId: '', authError: null, playbackError: null, profile: { name: 'Rayek', image: null },
-    playback: connected ? { track: tracks[0], playing: true, progress: 86000, shuffle: false, repeat: 'off', device: devices[0], disallows: {}, updatedAt: Date.now() } : null,
+    playback: connected ? { track: tracks[0], playing: true, progress: 86000, shuffle: false, repeat: 'off', device: devices[0], disallows: {}, updatedAt: Date.now(), source: 'soloist' } : null,
     player: { installed: true, running: connected, hasKey: true, error: null, supported: true },
     audio: { mode: 'separate', otherVolume: 100, balance: 50, supported: true, otherStreams: 1, error: null },
     pins: [], searchHistory: [], sleepTimer: { active: false, endsAt: null, remaining: 0, error: null } };
@@ -50,30 +50,30 @@ export function previewClient(connected = true): Client {
     async snapshot() { if (state.sleepTimer?.active && state.sleepTimer.endsAt) { state.sleepTimer.remaining = Math.max(0, Math.ceil((state.sleepTimer.endsAt - Date.now()) / 1000)); if (!state.sleepTimer.remaining) { state.sleepTimer.active = false; if (state.playback) state.playback.playing = false; } } return copy(state); },
     async library(kind, offset = 0) { const items = kind === 'pinned' ? pins : kind === 'liked' || kind === 'recent' || kind === 'top_tracks' ? tracks.map((item, position) => ({ ...item, position })) : kind === 'albums' ? albums : kind === 'artists' || kind === 'top_artists' ? artists : kind === 'shows' ? shows : kind === 'episodes' ? episodes : owned; return copy({ items: items.slice(Number(offset)), total: items.length, next: null }); },
     async search(query, kind) { state.searchHistory = [query, ...(state.searchHistory ?? []).filter(value => value !== query)].slice(0, 8); const items = kind === 'track' ? tracks : kind === 'artist' ? artists : kind === 'show' ? shows : kind === 'episode' ? episodes : kind === 'album' ? albums : owned; return copy({ items: items.filter(p => `${p.title} ${p.subtitle}`.toLowerCase().includes(query.toLowerCase())), next: null, total: null }); },
-    async tracks(item, offset = 0) { const items = item.kind === 'artist' ? albums.slice(0, 3) : item.kind === 'show' ? episodes : item.kind === 'playlist' ? content.get(item.id) ?? tracks : tracks; return copy({ items: items.map((track, position) => ({ ...track, position, ...(item.kind === 'playlist' || item.kind === 'album' ? { contextUri: item.uri } : {}) })).slice(Number(offset)), next: null, total: items.length, contextUri: item.uri, editable: item.kind === 'playlist', snapshotId: String(revision) }); },
+    async tracks(item, offset = 0) { if (item.kind === 'playlist' && item.editable === false) return { items: [], next: null, total: null, contextUri: item.uri, editable: false, restricted: true }; const items = item.kind === 'artist' ? albums.slice(0, 3) : item.kind === 'show' ? episodes : item.kind === 'playlist' ? content.get(item.id) ?? tracks : tracks; return copy({ items: items.map((track, position) => ({ ...track, position, ...(item.kind === 'playlist' || item.kind === 'album' ? { contextUri: item.uri } : {}) })).slice(Number(offset)), next: null, total: items.length, contextUri: item.uri, editable: item.kind === 'playlist', snapshotId: String(revision) }); },
     async libraryState(uris) { return { states: Object.fromEntries(uris.map(uri => [uri, saved.has(uri)])) }; },
-    async pin(action, value) { const index = pins.findIndex(item => item.uri === value.uri); if (action === 'remove' && index >= 0) pins.splice(index, 1); if (action === 'add' && index < 0) pins.push(copy(value)); state.pins = pins.map(item => item.uri); return copy(pins); },
+    async pin(action, value) { const index = pins.findIndex(item => item.uri === value.uri); if (action === 'remove' && index >= 0) pins.splice(index, 1); if (action === 'add' && index < 0) pins.push(copy(value)); state.pins = pins.map(item => item.uri); return copy(state); },
     async playlist(action, value) {
-      if (action === 'create') { const item: Media = { id: id(owned.length + 500), uri: `spotify:playlist:${id(owned.length + 500)}`, kind: 'playlist', title: value.name!, subtitle: value.description ?? '', image: null, editable: true }; owned.push(item); content.set(item.id, []); return { item: copy(item) }; }
+      if (action === 'create') { const item: Media = { id: id(owned.length + 500), uri: `spotify:playlist:${id(owned.length + 500)}`, kind: 'playlist', title: value.name!, subtitle: value.description ?? '', image: null, editable: true }; owned.push(item); content.set(item.id, []); return copy(state); }
       const items = content.get(value.id!) ?? [];
       if (action === 'add') for (const uri of value.uris ?? []) { const item = [...tracks, ...episodes].find(track => track.uri === uri); if (item) items.push(copy(item)); }
       if (action === 'remove') items.splice(value.position!, 1);
       if (action === 'reorder') { const [item] = items.splice(value.position!, 1); const target = value.insertBefore! > value.position! ? value.insertBefore! - 1 : value.insertBefore!; if (item) items.splice(target, 0, item); }
-      content.set(value.id!, items); return { snapshotId: String(++revision) };
+      content.set(value.id!, items); ++revision; return copy(state);
     },
-    async timer(minutes) { state.sleepTimer = { active: minutes > 0, endsAt: minutes ? Date.now() + minutes * 60000 : null, remaining: minutes * 60, error: null }; return copy(state.sleepTimer); },
-    async preferences() { state.searchHistory = []; },
-    async updatesCheck() { return { success: true, current_version: '1.1.1', update_available: false, download_available: false, no_release: true }; },
-    async updatesDownload() { return { success: false, error: 'Downloads are available in the installed Decky plugin.' }; },
+    async timer(minutes) { state.sleepTimer = { active: minutes > 0, endsAt: minutes ? Date.now() + minutes * 60000 : null, remaining: minutes * 60, error: null }; return copy(state); },
+    async preferences() { state.searchHistory = []; return copy(state); },
+    async updatesCheck() { return { ok: true, current_version: '1.1.1', update_available: false, download_available: false, no_release: true }; },
+    async updatesDownload() { return { ok: false, error: 'Downloads are available in the installed Decky plugin.' }; },
     async devices() { return copy(devices); }, async queue() { return copy(queue); },
     async command(command, value) {
       const p = state.playback;
-      if (!p) return;
+      if (!p) return copy(state);
       if (p.playing) p.progress = Math.min(p.track?.duration ?? 0, p.progress + Date.now() - p.updatedAt);
       if (command === 'pause') p.playing = false;
       if (command === 'resume') p.playing = true;
       if (command === 'next' || command === 'previous') { const current = tracks.findIndex(t => t.uri === p.track?.uri); p.track = tracks[(current + (command === 'next' ? 1 : tracks.length - 1)) % tracks.length]; p.progress = 0; }
-      if (command === 'play') { const request = value as { uri: string; contextUri?: string; position?: number; source?: string; positionMs?: number }; p.track = [...tracks, ...episodes].find(t => t.uri === request.uri) ?? tracks[0]; p.playing = true; p.progress = request.positionMs ?? 0; if (request.contextUri || request.source === 'liked') { const list = request.contextUri?.startsWith('spotify:playlist:') ? content.get(request.contextUri.split(':')[2]) ?? tracks : tracks; queue = list.slice((request.position ?? 0) + 1); } }
+      if (command === 'play') { const request = value as { uri: string; contextUri?: string; position?: number; source?: string; positionMs?: number }; p.contextUri = request.contextUri ?? (request.uri.startsWith('spotify:playlist:') || request.uri.startsWith('spotify:album:') ? request.uri : null); p.track = [...tracks, ...episodes].find(t => t.uri === request.uri) ?? tracks[0]; p.playing = true; p.progress = request.positionMs ?? 0; if (request.contextUri || request.source === 'liked') { const list = request.contextUri?.startsWith('spotify:playlist:') ? content.get(request.contextUri.split(':')[2]) ?? tracks : tracks; queue = list.slice((request.position ?? 0) + 1); } }
       if (command === 'save') saved.add(String(value));
       if (command === 'unsave') saved.delete(String(value));
       if (command === 'seek') p.progress = value as number;
@@ -81,22 +81,29 @@ export function previewClient(connected = true): Client {
       if (command === 'shuffle') p.shuffle = value as boolean;
       if (command === 'repeat') p.repeat = value as 'off' | 'context' | 'track';
       if (command === 'queue') { const track = [...tracks, ...episodes].find(t => t.uri === value); if (track) queue.push(track); }
-      if (command === 'transfer') { devices.forEach(d => d.active = d.id === value); p.device = devices.find(d => d.active) ?? null; p.playing = false; }
+      if (command === 'transfer') { devices.forEach(d => d.active = d.id === value); p.device = devices.find(d => d.active) ?? null; p.playing = false; p.source = value === 'decky' ? 'soloist' : undefined; }
       p.updatedAt = Date.now();
+      return copy(state);
     },
     async connect() { throw new Error('This is a visual preview. Connect your account in the installed Decky plugin.'); },
-    async cancelConnect() { state.connecting = false; },
-    async disconnect() { state.connected = false; state.playback = null; },
-    async player(action, value) { if (action === 'engine') state.player.engine = value === 'flatpak' ? 'flatpak' : 'soloist'; if (action === 'install') state.player.installed = true; if (action === 'key') state.player.hasKey = true; if (action === 'start' || action === 'open') state.player.running = true; if (action === 'stop') state.player.running = false; },
+    async cancelConnect() { state.connecting = false; return copy(state); },
+    // As long as a real address, so the preview shows the real QR density; it leads nowhere.
+    async pasteStart() { state.pasting = { expiresAt: Date.now() + 300000 }; return { paste: { url: `http://192.168.100.200:65535/${'pT4_'.repeat(11).slice(0, 43)}#${'Ab0-'.repeat(48)}`, expiresAt: state.pasting.expiresAt }, state: copy(state) }; },
+    async pasteCancel() { state.pasting = null; return copy(state); },
+    async disconnect() { state.connected = false; state.playback = null; return copy(state); },
+    async player(action, value) { if (action === 'update') state.player.buildExpiring = state.player.buildExpired = false; if (action === 'engine') state.player.engine = value === 'flatpak' ? 'flatpak' : 'soloist'; if (action === 'install') state.player.installed = true; if (action === 'key') state.player.hasKey = true; if (action === 'start' || action === 'open') state.player.running = true; if (action === 'stop') state.player.running = false; return copy(state); },
     async audio(action, value) {
       if (action === 'mode') state.audio.mode = value as 'separate' | 'balance';
       if (action === 'other') state.audio.otherVolume = Number(value);
       if (action === 'balance') state.audio.balance = Number(value);
       if (action === 'balance' || (action === 'mode' && value === 'balance')) {
-        const volumes = balanceVolumes(state.audio.balance);
+        // Like the backend: balance changes only music playing on this handheld.
+        const here = state.playback?.source === 'soloist';
+        const volumes = balanceVolumes(here ? state.audio.balance : 50);
         state.audio.otherVolume = volumes.other;
-        if (state.playback?.device) state.playback.device.volume = volumes.spotify;
+        if (here && state.playback?.device) state.playback.device.volume = volumes.spotify;
       }
+      return copy(state);
     },
   };
 }

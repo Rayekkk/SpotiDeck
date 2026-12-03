@@ -7,8 +7,8 @@ import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from backend.soloist import LocalSocket, MAX_MESSAGE, SocketError, SoloistClient, WS_GUID, command_messages
-from backend.spotify import SpotifyError
+from spotideck.soloist import LocalSocket, MAX_MESSAGE, SocketError, SoloistClient, WS_GUID, command_messages
+from spotideck.spotify import SpotifyError
 
 
 URI = "spotify:track:" + "a" * 22
@@ -105,15 +105,30 @@ class StateTests(unittest.TestCase):
         return client
 
     def test_pause_event_freezes_progress_even_before_position_sync(self):
-        with patch("backend.soloist.time.time", return_value=1000):
+        with patch("spotideck.soloist.time.time", return_value=1000):
             client = self.client()
-        with patch("backend.soloist.time.time", return_value=1002):
+        with patch("spotideck.soloist.time.time", return_value=1002):
             client.event({"type": "playback_changed", "status": "paused"})
-        with patch("backend.soloist.time.time", return_value=1020):
+        with patch("spotideck.soloist.time.time", return_value=1020):
             state = client.snapshot()
         self.assertEqual(state["position"]["position_ms"], 3000)
         self.assertEqual(state["position"]["speed"], 0)
         self.assertEqual(state["status"], "paused")
+
+    def test_confirmed_seek_shows_at_once_and_keeps_playing_or_paused(self):
+        with patch("spotideck.soloist.time.time", return_value=1000):
+            client = self.client()
+            revision = client.revision
+            client.accept_seek(60000)
+        with patch("spotideck.soloist.time.time", return_value=1002):
+            state = client.snapshot()
+        self.assertEqual(state["position"]["position_ms"], 62000)  # still playing from the new position
+        self.assertGreater(client.revision, revision)
+        with patch("spotideck.soloist.time.time", return_value=1003):
+            client.event({"type": "playback_changed", "status": "paused"})
+            client.accept_seek(1000)
+        with patch("spotideck.soloist.time.time", return_value=1010):
+            self.assertEqual(client.snapshot()["position"]["position_ms"], 1000)
 
     def test_ack_does_not_advance_revision_or_confirm_playback(self):
         client = self.client()
@@ -153,10 +168,10 @@ class StateTests(unittest.TestCase):
         self.assertLess(client.snapshot()["position"]["position_ms"], 10)
 
     def test_first_snapshot_after_suspend_invalidates_old_state_immediately(self):
-        with patch("backend.soloist.time.time", return_value=1000):
+        with patch("spotideck.soloist.time.time", return_value=1000):
             client = self.client()
         client.socket = type("Socket", (), {"writer": Writer()})()
-        with patch("backend.soloist.time.time", return_value=1060):
+        with patch("spotideck.soloist.time.time", return_value=1060):
             self.assertIsNone(client.snapshot())
         self.assertFalse(client.active)
         self.assertFalse(client.connected)
@@ -309,9 +324,9 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         socket = type("Socket", (), {"send": AsyncMock(), "close": AsyncMock()})()
         client = SoloistClient(lambda: None, lambda: True)
         client.socket = socket
-        with patch("backend.soloist.time.time", side_effect=[1000, 1060]), \
-                patch("backend.soloist.time.monotonic", side_effect=[1000, 1010]), \
-                patch("backend.soloist.asyncio.sleep", new_callable=AsyncMock):
+        with patch("spotideck.soloist.time.time", side_effect=[1000, 1060]), \
+                patch("spotideck.soloist.time.monotonic", side_effect=[1000, 1010]), \
+                patch("spotideck.soloist.asyncio.sleep", new_callable=AsyncMock):
             await client._health_loop(socket)
         socket.close.assert_awaited_once()
         socket.send.assert_not_awaited()
@@ -322,7 +337,7 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         client.socket = socket
         client.logged_in = True
         client.last_event = 0
-        with patch("backend.soloist.asyncio.sleep", new_callable=AsyncMock):
+        with patch("spotideck.soloist.asyncio.sleep", new_callable=AsyncMock):
             await client._health_loop(socket)
         socket.close.assert_awaited_once()
         self.assertEqual([call.args[0]["command"] for call in socket.send.await_args_list], ["get_auth_state", "get_state"])
@@ -331,7 +346,7 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         socket = type("Socket", (), {"send": AsyncMock(side_effect=OSError()), "close": AsyncMock()})()
         client = SoloistClient(lambda: None, lambda: True)
         client.socket = socket
-        with patch("backend.soloist.asyncio.sleep", new_callable=AsyncMock):
+        with patch("spotideck.soloist.asyncio.sleep", new_callable=AsyncMock):
             await client._health(socket)
         socket.close.assert_awaited_once()
 

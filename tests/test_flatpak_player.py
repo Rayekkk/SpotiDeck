@@ -2,15 +2,16 @@ import asyncio
 import copy
 import tempfile
 import time
+import types
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
-from backend.flatpak_player import FlatpakPlayer, convert_state, desktop_audio, display_environment, track_uri, unpack
-from backend.local_state import local_playback
-from backend.player_router import Player
-from backend.spotify import SpotifyError
-from backend.storage import Store
+from spotideck.flatpak_player import APP, FlatpakPlayer, convert_state, running_instance, desktop_audio, display_environment, track_uri, unpack
+from spotideck.local_state import local_playback
+from spotideck.player_router import Player
+from spotideck.spotify import SpotifyError
+from spotideck.storage import Store
 
 URI = 'spotify:track:' + 'a' * 22
 PROPS = {'PlaybackStatus': 'Playing', 'CanControl': True, 'CanPlay': True, 'CanPause': True,
@@ -191,6 +192,76 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
         await self.player.activate_local()
         self.player.api.request.assert_awaited_once_with('PUT', '/me/player', {}, {'device_ids': ['handheld'], 'play': False})
         self.player._bus.assert_not_awaited()
+
+
+class InstanceTests(unittest.TestCase):
+    def make(self, root, name, app=APP, pid='41', comm='bwrap'):
+        folder = Path(root, 'run', '.flatpak', name)
+        folder.mkdir(parents=True)
+        (folder / 'info').write_text(f'[Application]\nname={app}\nruntime=x\n\n[Instance]\ninstance-id={name}\n')
+        (folder / 'pid').write_text(pid)
+        proc = Path(root, 'proc', pid)
+        proc.mkdir(parents=True, exist_ok=True)
+        (proc / 'comm').write_text(comm + '\n')
+
+    def test_running_spotify_instance_is_found_like_flatpak_ps(self):
+        with tempfile.TemporaryDirectory() as root:
+            proc = Path(root, 'proc')
+            self.assertIsNone(running_instance(Path(root, 'run'), proc))
+            self.make(root, '111', app='org.other.App', pid='40')
+            self.make(root, '222', pid='41', comm='bash')  # stale folder, its pid now belongs to something else
+            (Path(root, 'run', '.flatpak', '333')).mkdir()  # no info yet
+            Path(root, 'run', '.flatpak', APP).mkdir()  # per-app folder, not an instance
+            self.assertIsNone(running_instance(Path(root, 'run'), proc))
+            self.make(root, '444', pid='42')
+            self.assertEqual(running_instance(Path(root, 'run'), proc), '444')
+
+
+class RefreshTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.player = FlatpakPlayer(Store(self.temp.name))
+        self.player._bus_owner = AsyncMock(return_value=':1.55')
+        self.player._verify_owner = AsyncMock()
+        self.player._bus = AsyncMock(return_value=[copy.deepcopy(PROPS)])
+        self.player._run = AsyncMock()
+        self.graph = types.SimpleNamespace(alive=True, snapshot=lambda: [], close=Mock())
+        self.open = patch('spotideck.flatpak_player.GraphMonitor.open', AsyncMock(return_value=self.graph))
+        self.open.start()
+        self.instance = patch('spotideck.flatpak_player.running_instance', return_value='123')
+        self.instance.start()
+
+    async def asyncTearDown(self):
+        patch.stopall()
+        self.temp.cleanup()
+
+    async def test_refresh_starts_no_process_and_checks_the_bus_owner_only_every_few_seconds(self):
+        for _ in range(3):
+            await self.player.refresh()
+        self.player._run.assert_not_awaited()  # neither flatpak ps nor pw-dump
+        self.assertEqual(self.player._bus_owner.await_count, 1)
+        self.assertEqual(self.player._bus.await_count, 3)
+        self.player.owner_checked -= 10
+        await self.player.refresh()
+        self.assertEqual(self.player._bus_owner.await_count, 2)
+
+    async def test_new_instance_rechecks_owner_and_closed_app_closes_the_graph(self):
+        await self.player.refresh()
+        self.instance.stop()
+        with patch('spotideck.flatpak_player.running_instance', return_value='124'):
+            await self.player.refresh()
+        self.assertEqual(self.player._bus_owner.await_count, 2)
+        with patch('spotideck.flatpak_player.running_instance', return_value=None):
+            await self.player.refresh()
+        self.graph.close.assert_called_once()
+        self.assertIsNone(self.player.graph)
+
+    async def test_without_a_graph_monitor_it_falls_back_to_pw_dump(self):
+        self.open.stop()
+        with patch('spotideck.flatpak_player.GraphMonitor.open', AsyncMock(side_effect=FileNotFoundError())):
+            self.player._run = AsyncMock(return_value=(0, b'[]'))
+            await self.player.refresh()
+        self.player._run.assert_awaited_once_with('pw-dump')
 
 
 class RouterTests(unittest.IsolatedAsyncioTestCase):

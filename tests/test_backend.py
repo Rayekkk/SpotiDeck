@@ -7,16 +7,18 @@ import os
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
 import urllib.parse
 from pathlib import Path
 from unittest.mock import AsyncMock
 
-from backend.player import Player, extract_binary
-from backend.service import Service, media, playback
-from backend.spotify import REDIRECT, Spotify, SpotifyError
-from backend.storage import Store
+from spotideck.player import Player, extract_binary
+from spotideck.local_state import local_playback
+from spotideck.service import Service, media, playback
+from spotideck.spotify import REDIRECT, SCOPES, Spotify, SpotifyError
+from spotideck.storage import Store
 
 TRACK = {"id": "0" * 22, "uri": "spotify:track:" + "0" * 22, "type": "track", "name": "A track",
          "duration_ms": 200000, "artists": [{"name": "Artist"}], "album": {"images": [{"url": "https://i.scdn.co/image/test"}]}}
@@ -150,6 +152,69 @@ class SpotifyTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.spotify.connected)
         self.assertEqual(len(self.transport.calls), 0)
 
+    async def test_denial_in_the_callback_never_exchanges_a_code(self):
+        for query in ("&error=access_denied", "&error=access_denied&code=code", ""):
+            with self.subTest(query=query):
+                await self.spotify.begin_auth("a" * 32)
+                state = self.spotify.pending["state"]
+                with self.assertRaises(SpotifyError) as raised:
+                    await self.spotify.finish_auth(REDIRECT + "?state=" + state + query)
+                self.assertEqual(raised.exception.code, "auth")
+                self.assertIn("cancelled" if "access_denied" in query else "refused", self.spotify.auth_error)
+                self.assertIsNone(self.spotify.pending)  # one use, also when denied
+        self.assertEqual(self.transport.calls, [])
+        self.assertFalse(self.spotify.connected)
+
+    async def test_failed_code_exchange_leaves_the_account_signed_out(self):
+        for response in ((400, {}, {"error": "invalid_grant"}), (200, {}, {"access_token": "access"}),
+                         (200, {}, {"refresh_token": "refresh"}), (200, {}, None)):
+            with self.subTest(response=response):
+                await self.spotify.begin_auth("a" * 32)
+                self.transport.responses.append(response)
+                with self.assertRaises(SpotifyError) as raised:
+                    await self.spotify.finish_auth(REDIRECT + "?state=" + self.spotify.pending["state"] + "&code=code")
+                self.assertEqual(raised.exception.code, "auth")
+                self.assertIn("expired or was already used" if response[0] == 400 else "could not complete sign-in",
+                              self.spotify.auth_error)
+                self.assertFalse(self.spotify.connected)
+                self.assertIsNone(self.store.data.get("refresh_token"))
+
+    async def test_sign_out_during_the_code_exchange_keeps_the_account_signed_out(self):
+        entered, release = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def slow(method, url, headers, body):
+            loop.call_soon_threadsafe(entered.set)
+            release.wait(3)
+            return 200, {}, {"access_token": "access", "refresh_token": "refresh"}
+
+        self.spotify.transport = slow
+        await self.spotify.begin_auth("a" * 32)
+        exchange = asyncio.create_task(self.spotify.finish_auth(REDIRECT + "?state=" + self.spotify.pending["state"] + "&code=code"))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            await self.spotify.disconnect()
+        finally:
+            release.set()
+        with self.assertRaises(SpotifyError):
+            await exchange
+        self.assertFalse(self.spotify.connected)
+        self.assertIsNone(Store(self.temp.name).data.get("refresh_token"))
+
+    async def test_restarting_sign_in_reuses_the_loopback_port(self):
+        await self.spotify.begin_auth("a" * 32)
+        await self.spotify.begin_auth("a" * 32)
+        self.assertEqual(self.spotify.server.sockets[0].getsockname()[1], 43891)
+
+    async def test_unload_closes_the_sign_in_listener_at_once(self):
+        await self.spotify.begin_auth("a" * 32)
+        self.spotify.abandon()  # no await: Decky's unload
+        self.assertIsNone(self.spotify.server)
+        self.assertIsNone(self.spotify.pending)
+        replacement = await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", 43891)
+        replacement.close()
+        await replacement.wait_closed()
+
     async def test_refresh_is_serialized_and_rotated_token_is_saved(self):
         self.authenticated(expired=True)
         self.transport.responses.append((200, {}, {"access_token": "new-access", "refresh_token": "rotated", "expires_in": 3600}))
@@ -213,6 +278,16 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         await self.service.close()
         self.temp.cleanup()
 
+    async def read(self):
+        """What the panel shows once its polling settles: quick_snapshot is the only read it makes."""
+        result = await self.service.quick_snapshot()
+        for _ in range(200):
+            if not (result.get("refreshing") or result.get("playbackPending")):
+                break
+            await asyncio.sleep(0.001)
+            result = await self.service.quick_snapshot()
+        return result
+
     async def test_search_uses_current_ten_item_limit(self):
         self.spotify.request.return_value = {"tracks": {"items": [None, TRACK], "next": "https://api.spotify.com/next", "total": 15}}
         result = await self.service.search("ambient & bass", "track")
@@ -222,16 +297,58 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["next"], 2)
         self.assertEqual(len(result["items"]), 1)
 
+    def own_playlist(self, items, owner="me"):
+        """Spotify's answers for a playlist of `owner`, opened by the user "me"."""
+        async def request(method, path, params=None, body=None):
+            if path == "/me":
+                return {"id": "me"}
+            if path.endswith("/items"):
+                return items
+            return {"id": "1" * 22, "owner": {"id": owner}, "collaborative": False, "snapshot_id": "snap"}
+        self.spotify.request.side_effect = request
+
     async def test_playlist_uses_items_schema_and_counts_nulls_in_pagination(self):
-        self.spotify.request.return_value = {"items": [{"item": TRACK}, {"item": None}, None], "next": "https://api.spotify.com/next", "total": 40}
+        self.own_playlist({"items": [{"item": TRACK}, {"item": None}, None], "next": "https://api.spotify.com/next", "total": 40})
         result = await self.service.tracks("playlist", "1" * 22)
         self.assertEqual(self.spotify.request.call_args.args[1], "/playlists/" + "1" * 22 + "/items")
+        self.assertEqual(self.spotify.request.call_args.args[2]["additional_types"], "track,episode")
         self.assertEqual(result["next"], 3)
         self.assertEqual(len(result["items"]), 1)
+        self.assertNotIn("restricted", result)
 
     async def test_old_playlist_track_field_is_supported(self):
-        self.spotify.request.return_value = {"items": [{"track": TRACK}], "next": None, "total": 1}
+        self.own_playlist({"items": [{"track": TRACK}], "next": None, "total": 1})
         self.assertEqual(len((await self.service.tracks("playlist", "1" * 22))["items"]), 1)
+
+    async def test_followed_playlist_plays_but_its_items_are_never_read(self):
+        self.own_playlist({"items": [{"item": TRACK}], "next": None, "total": 1}, owner="someone-else")
+        result = await self.service.tracks("playlist", "1" * 22)
+        self.assertEqual(result, {"items": [], "next": None, "total": None, "contextUri": "spotify:playlist:" + "1" * 22,
+                                  "editable": False, "restricted": True, "snapshotId": "snap"})
+        self.assertFalse(any(call.args[1].endswith("/items") for call in self.spotify.request.await_args_list))
+
+    async def test_denied_playlist_reads_explain_the_limit_instead_of_premium(self):
+        self.spotify.store.update(granted_scopes=SCOPES)
+        for status, stage in ((403, "metadata"), (404, "metadata"), (403, "items"), (404, "items")):
+            with self.subTest(status=status, stage=stage):
+                self.service.invalidate()
+                async def request(method, path, params=None, body=None):
+                    if path == "/me":
+                        return {"id": "me"}
+                    if stage == "metadata" or path.endswith("/items"):
+                        self.spotify._check(status, {})  # Spotify's real 403/404 refusal
+                    return {"id": "1" * 22, "owner": {"id": "me"}, "snapshot_id": "snap"}
+                self.spotify.request.side_effect = request
+                result = await self.service.tracks("playlist", "1" * 22)
+                self.assertTrue(result["restricted"])
+                self.assertEqual(result["items"], [])
+        # A missing permission of this app is not hidden as a playlist limit.
+        self.service.invalidate()
+        self.spotify.store.update(granted_scopes="")
+        status, stage = 403, "items"
+        with self.assertRaises(SpotifyError) as raised:
+            await self.service.tracks("playlist", "1" * 22)
+        self.assertIn("Reconnect Spotify", str(raised.exception))
 
     async def test_cache_coalesces_reads_and_invalidates_after_change(self):
         self.spotify.request.return_value = {"items": [TRACK], "next": None}
@@ -282,7 +399,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_snapshot_never_exposes_keys_or_tokens(self):
         self.spotify.store.update(soloist_key="private-player-key", access_token="secret")
         self.spotify.request.side_effect = [{"display_name": "Rayek"}, None]
-        result = await self.service.snapshot()
+        result = await self.read()
         text = json.dumps(result)
         self.assertNotIn("private-player-key", text)
         self.assertNotIn("fake-refresh", text)
@@ -291,7 +408,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_snapshot_handles_no_current_playback(self):
         self.spotify.request.side_effect = [{"display_name": "Rayek"}, None]
-        result = await self.service.snapshot()
+        result = await self.read()
         self.assertIsNone(result["playback"])
         self.assertTrue(result["connected"])
 
@@ -321,20 +438,12 @@ class StorageAndPlayerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             store = Store(temp)
             store.update(value="before")
-            with patch("backend.storage.os.replace", side_effect=OSError("test failure")):
+            with patch("dk_fs.os.replace", side_effect=OSError("test failure")):
                 with self.assertRaises(OSError):
                     store.update(value="after")
             self.assertEqual(Store(temp).data["value"], "before")
             self.assertEqual(store.data["value"], "before")
-            self.assertEqual([p.name for p in Path(temp).iterdir()], ["account.json"])
-
-    def test_corrupt_settings_are_not_silently_overwritten(self):
-        with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / "account.json"
-            path.write_text("bad json")
-            with self.assertRaises(ValueError):
-                Store(temp)
-            self.assertEqual(path.read_text(), "bad json")
+            self.assertEqual(sorted(p.name for p in Path(temp).iterdir()), ["account.json", "account.json.last-good"])
 
     def test_oversized_settings_are_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -357,7 +466,8 @@ class StorageAndPlayerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             source, destination = Path(temp) / "archive.gz", Path(temp) / "output"
             self.archive(source, "../../outside/soloist")
-            extract_binary(source, destination)
+            with source.open("rb") as archive, destination.open("wb") as output:
+                extract_binary(archive, output)
             self.assertTrue(destination.read_bytes().startswith(b"\x7fELF"))
             self.assertEqual(len(list(Path(temp).iterdir())), 2)
 
@@ -366,14 +476,22 @@ class StorageAndPlayerTests(unittest.TestCase):
             source, destination = Path(temp) / "archive.gz", Path(temp) / "output"
             for options in ({"link": True}, {"content": b"not an executable" * 5}):
                 self.archive(source, **options)
-                with self.assertRaises(SpotifyError):
-                    extract_binary(source, destination)
+                with self.assertRaises(SpotifyError), source.open("rb") as archive, destination.open("wb") as output:
+                    extract_binary(archive, output)
 
     def test_null_items_and_restricted_tracks_are_supported(self):
         self.assertIsNone(media(None))
         result = media({**TRACK, "is_playable": False, "is_local": True})
         self.assertFalse(result["playable"])
         self.assertIsNone(playback(None))
+
+    def test_playback_names_the_playing_collection(self):
+        # The panel shows a hidden playlist's queue only while that playlist plays.
+        uri = "spotify:playlist:" + "1" * 22
+        self.assertEqual(playback({"item": TRACK, "context": {"uri": uri}})["contextUri"], uri)
+        self.assertIsNone(playback({"item": TRACK, "context": None})["contextUri"])
+        self.assertEqual(local_playback({"context": {"uri": uri}})["contextUri"], uri)
+        self.assertIsNone(local_playback({"context": "unexpected"})["contextUri"])
 
     def test_expired_player_has_actionable_message(self):
         self.assertIn("expired", Player._exit_message(10))

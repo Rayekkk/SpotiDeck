@@ -1,3 +1,5 @@
+import type { UpdateCheck, UpdateDownload } from './about';
+
 export type MediaKind = 'track' | 'playlist' | 'album' | 'artist' | 'show' | 'episode';
 export type LibraryKind = 'playlists' | 'albums' | 'liked' | 'artists' | 'shows' | 'episodes' | 'recent' | 'top_tracks' | 'top_artists' | 'pinned';
 export type PageOffset = number | string;
@@ -9,10 +11,13 @@ export interface Media {
   resumePosition?: number; fullyPlayed?: boolean; playedAt?: string;
   source?: 'liked';
 }
-export interface Page { items: Media[]; next: PageOffset | null; total: number | null; snapshotId?: string; editable?: boolean; contextUri?: string }
+/** restricted: Spotify does not list this playlist's items (not the user's own or a collaboration); it still plays. */
+export interface Page { items: Media[]; next: PageOffset | null; total: number | null; snapshotId?: string; editable?: boolean; contextUri?: string; restricted?: boolean }
 export interface SleepTimer { active: boolean; endsAt: number | null; remaining: number; error: string | null }
 export interface PlaylistMutation { name?: string; description?: string; public?: boolean; id?: string; uris?: string[]; uri?: string; position?: number; insertBefore?: number; snapshotId?: string }
-export interface Connection { url: string; redirect: string; mode?: 'handheld' | 'phone'; expiresAt?: number; certificateFingerprint?: string }
+export interface Connection { url: string; redirect: string; expiresAt?: number }
+/** The phone page for the Client ID and the player key: its address (with the one-time pad after #) is the QR code. */
+export interface PasteSession { url: string; expiresAt: number }
 export interface Device { id: string; name: string; type: string; active: boolean; restricted: boolean; volume: number | null; supportsVolume: boolean }
 export interface DeviceSelection { device: Device; pending: boolean; error: string | null; waitingForTrack?: boolean }
 export interface Playback {
@@ -20,6 +25,9 @@ export interface Playback {
   repeat: 'off' | 'context' | 'track'; device: Device | null;
   disallows: Record<string, boolean>; updatedAt: number;
   sourceTimestamp?: number | null;
+  /** Where the music plays: this handheld's player (soloist, flatpak), a chosen idle device, else a Connect device. */
+  source?: 'soloist' | 'flatpak' | 'selection';
+  contextUri?: string | null;
 }
 export interface AudioState {
   mode: 'separate' | 'balance'; otherVolume: number; balance: number;
@@ -28,13 +36,19 @@ export interface AudioState {
 export interface Snapshot {
   connected: boolean; connecting: boolean; authError: string | null;
   clientId: string; profile: { name: string; image: string | null } | null;
+  /** The phone page is open until then; never its address. */
+  pasting?: { expiresAt: number } | null;
   playback: Playback | null; playbackError: string | null;
   refreshing?: boolean; playbackPending?: boolean; retryAfter?: number;
   deviceSelection?: DeviceSelection | null;
-  player: { engine?: 'soloist' | 'flatpak'; linked?: boolean; installed: boolean; running: boolean; hasKey: boolean; error: string | null; supported: boolean; wsConnected?: boolean; ready?: boolean; active?: boolean; recovering?: boolean; selecting?: boolean; selectionError?: string | null };
+  player: { engine?: 'soloist' | 'flatpak'; linked?: boolean; installed: boolean; running: boolean; hasKey: boolean; error: string | null; supported: boolean; wsConnected?: boolean; ready?: boolean; active?: boolean; recovering?: boolean; selecting?: boolean; selectionError?: string | null;
+    buildValidUntil?: string | null; buildExpired?: boolean; buildExpiring?: boolean };
   audio: AudioState;
   pins?: string[]; searchHistory?: string[]; sleepTimer?: SleepTimer; needsReauthorization?: boolean;
+  /** The user's home folder: About shows a downloaded update inside it as ~/…. */
+  home?: string;
 }
+/** The panel's view of the backend. A change answers with the new state, which replaces the shown one. */
 export interface Client {
   updatesCheck(): Promise<UpdateCheck>;
   updatesDownload(version: string): Promise<UpdateDownload>;
@@ -43,25 +57,19 @@ export interface Client {
   search(query: string, kind: MediaKind, offset?: PageOffset): Promise<Page>;
   tracks(item: Media, offset?: PageOffset): Promise<Page>;
   libraryState(uris: string[]): Promise<{ states: Record<string, boolean> }>;
-  pin(action: 'add' | 'remove', value: Media): Promise<Media[]>;
-  playlist(action: 'create' | 'add' | 'remove' | 'reorder', value: PlaylistMutation): Promise<{ item?: Media; snapshotId?: string }>;
-  timer(minutes: number): Promise<SleepTimer>;
-  preferences(action: 'clear_search_history'): Promise<unknown>;
+  pin(action: 'add' | 'remove', value: Media): Promise<Snapshot>;
+  playlist(action: 'create' | 'add' | 'remove' | 'reorder', value: PlaylistMutation): Promise<Snapshot>;
+  timer(minutes: number): Promise<Snapshot>;
+  preferences(action: 'clear_search_history'): Promise<Snapshot>;
   devices(): Promise<Device[]>;
   queue(): Promise<Media[]>;
-  command(command: string, value?: unknown): Promise<void>;
-  connect(clientId: string, mode?: 'handheld' | 'phone'): Promise<Connection>;
-  cancelConnect(): Promise<void>;
-  disconnect(): Promise<void>;
-  player(action: 'install' | 'start' | 'stop' | 'key' | 'engine' | 'open', key?: string): Promise<void>;
-  audio(action: 'mode' | 'other' | 'balance', value: string | number): Promise<void>;
+  command(command: string, value?: unknown): Promise<Snapshot>;
+  connect(clientId: string): Promise<{ connection: Connection; state: Snapshot }>;
+  cancelConnect(): Promise<Snapshot>;
+  pasteStart(): Promise<{ paste: PasteSession; state: Snapshot }>;
+  pasteCancel(): Promise<Snapshot>;
+  disconnect(): Promise<Snapshot>;
+  player(action: 'install' | 'update' | 'start' | 'stop' | 'key' | 'engine' | 'open', key?: string): Promise<Snapshot>;
+  audio(action: 'mode' | 'other' | 'balance', value: string | number): Promise<Snapshot>;
 }
 
-export interface UpdateCheck {
-  success: boolean; current_version: string; latest_version?: string;
-  update_available: boolean; download_available: boolean; no_release?: boolean;
-  release_url?: string; asset_name?: string; size?: number; checked_at?: number; error?: string;
-}
-export interface UpdateDownload {
-  success: boolean; path?: string; version?: string; sha256?: string; error?: string;
-}

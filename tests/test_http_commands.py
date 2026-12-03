@@ -1,8 +1,10 @@
 import io
+import ssl
 import unittest
+import urllib.error
 from unittest.mock import Mock, patch
 
-from backend.spotify import API, TOKEN_URL, SpotifyError, http
+from spotideck.spotify import API, TOKEN_URL, NoRedirect, SpotifyError, http
 
 
 class Response(io.BytesIO):
@@ -16,7 +18,7 @@ class HTTPCommandTests(unittest.TestCase):
     def call(self, method, url, body, status=200):
         opener = Mock()
         opener.open.return_value = Response(body, status)
-        with patch("backend.spotify.https_opener", return_value=opener):
+        with patch("spotideck.spotify.https_opener", return_value=opener):
             return http(method, url)
 
     def test_successful_transport_accepts_non_json_acknowledgements(self):
@@ -50,6 +52,17 @@ class HTTPCommandTests(unittest.TestCase):
                                  {"snapshot_id": "revision"})
                 with self.assertRaises(SpotifyError):
                     self.call(method, path, b"unexpected response")
+
+    def test_web_api_certificate_failure_is_actionable_and_does_not_echo_details(self):
+        opener = Mock()
+        opener.open.side_effect = urllib.error.URLError(ssl.SSLCertVerificationError("private-error-detail"))
+        with patch("spotideck.spotify.https_opener", return_value=opener) as factory:
+            with self.assertRaises(SpotifyError) as raised:
+                http("GET", API + "/me")
+        factory.assert_called_once_with(NoRedirect)
+        self.assertEqual(raised.exception.code, "tls")
+        self.assertIn("system certificates", str(raised.exception))
+        self.assertNotIn("private-error-detail", str(raised.exception))
 
     def test_library_write_keeps_compatible_plaintext_ack(self):
         self.assertIsNone(self.call("PUT", API + "/me/library?uris=test", b"Command accepted")[2])

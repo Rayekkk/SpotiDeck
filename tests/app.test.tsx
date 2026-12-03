@@ -13,6 +13,10 @@ function deferred<T>() {
 }
 
 afterEach(() => { cleanup(); vi.useRealTimers(); });
+// The backend's answer to pause/resume: the acknowledged transport state (Service.accept_transport).
+const transport = (base: Snapshot) => vi.fn(async (name: string) => ({
+  ...base, playback: { ...base.playback!, playing: name === 'resume', updatedAt: Date.now(), disallows: {} },
+}));
 
 describe('SpotiDeck interface', () => {
   it('shows a real first-run state without fictional music or enabled playback', async () => {
@@ -113,22 +117,23 @@ describe('SpotiDeck interface', () => {
     const client = previewClient();
     const initial = await client.snapshot();
     initial.playback!.disallows.resuming = true;
-    const acknowledgement = deferred<void>();
+    const acknowledgement = deferred<Snapshot>();
     const status = deferred<Snapshot>();
     client.snapshot = vi.fn().mockResolvedValueOnce(initial).mockReturnValue(status.promise);
     client.command = vi.fn().mockReturnValue(acknowledgement.promise);
+    const paused = await transport(initial)('pause');
     const view = render(<App client={client}/>);
     await act(async () => {});
     fireEvent.click(screen.getByRole('button', { name: 'Pause' }));
     expect((screen.getByRole('button', { name: 'Pause' }) as HTMLButtonElement).disabled).toBe(true);
-    await act(async () => { acknowledgement.resolve(); });
+    await act(async () => { acknowledgement.resolve(paused); });
     expect((screen.getByRole('button', { name: 'Play' }) as HTMLButtonElement).disabled).toBe(false);
     const elapsed = view.container.querySelector('.sp-time-labels')!.textContent;
     const bar = (screen.getByRole('slider', { name: 'Track position' }) as HTMLInputElement).value;
     await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
     expect(view.container.querySelector('.sp-time-labels')!.textContent).toBe(elapsed);
     expect((screen.getByRole('slider', { name: 'Track position' }) as HTMLInputElement).value).toBe(bar);
-    expect(client.snapshot).toHaveBeenCalledTimes(2);
+    expect(client.snapshot).toHaveBeenCalledOnce();  // the acknowledgement's state replaces a second read
   });
 
   it('allows quick resume and ignores reads that started before each acknowledged command', async () => {
@@ -136,11 +141,8 @@ describe('SpotiDeck interface', () => {
     const client = previewClient();
     const initial = await client.snapshot();
     const oldPoll = deferred<Snapshot>();
-    const afterPause = deferred<Snapshot>();
-    const afterResume = deferred<Snapshot>();
-    client.snapshot = vi.fn().mockResolvedValueOnce(initial).mockReturnValueOnce(oldPoll.promise)
-      .mockReturnValueOnce(afterPause.promise).mockReturnValue(afterResume.promise);
-    client.command = vi.fn().mockResolvedValue(undefined);
+    client.snapshot = vi.fn().mockResolvedValueOnce(initial).mockReturnValue(oldPoll.promise);
+    client.command = transport(initial);
     const view = render(<App client={client}/>);
     await act(async () => {});
     await act(async () => { await vi.advanceTimersByTimeAsync(15000); });
@@ -154,12 +156,10 @@ describe('SpotiDeck interface', () => {
     expect(client.command).toHaveBeenNthCalledWith(1, 'pause', undefined);
     expect(client.command).toHaveBeenNthCalledWith(2, 'resume', undefined);
     expect((screen.getByRole('button', { name: 'Pause' }) as HTMLButtonElement).disabled).toBe(false);
-    await act(async () => { afterPause.resolve({ ...initial, playback: { ...initial.playback!, playing: false } }); });
-    expect(screen.getByRole('button', { name: 'Pause' })).toBeTruthy();
     const elapsed = view.container.querySelector('.sp-time-labels')!.textContent;
     await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
     expect(view.container.querySelector('.sp-time-labels')!.textContent).not.toBe(elapsed);
-    expect(client.snapshot).toHaveBeenCalledTimes(4);
+    expect(client.snapshot).toHaveBeenCalledTimes(2);  // each acknowledgement carried the state
   });
 
   it('keeps playing after a rejected pause and unlocks retry while status is pending', async () => {
@@ -168,7 +168,7 @@ describe('SpotiDeck interface', () => {
     const initial = await client.snapshot();
     const status = deferred<Snapshot>();
     client.snapshot = vi.fn().mockResolvedValueOnce(initial).mockReturnValue(status.promise);
-    client.command = vi.fn().mockRejectedValueOnce(new Error('Pause was rejected.')).mockResolvedValue(undefined);
+    client.command = vi.fn().mockRejectedValueOnce(new Error('Pause was rejected.')).mockImplementation(transport(initial));
     const view = render(<App client={client}/>);
     await act(async () => {});
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Pause' })); });
@@ -188,7 +188,7 @@ describe('SpotiDeck interface', () => {
     const initial = await client.snapshot();
     const status = deferred<Snapshot>();
     client.snapshot = vi.fn().mockResolvedValueOnce(initial).mockRejectedValueOnce(new Error('Status request timed out.')).mockReturnValue(status.promise);
-    client.command = vi.fn().mockResolvedValue(undefined);
+    client.command = transport(initial);
     render(<App client={client}/>);
     await act(async () => {});
     await act(async () => { await vi.advanceTimersByTimeAsync(15000); });
@@ -363,7 +363,7 @@ describe('SpotiDeck interface', () => {
     const initial = await client.snapshot();
     const status = deferred<Snapshot>();
     client.snapshot = vi.fn().mockResolvedValueOnce(initial).mockReturnValue(status.promise);
-    client.audio = vi.fn().mockResolvedValue(undefined);
+    client.audio = vi.fn(client.audio);  // the preview's answer: its state after the change
     render(<App client={client}/>);
     await act(async () => {});
     fireEvent.click(screen.getByRole('button', { name: 'More' }));

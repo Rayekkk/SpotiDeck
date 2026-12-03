@@ -6,8 +6,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from backend.spotify import REDIRECT, TOKEN_URL, Spotify, SpotifyError
-from backend.storage import Store
+from spotideck.spotify import REDIRECT, TOKEN_URL, Spotify, SpotifyError
+from spotideck.storage import Store
 
 
 class Transport:
@@ -41,7 +41,7 @@ class TokenRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.transport = Transport([])
         self.spotify = Spotify(self.store, self.transport)
         self.now = 1000
-        self.clock = patch("backend.spotify.time", SimpleNamespace(
+        self.clock = patch("spotideck.spotify.time", SimpleNamespace(
             monotonic=lambda: self.now, time=time.time))
         self.clock.start()
 

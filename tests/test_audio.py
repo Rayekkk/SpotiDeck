@@ -1,13 +1,15 @@
 import asyncio
 import copy
 import json
+import subprocess
 import tempfile
+import types
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from backend.audio import AudioMixer, parse_snapshot
-from backend.spotify import SpotifyError
-from backend.storage import Store
+from spotideck.audio import AudioMixer, GraphMonitor, parse_snapshot
+from spotideck.spotify import SpotifyError
+from spotideck.storage import Store
 
 
 def stream(node_id=10, serial=100, volumes=None, name='Game', **properties):
@@ -69,6 +71,7 @@ class AudioTests(unittest.IsolatedAsyncioTestCase):
         mixer = AudioMixer(self.store, owned_pid)
         mixer.supported = True
         mixer._run = self.graph.run
+        mixer._open_graph = AsyncMock(return_value=None)  # poll the fake graph; FakeMonitor tests the monitor
         return mixer
 
     async def asyncTearDown(self):
@@ -128,6 +131,50 @@ class AudioTests(unittest.IsolatedAsyncioTestCase):
         self.mixer.owned_player_pid = lambda: 1234
         await self.mixer.set_volume(0)
         self.assertEqual([int(c[2]) for c in self.graph.writes], [10])
+
+    def blocking(self, argv, timeout, **options):
+        """dk_process.run over the fake graph, as abandon() calls it."""
+        self.assertLessEqual(timeout, 1)
+        self.assertIs(options.get('text'), False)
+        step = self.graph.run(*argv)
+        try:
+            step.send(None)
+        except StopIteration as done:
+            return types.SimpleNamespace(stdout=done.value, stderr=b'', returncode=0)
+        raise AssertionError('the fake graph suspended')
+
+    async def test_unload_restores_other_apps_without_the_event_loop(self):
+        await self.mixer.set_volume(50)
+        self.assertEqual(self.graph.values(), [0.5, 0.25])
+        del self.mixer._run  # the real runner: blocking PipeWire calls while Decky unloads us
+        with patch('spotideck.audio.dk_process.run', side_effect=self.blocking) as run:
+            self.mixer.abandon()
+        self.assertEqual(self.graph.values(), [1, 0.5])
+        self.assertEqual(Store(self.temp.name).data['audio_restore'], [])
+        self.assertEqual(Store(self.temp.name).data['audio_other_volume'], 50)  # the next start applies it again
+        self.assertTrue(run.called)
+        self.assertIsNone(self.mixer._monitor)
+
+    async def test_unload_with_pipewire_hanging_gives_up_within_its_budget(self):
+        await self.mixer.set_volume(50)
+        del self.mixer._run
+        with patch('spotideck.audio.dk_process.run', side_effect=subprocess.TimeoutExpired('pw-dump', 1)):
+            self.mixer.abandon()
+        self.assertIn('PipeWire', self.mixer.error)
+        self.assertEqual(len(Store(self.temp.name).data['audio_restore']), 1)  # kept for the next start
+
+    async def test_the_ledger_holds_each_new_gain_before_it_is_written(self):
+        await self.mixer.set_volume(50)
+        saved = []
+
+        async def run(*args):
+            if args[0] == 'pw-cli':  # what a crash right now would leave for the next start
+                saved.append([round(v, 6) for v in Store(self.temp.name).data['audio_restore'][0]['last']])
+            return await self.graph.run(*args)
+
+        self.mixer._run = run
+        await self.mixer.set_volume(30)
+        self.assertEqual(saved, [[0.3, 0.15]])
 
     async def test_later_game_is_attenuated_once_and_restored_on_unload(self):
         await self.mixer.set_volume(50)
@@ -299,7 +346,7 @@ class AudioTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.graph.calls, [])
 
     async def test_background_monitor_handles_future_stream_and_stops(self):
-        with patch('backend.audio.POLL_SECONDS', 0.01):
+        with patch('spotideck.audio.POLL_SECONDS', 0.01):
             await self.mixer.start()
             await self.mixer.set_volume(0)
             self.graph.objects.append(stream(11, 101, [0.8, 0.4], 'Second game'))
@@ -313,6 +360,39 @@ class AudioTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(monitor.done())
             self.assertEqual(self.graph.values(11), [0.8, 0.4])
 
+    async def test_graph_monitor_attenuates_new_stream_without_dumps_and_skips_unchanged_gain(self):
+        graph = FakeMonitor(self.graph)
+        self.mixer._open_graph = AsyncMock(return_value=graph)
+        await self.mixer.start()
+        await self.mixer.set_volume(50)
+        self.graph.calls.clear(), self.graph.writes.clear()
+        for _ in range(5):  # unrelated graph changes: nothing to rewrite
+            graph.changed()
+            await asyncio.sleep(0.08)
+        self.assertEqual(self.graph.calls, [])
+        self.graph.objects.append(stream(11, 101, [0.8, 0.4], 'Second game'))
+        graph.changed()
+        for _ in range(50):
+            if self.graph.values(11) == [0.4, 0.2]:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(self.graph.values(11), [0.4, 0.2])
+        self.assertEqual([c[0] for c in self.graph.calls], ['pw-cli'])  # read from the monitor, one write
+        await self.mixer.close()
+        self.assertFalse(graph.alive)
+        self.assertEqual(self.graph.values(11), [0.8, 0.4])
+
+    async def test_graph_monitor_still_reasserts_unchanged_gain_periodically(self):
+        graph = FakeMonitor(self.graph)
+        self.mixer._open_graph = AsyncMock(return_value=graph)
+        with patch('spotideck.audio.REASSERT_SECONDS', 0.05):
+            await self.mixer.start()
+            await self.mixer.set_volume(50)
+            self.graph.writes.clear()
+            await asyncio.sleep(0.3)
+        self.assertTrue(self.graph.writes)
+        self.assertEqual(self.graph.values(), [0.5, 0.25])
+
     async def test_unsupported_platform_returns_status_without_start_failure(self):
         self.mixer.supported = False
         await self.mixer.start()
@@ -322,10 +402,79 @@ class AudioTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.graph.calls, [])
 
 
+class FakeMonitor:
+    """GraphMonitor over the fake graph: writes show at once, changes are announced by the test."""
+
+    def __init__(self, graph):
+        self.graph, self.alive, self.ready, self.generation = graph, True, True, 0
+        self.event = asyncio.Event()
+
+    def snapshot(self):
+        return copy.deepcopy(self.graph.objects) if self.alive else None
+
+    def changed(self):
+        self.generation += 1
+        self.event.set()
+        self.event = asyncio.Event()
+
+    async def wait(self, timeout, since=None):
+        if not self.alive or (since is not None and since != self.generation):
+            return True
+        try:
+            await asyncio.wait_for(self.event.wait(), max(0, timeout))
+            return True
+        except asyncio.TimeoutError:
+            return False
+
+    def close(self):
+        self.alive = False
+
+
+class GraphMonitorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_updates_split_anywhere_replace_and_remove_objects(self):
+        graph = GraphMonitor()
+        initial = json.dumps([{'id': 0, 'type': 'PipeWire:Interface:Core', 'info': {'cookie': 1}},
+                              stream(10, 100, name='Gäme')], ensure_ascii=False).encode()
+        update = json.dumps([stream(10, 100, [0.5, 0.5], name='Gäme')], ensure_ascii=False).encode()
+        removal = json.dumps([{'id': 10, 'info': None}]).encode()
+        data = initial + b'\n' + update + b'\n' + removal
+        split = initial.index('ä'.encode()) + 1  # inside a UTF-8 character
+        graph.feed(data[:split])
+        self.assertIsNone(graph.snapshot())
+        graph.feed(data[split:len(initial) + 5])
+        self.assertEqual(graph.generation, 1)
+        self.assertEqual(graph.objects[10]['info']['props']['node.name'], 'Gäme')
+        graph.feed(data[len(initial) + 5:len(initial) + 1 + len(update)])
+        self.assertEqual(graph.objects[10]['info']['params']['Props'][0]['channelVolumes'], [0.5, 0.5])
+        graph.feed(data[len(initial) + 1 + len(update):])
+        self.assertNotIn(10, graph.objects)
+        self.assertEqual(graph.generation, 3)
+        self.assertEqual(len(graph.snapshot()), 1)
+
+    async def test_wait_never_misses_an_update_and_ends_with_the_monitor(self):
+        graph = GraphMonitor()
+        seen = graph.generation
+        graph.feed(b'[]')
+        self.assertTrue(await graph.wait(0, seen))
+        self.assertFalse(await graph.wait(0.01, graph.generation))
+        graph.close()
+        self.assertTrue(await graph.wait(1))
+        self.assertIsNone(graph.snapshot())
+
+    async def test_oversized_or_unexpected_output_is_rejected(self):
+        graph = GraphMonitor()
+        with patch('spotideck.audio.MAX_PENDING', 10):
+            with self.assertRaises(ValueError):
+                graph.feed(b'[' + b' ' * 20)
+        with self.assertRaises(ValueError):
+            GraphMonitor().feed(b'{}')
+
+
 class AudioParsingTests(unittest.TestCase):
     def test_internal_alsa_output_is_not_an_application_stream(self):
         for props in ({'alsa.loopback': True}, {'alsa.loopback': 'true'},
-                      {'node.name': 'alsa_loopback_stream.alsa_output.speakers'}):
+                      {'node.name': 'alsa_loopback_stream.alsa_output.speakers'},
+                      {'node.name': 'deckyeq.playback', 'node.link-group': 'filter-chain-5605-8'}):
             graph = Graph(stream(), stream(70, 228, name='Internal ALSA', **props),
                           stream(120, 292, name='Spotify'))
             self.assertEqual([n['id'] for n in parse_snapshot(graph.objects)[1].values()], [10])
@@ -357,8 +506,8 @@ class AudioCommandTests(unittest.IsolatedAsyncioTestCase):
         process.stderr.read.side_effect = [stderr, b'']
         process.wait.return_value = code
         process.returncode = code
-        with patch('backend.audio.asyncio.create_subprocess_exec', return_value=process):
-            return await AudioMixer._run(object(), 'pw-cli', 'set-param', '91', 'Props', '{}')
+        with patch('spotideck.audio.asyncio.create_subprocess_exec', return_value=process):
+            return await AudioMixer._run(types.SimpleNamespace(_blocking_until=None), 'pw-cli', 'set-param', '91', 'Props', '{}')
 
     async def test_unrelated_internal_registry_misses_allow_stream_readback(self):
         errors = (b'remote 0: error id:56 seq:110 res:-2 (No such file or directory): no global 70\n'
