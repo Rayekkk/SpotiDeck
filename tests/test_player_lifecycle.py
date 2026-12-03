@@ -111,7 +111,9 @@ class PlayerLifecycleTests(unittest.IsolatedAsyncioTestCase):
                         patch("spotideck.player.dk_process.session_env", return_value={}),
                         patch("spotideck.player.SoloistClient", Local),
                         patch("spotideck.player.dk_process.run", side_effect=self.version),
-                        patch("spotideck.player.os.geteuid", return_value=1000, create=True)]
+                        # os is shared: keep the real non-root uid, or file ownership checks fail elsewhere.
+                        patch("spotideck.player.os.geteuid", return_value=getattr(os, "geteuid", lambda: 0)() or 1000,
+                              create=True)]
         for context in self.patches:
             context.start()
 
@@ -210,7 +212,8 @@ class PlayerLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
         def spool(url, folder, limit, **options):
             started.set()
-            while not options["cancel"]():
+            give_up = time.monotonic() + 5  # a broken cancel fails the test instead of hanging the run
+            while not options["cancel"]() and time.monotonic() < give_up:
                 time.sleep(0.01)
             raise dk_net.NetError("cancelled")
 

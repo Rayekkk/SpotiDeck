@@ -2,6 +2,7 @@ import _harness  # noqa: F401
 import asyncio
 import importlib.util
 import json
+import os
 import tempfile
 import types
 import unittest
@@ -389,7 +390,8 @@ class PluginLifecycleTests(unittest.IsolatedAsyncioTestCase):
         player.store.update(soloist_key="fake-player-key")
         fake = types.SimpleNamespace(returncode=None, terminate=lambda: None, kill=lambda: None,
                                      wait=AsyncMock(return_value=0))
-        with patch("spotideck.player.os.geteuid", return_value=1000, create=True), \
+        # os is shared: keep the real non-root uid, or the owner check of the player folder fails.
+        with patch("spotideck.player.os.geteuid", return_value=getattr(os, "geteuid", lambda: 0)() or 1000, create=True), \
                 patch("spotideck.player.dk_process.session_env", return_value={}), \
                 patch("spotideck.player.asyncio.sleep", new_callable=AsyncMock), \
                 patch("spotideck.player.asyncio.create_subprocess_exec", new_callable=AsyncMock, return_value=fake) as spawn:
