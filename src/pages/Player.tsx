@@ -24,9 +24,9 @@ export function Player({ playback, playbackPending, visible, canControl, command
   const track = playback?.track ?? null;
   const canAdjustMusic = canControl && !!playback?.device && !playback.device.restricted;
   const volumeSupported = canAdjustMusic && !!playback?.device?.supportsVolume;
-  // Balance changes only music playing on this handheld; elsewhere the device keeps its own volume slider.
+  // Balance changes only music playing on this handheld; elsewhere its slider waits and the device keeps its volume.
   const playsHere = playback?.source === 'soloist' || playback?.source === 'flatpak';
-  const balance = audio.mode === 'balance' && playsHere;
+  const balance = audio.mode === 'balance';
   const seekDisabled = !canAdjustMusic || playback?.disallows.seeking;
   return <section className="sp-player" aria-label={player.section}>
     <div className="sp-track">
@@ -64,7 +64,7 @@ export function Player({ playback, playbackPending, visible, canControl, command
     <div className="sp-volume" key={audio.mode}>
       {balance
         ? <DeferredRange key={`balance-${playback?.device?.id ?? 'none'}`} value={audio.balance} max={100} step={5} label={player.balance}
-          kind="balance" disabled={!audio.supported || !volumeSupported} change={value => adjustAudio('balance', value)}/>
+          kind="balance" disabled={!audio.supported || !volumeSupported || !playsHere} change={value => adjustAudio('balance', value)}/>
         : <>
           <DeferredRange key={`music-${playback?.device?.id ?? 'none'}`} value={playback?.device?.volume ?? 50} max={100} step={5}
             label={player.music} disabled={!volumeSupported} change={value => adjustMusic('volume', value)}/>
@@ -73,8 +73,8 @@ export function Player({ playback, playbackPending, visible, canControl, command
         </>}
       {audio.error && <p className="sp-audio-message" role="status">{audio.error}</p>}
       {!audio.supported && !audio.error && <p className="sp-audio-message">{player.otherUnavailable}</p>}
-      {audio.mode === 'balance' && !playsHere && <p className="sp-audio-message">{player.balanceHereOnly}</p>}
-      {balance && audio.supported && !volumeSupported && <p className="sp-audio-message">{player.balanceNeedsVolume}</p>}
+      {balance && !playsHere && <p className="sp-audio-message">{player.balanceHereOnly}</p>}
+      {balance && playsHere && audio.supported && !volumeSupported &&<p className="sp-audio-message">{player.balanceNeedsVolume}</p>}
     </div>
   </section>;
 }

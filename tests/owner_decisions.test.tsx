@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { App } from '../src/App';
 import { playlists, previewClient, tracks } from '../preview/fixtures';
@@ -16,23 +16,17 @@ async function withState(change: (state: Snapshot) => void) {
 }
 
 describe('Balance only on this handheld', () => {
-  it('offers the device volume instead of the balance while Spotify plays elsewhere', async () => {
+  it('leaves the volume of a device elsewhere alone and waits with the balance', async () => {
     const client = await withState(state => {
       state.audio.mode = 'balance';
       state.playback!.device = { id: 'speakers', name: 'Living room', type: 'Speaker', active: true, restricted: false, volume: 35, supportsVolume: true };
       delete state.playback!.source;
     });
-    const command = vi.spyOn(client, 'command');
-    const audio = vi.spyOn(client, 'audio');
     render(<App client={client}/>);
     expect(await screen.findByText('Balance works when Spotify plays on this handheld.')).toBeTruthy();
-    expect(screen.queryByRole('slider', { name: 'Game / Spotify balance' })).toBeNull();
+    expect((screen.getByRole('slider', { name: 'Game / Spotify balance' }) as HTMLInputElement).disabled).toBe(true);
+    expect(screen.queryByRole('slider', { name: 'Music volume' })).toBeNull();
     expect(screen.queryByRole('slider', { name: 'Other audio' })).toBeNull();
-    const music = screen.getByRole('slider', { name: 'Music volume' }) as HTMLInputElement;
-    expect(music.value).toBe('35');
-    fireEvent.change(music, { target: { value: '60' } });
-    await waitFor(() => expect(command).toHaveBeenCalledWith('volume', 60));
-    expect(audio).not.toHaveBeenCalled();
   });
 
   it('keeps the balance slider while Spotify plays on this handheld', async () => {

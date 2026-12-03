@@ -24,7 +24,7 @@
 - The account page lists the steps in order (create the app, add the redirect URI, enter the Client ID, connect), and says in one sentence why Connect is unavailable.
 
 **Audio**
-- Balance changes only music playing on this handheld, never another Spotify device's volume; for those you get their own volume slider.
+- Balance changes only music playing on this handheld, never another Spotify device's volume; its slider waits until music plays here.
 
 **Player**
 - Switching from a running Spotify (Flatpak) app to Soloist asks first, because it closes the app.

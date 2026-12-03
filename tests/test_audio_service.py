@@ -261,14 +261,16 @@ class AudioServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.local_writes, [])
         self.assertEqual(self.state['device']['volume_percent'], 80)
 
-    async def test_user_can_still_change_a_remote_device_volume_in_balance_mode(self):
+    async def test_balance_mode_never_changes_the_music_volume_directly(self):
         self.store.update(audio_mode='balance', audio_balance=50)
         with self.assertRaises(SpotifyError):
             await self.service.command('volume', 30)  # here the balance slider sets the music volume
         self.play_elsewhere()
         await self.read()
-        await self.service.command('volume', 30)
-        self.assertEqual(self.volume_targets, [('phone', 30)])
+        with self.assertRaises(SpotifyError):
+            await self.service.command('volume', 30)  # a remote device keeps its own volume
+        self.assertEqual(self.volume_targets, [])
+        self.assertEqual(self.local_writes, [])
 
     async def test_separate_other_command_is_rejected_while_balance_is_selected(self):
         self.store.update(audio_mode='balance', audio_balance=50)

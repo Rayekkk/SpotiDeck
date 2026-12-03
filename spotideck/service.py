@@ -933,7 +933,7 @@ class Service(Catalog):
             self._check_epoch(epoch)
             if command not in ("save", "unsave") and (self.device_selection_status() or {}).get("pending"):
                 raise SpotifyError("The playback device is connecting. Please wait for confirmation.", "pending")
-            if command == "volume" and self.audio_status()["mode"] == "balance" and plays_here(self._owned_playback()):
+            if command == "volume" and self.audio_status()["mode"] == "balance":
                 raise SpotifyError("Use the balance slider in Balance mode.", "audio")
             await self._command(command, value)
 
