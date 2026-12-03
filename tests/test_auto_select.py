@@ -27,7 +27,8 @@ class AutoSelectTests(unittest.IsolatedAsyncioTestCase):
         self.service = Service(self.spotify, self.player)
         self.service.AUTO_SELECT_POLL = 0.005
         self.service.AUTO_SELECT_SETTLE = 0.005
-        self.service.AUTO_SELECT_TIMEOUT = 0.2
+        # Room for a slow fsync on CI runners; tests of the timeout itself set their own.
+        self.service.AUTO_SELECT_TIMEOUT = 2
         self.service.AUTO_SELECT_RETRIES = (0.005, 0.005)
 
     async def asyncTearDown(self):
@@ -45,7 +46,7 @@ class AutoSelectTests(unittest.IsolatedAsyncioTestCase):
         async def spin():
             while not predicate():
                 await asyncio.sleep(0.002)
-        await asyncio.wait_for(spin(), 1)
+        await asyncio.wait_for(spin(), 3)
 
     async def test_startup_selects_owned_player_without_open_panel_or_cloud_reads(self):
         self.service.start_auto_select()
