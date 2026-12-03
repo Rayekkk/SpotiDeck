@@ -1,15 +1,17 @@
 <div align="center">
-<img src="SpotiDeck.png" alt="SpotiDeck - Spotify player for Decky" width="800">
+
+<img src="SpotiDeck.png" alt="SpotiDeck - Spotify player for Decky" width="760">
 
 [![Release](https://img.shields.io/github/v/release/Rayekkk/SpotiDeck?style=for-the-badge&label=release&color=C2410C&labelColor=141417)](https://github.com/Rayekkk/SpotiDeck/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/Rayekkk/SpotiDeck/total?style=for-the-badge&label=downloads&color=15803D&labelColor=141417)](https://github.com/Rayekkk/SpotiDeck/releases)
+[![Tested on](https://img.shields.io/badge/tested_on-Legion_Go_2-6E40C9?style=for-the-badge&labelColor=141417)](#requirements)
 [![Requires](https://img.shields.io/badge/requires-Decky_Loader-0969DA?style=for-the-badge&labelColor=141417)](https://decky.xyz)
 [![License](https://img.shields.io/github/license/Rayekkk/SpotiDeck?style=for-the-badge&label=license&color=424A53&labelColor=141417)](LICENSE)
 
 **Your Spotify library and game audio balance in one Steam overlay.**
-Play your music, browse playlists and adjust the mix without leaving Gaming Mode.
+Play your music, browse playlists and set the mix between game and music without leaving Gaming Mode.
 
-[Features](#features) · [Requirements](#requirements) · [Installation](#installation) · [Spotify setup](#spotify-setup) · [Usage](#usage) · [Plugin updates](#plugin-updates) · [How it works](#how-it-works) · [Troubleshooting](#troubleshooting) · [Development](#development) · [License](#license) · [AI disclaimer](#ai-disclaimer)
+[Features](#features) · [Requirements](#requirements) · [Installation](#installation) · [Quick start](#quick-start) · [Using SpotiDeck](#using-spotideck) · [Troubleshooting](#troubleshooting) · [How it works](#how-it-works) · [AI disclaimer](#ai-disclaimer)
 
 </div>
 
@@ -17,405 +19,345 @@ Play your music, browse playlists and adjust the mix without leaving Gaming Mode
 
 ## Features
 
-| | |
-|---|---|
-| **Compact Spotify player** | Album artwork, track position, previous/play-pause/next and Spotify-style sliders inside QAM |
-| **Your music library** | Browse playlists, Liked Songs and saved albums, with track lists and playlist playback |
-| **Artists and podcasts** | Followed artists, albums and singles, saved shows and episodes, podcast search and resume positions |
-| **Quick access** | Pin up to 12 collections, revisit recently played tracks and your top tracks/artists, and reuse recent searches |
-| **Search and queue** | Find songs, albums and playlists; add tracks to the queue without interrupting playback |
-| **Playlist editing** | Create playlists, add tracks or episodes, remove unique items and move items in playlists you can edit |
-| **Playback options** | Shuffle, repeat and save the current track to Liked Songs |
-| **Sleep timer** | Pause after 1–240 minutes, including while QAM is closed |
-| **Paste from phone** | A locally generated QR code opens a page on the handheld where a phone on the same network pastes the Client ID and Soloist key |
-| **Playback devices** | Start and select the handheld on request; switch to another available Spotify Connect device when needed |
-| **Separate audio controls** | Adjust Spotify and all other handheld audio independently |
-| **Game / Spotify balance** | One slider with both sources at full volume in the centre; moving either way lowers only the opposite source |
-| **Controller navigation** | Native Decky controls with A to select, B to return and X to queue supported track rows |
-| **Local playback** | Choose Spotify Soloist or the Spotify Flatpak app in Settings; keep the same controller-friendly QAM |
-| **Live player state** | Local Soloist events or Spotify desktop's MPRIS interface update playback state |
-| **Player recovery** | After a manual start, retry a previously paired player if the network is not ready, without automatically playing music |
-| **Saved preferences** | Retains the volume mode and balance position across plugin restarts |
-| **Plugin updates** | Check GitHub for a newer release and download its verified installation ZIP to your Downloads folder |
+SpotiDeck puts a Spotify player in the Quick Access menu. It controls your Spotify account
+through Spotify's Web API, so it can play on the handheld itself or on any of your Spotify
+Connect devices. To listen on the handheld it starts a local player only when you ask:
+Spotify Soloist (recommended) or the Spotify desktop app from Flathub. A Spotify Premium
+account and your own free Spotify developer app are needed.
 
----
+| Feature | What you can do |
+|---|---|
+| [Player](#player) | Artwork, track position, previous, play/pause and next, shuffle, repeat and save to Liked Songs |
+| [Library and search](#library-and-search) | Playlists, Liked Songs, albums, artists, podcasts, recent and top items, up to 12 pinned collections, and search with history |
+| [Queue and playlists](#queue-and-playlists) | Add songs to the queue with **X**, create playlists, and add, remove or move items in playlists you can edit |
+| [Playback device](#playback-device) | Choose the handheld or any of your Spotify Connect devices |
+| [Volume sliders](#volume-sliders) | Spotify and other audio separately, or one **Game / Spotify balance** slider while music plays on the handheld |
+| [Listen on this handheld](#listen-on-this-handheld) | Install Soloist from Spotify, or use the Spotify (Flatpak) app; nothing starts until you ask |
+| [Sleep timer](#sleep-timer) | Pause after 1 to 240 minutes, also while the Quick Access menu is closed |
+| [About](#about) | See the version and download verified updates from GitHub |
+
+**Paste from phone** brings the Client ID and the Soloist key over from a phone by QR code,
+so you never type a long key on the handheld.
 
 ## Requirements
 
 | Requirement | Details |
 |---|---|
-| System | SteamOS with [Decky Loader](https://decky.xyz) and a working desktop audio session |
-| Tested handheld | Lenovo Legion Go 2 on **SteamOS 3.10** and **Decky Loader 3.2.8** |
-| Spotify account | Spotify Premium and an internet connection |
-| Account connection | Your own Spotify Web API app **Client ID** |
-| Local playback | **Soloist:** your own API key, Linux x86_64 or AArch64. **Spotify Flatpak:** `com.spotify.Client`, `busctl` and a signed-in desktop app |
-| Other audio / Balance | PipeWire with `pw-dump` and `pw-cli`; Balance also requires a Spotify device with remote volume control |
+| Device | Built for SteamOS handhelds; tested on the **Lenovo Legion Go 2** only |
+| System | SteamOS in Gaming Mode with [Decky Loader](https://decky.xyz) (tested on SteamOS 3.9.5 with Decky Loader 3.3.1) |
+| Spotify | A **Premium** account and your own Spotify developer app (its **Client ID**); see [Quick start](#quick-start) |
+| Player on the handheld | **Soloist:** your own Soloist key, Linux x86_64 or AArch64. **Spotify (Flatpak):** `com.spotify.Client` from Discover, signed in |
+| Audio | PipeWire with `pw-dump` and `pw-cli`, as in SteamOS |
+| Internet | For Spotify; GitHub only when you check for plugin updates |
 
----
+On the Legion Go 2 these were checked with a real account: sign-in in the handheld's
+browser, **Paste from phone**, library, search, queue, playlists you only follow, playback
+devices, the Soloist player (start, stop, update, and that it stops with the plugin), the
+balance during a game (also with DeckyEQ on), Decky restarts and CPU use. The Spotify
+(Flatpak) player was checked starting and stopping, but not yet with a signed-in account;
+sleep and resume and longer sessions have not been checked yet. Other handhelds have not
+been tested.
 
 ## Installation
 
-1. Install [Decky Loader](https://decky.xyz) if it is not already installed.
-2. Download **SpotiDeck-&lt;version&gt;.zip** from the [latest release](https://github.com/Rayekkk/SpotiDeck/releases/latest), or build it from source below.
-3. In Gaming Mode, open **Quick Access Menu → Decky → Settings**, turn on **Developer mode** under **General**, then open **Developer**.
-4. Choose **Install Plugin from ZIP File** and select the archive.
-5. Open the plugin and complete [Spotify setup](#spotify-setup).
+1. Install [Decky Loader](https://decky.xyz) if you do not already have it.
+2. Download `SpotiDeck-<version>.zip` from [Releases](https://github.com/Rayekkk/SpotiDeck/releases/latest).
+3. In Gaming Mode, open **Quick Access Menu → Decky → Settings** and turn on **Developer mode** under **General**.
+4. Open **Developer**, choose **Install Plugin from ZIP** and select the archive.
+5. Open **SpotiDeck** in Decky and follow [Quick start](#quick-start).
 
-The package contains one `SpotiDeck` folder. Open **SpotiDeck** in the Decky menu after
-installation.
+No terminal commands are needed.
+
+**Rayek's store:** **About → Use Rayek's store** sets Decky's store channel to Rayek's store
+(`https://decky.rayek.workers.dev`) after you confirm, so Decky's **Store** tab lists Rayek's plugins and offers
+their updates. Plugins from the official store stay installed, but get no update offers while it is selected;
+switch back in **Decky Settings → General → Store channel → Default**.
+
+### Updating
+
+1. Open **More → Settings → About → Check for updates**.
+2. Choose **Download &lt;version&gt;**; the ZIP appears in your Downloads folder.
+3. Install it through **Decky Settings → Developer → Install Plugin from ZIP**.
+
+SpotiDeck never installs anything by itself, and it contacts GitHub only when you press a
+button. Updating the plugin does not update Soloist: that is **Update player** (see
+[Listen on this handheld](#listen-on-this-handheld)).
 
 <details>
-<summary><b>Building from source</b></summary>
+<summary><b>How updates are checked</b></summary>
 
-<br>
-
-Requires Node.js 22+. Clone the repository and build the plugin:
-
-```bash
-git clone https://github.com/Rayekkk/SpotiDeck.git
-cd SpotiDeck
-npm ci
-npm run build
-npm run package
-```
-
-Run **build before package**. Packaging checks the existing frontend build and creates
-`artifacts/SpotiDeck-<version>.zip` with its `.sha256`. Install that archive through Decky;
-a checkout containing `node_modules` is not an installation package.
-
-The ZIP contains the backend, the built panel with its source map, and the licences (and
-for `@decky/api` the source) of bundled dependencies under `third_party/`. Credentials,
-the browser preview, Python caches and the Soloist executable are excluded.
+Only stable releases are offered, and only a `SpotiDeck-X.Y.Z.zip` that a GitHub Actions run in
+this repository uploaded to the release. Before the ZIP is saved, SpotiDeck checks its SHA-256
+digest, size, contents, plugin name and version. The digest proves the file arrived intact,
+not who built it; `gh attestation verify SpotiDeck-X.Y.Z.zip --repo Rayekkk/SpotiDeck` shows
+that GitHub Actions built it from this repository. A failed download never leaves a
+half-written ZIP behind.
 
 </details>
 
----
+<details>
+<summary><b>Updating from 1.x</b></summary>
 
-## Spotify setup
+- Your sign-in, Client ID, Soloist key and player choice are kept.
+- Signing in on a phone (**Phone QR**) is gone. Sign in in the handheld's browser; bring the
+  Client ID and the Soloist key over with **Paste from phone**.
+- **Balance** now changes only music playing on the handheld. While music plays on another
+  device, the balance slider waits and that device keeps its own volume.
+- Plugin updates moved from Settings to **Settings → About**.
 
-**Soloist is the default and recommended player.** Both players provide responsive
-playback controls. In our Legion Go 2 tests, Soloist used much less memory and less
-power; the difference depends on the device and playback settings. Spotify (Flatpak)
-is an optional alternative for using the full desktop app and its downloads.
-An explicitly selected player is preserved across restarts and plugin updates.
+[CHANGELOG.md](CHANGELOG.md) lists everything that changed.
 
-### Alternative player: Spotify Flatpak
+</details>
 
-1. Install **Spotify** (`com.spotify.Client`) from Discover in Desktop mode and sign in
-   with the same Spotify account connected to SpotiDeck.
-2. In **More → Settings → Listen on this handheld**, select **Spotify (Flatpak)**.
-3. Use **Open Spotify** to manage the app. Choose this computer in Spotify and play a
-   song once; SpotiDeck links the Connect device after verifying local playback.
-4. Return to the game. Play/pause, skipping, seeking, volume and balance are available
-   in QAM. Search, playlists and queue operations continue to use Spotify's Web API.
+### Uninstalling
 
-Downloads and audio quality are managed in the Spotify app. Downloaded content can
-play offline; SpotiDeck's online catalog and queue do not become an offline library.
-Closing QAM keeps Spotify running; **Stop Spotify** or switching to Soloist closes it.
-Selecting Soloist again preserves its saved key and pairing. The Flatpak package is
-maintained by the Flathub community, independently of Spotify.
+Remove SpotiDeck in **Decky Settings → Plugins**. Soloist stops and the volume of other apps
+returns to normal. Your sign-in and keys stay in `~/homebrew/settings/SpotiDeck`, the
+downloaded Soloist and its pairing in `~/homebrew/data/SpotiDeck`; choose **Sign out** first
+to forget the sign-in, keys and pairing, then delete those folders to remove everything. The
+Spotify (Flatpak) app is yours and stays installed.
 
-### Soloist setup
+## Quick start
 
-There are two separate credentials:
+Open SpotiDeck and choose **Connect Spotify**. The account page lists four steps:
 
-| Credential | What it enables |
+1. **Create a Spotify app:** open the [Spotify developer dashboard](https://developer.spotify.com/dashboard),
+   choose **Create app** and select **Web API**. If you sign in with another Spotify account
+   than the app's owner, add that account under **User Management**.
+2. **Add the redirect URI:** add exactly `http://127.0.0.1:43891/callback` in the app's
+   settings and save.
+3. **Enter the Client ID:** type it, or choose **Paste from phone**.
+4. **Connect:** choose **Connect to Spotify** and sign in on Spotify's own page in the
+   handheld's browser.
+
+No Client Secret is used, and your password is entered only on Spotify's own page.
+
+**Paste from phone:** scan the QR code with a phone on the same Wi-Fi. The page links to the
+Spotify dashboard and to the [Soloist page](https://developer.spotify.com/dashboard/soloist)
+for the player key, copies the redirect URI with one tap and takes the Client ID, the
+Soloist key or both. Choose **Send** and Settings fills in by itself.
+
+To listen on the handheld:
+
+1. In **More → Settings → Listen on this handheld**, choose **Install player from Spotify**.
+2. Get your key with **Get a player key** (or [Spotify's Soloist guide](https://developer.spotify.com/documentation/soloist/concepts/authentication)),
+   paste it into **Player key** and choose **Save key**, or use **Paste from phone**.
+3. Choose **Start player on this handheld**.
+4. The first time, open Spotify on your phone on the same network and select **SpotiDeck**
+   once to pair the player.
+
+From then on, **Start player on this handheld** on the main page starts the player and
+selects it; choose a song when you are ready.
+
+## Using SpotiDeck
+
+| Control | Action |
 |---|---|
-| **Web API Client ID** | Account sign-in, library browsing, search and playback controls |
-| **Soloist API key** | Playing Spotify audio directly on the handheld |
+| A | Select, open a collection or play a song |
+| B | Go back one page |
+| X | Add the focused song to the queue |
+| D-pad | Move between controls; on the track position, 10 seconds per step |
 
-Each user supplies their own credentials. The Soloist key is only needed for local
-playback; SpotiDeck can also control an existing Spotify Connect device.
+### Player
 
-### Connect your account
+The main page shows the playing song, its position, previous, play/pause and next, and the
+[volume sliders](#volume-sliders). **More** holds shuffle, repeat and **Save to Liked Songs**
+for the song playing now, with the Queue, your library and Settings. Podcast episodes also
+get 15-second rewind and forward buttons.
 
-In the plugin, open **Connect Spotify**, or **More → Settings** if already connected. Settings lists the same steps:
+### Library and search
 
-1. **Create a Spotify app:** open the [Spotify developer dashboard](https://developer.spotify.com/dashboard), choose **Create app** and select Web API.
-   If you sign in with another Spotify account than the app's owner, add it under **User Management**.
-2. **Add the redirect URI:** add exactly `http://127.0.0.1:43891/callback` in the app's settings and save.
-   If Spotify shows "Invalid redirect URI", the address in your app does not match this one exactly.
-3. **Enter the Client ID:** type it, or choose **Paste from phone** (below).
-4. **Connect:** select **Connect to Spotify** and finish signing in on Spotify's page in the handheld's browser.
+**Playlists** opens your playlists and Liked Songs; **More → Your library** has saved albums,
+artists, podcasts, recent listening, your top songs and artists, and pinned collections. Each
+item has an options button to save it, pin it (up to 12) or add it to a playlist. A song you
+choose from a playlist or album plays inside it, so the rest of it plays next.
 
-No Client Secret is used. Your Spotify password is entered on Spotify's own sign-in page.
-The callback points to the handheld, so sign-in happens in its browser; a browser on
-another computer needs the SSH forwarding option below. Spotify ends a sign-in after six
-months; Settings then asks you to connect again. After updating from an earlier alpha,
-reconnect once when Settings asks for updated permissions.
+Spotify shows the songs only of playlists you own or collaborate on. A playlist you only
+follow opens with **Play** and **Shuffle**, a short explanation and, while it plays, **Up next**
+from the queue.
 
-### Paste from phone
+**Search** finds songs, albums, artists, playlists and podcasts, keeps your recent searches
+and loads more results on request.
 
-Typing a 32-character Client ID or a Soloist key on the handheld is slow. Choose
-**Paste from phone** next to the Client ID or the player key and scan the QR code with a
-phone on the same Wi-Fi. The page links to the Spotify dashboard, copies the redirect URI
-and takes the Client ID, the Soloist key or both; select **Send** and Settings fills in by itself.
+### Queue and playlists
 
-The page is served by the handheld only on its private LAN address, for five minutes, and
-closes after one successful send, on **Cancel** and when SpotiDeck stops. It is plain HTTP,
-so the phone encrypts what you paste with a one-time key that only the QR code carries
-(after `#`, which a browser never sends). A Soloist key cannot be replaced while the player runs.
+**X** on a song adds it to the queue; **More → Queue** shows what plays next, and choosing a
+song there plays it within the album or playlist playing now. You can create playlists and
+add, remove or move items in playlists you can edit. SpotiDeck checks that the playlist has
+not changed meanwhile before it edits anything. One copy of a song that is in a playlist
+twice cannot be removed here; use Spotify for that.
 
-### Play on the handheld
+### Playback device
 
-1. In **Settings → Listen on this handheld**, choose **Install player from Spotify**.
-2. Generate your personal key using [Spotify's Soloist authentication guide](https://developer.spotify.com/documentation/soloist/concepts/authentication).
-3. Paste it into **Player key** and choose **Save key** (or use **Paste from phone**), then **Start player**.
-4. Open the Spotify app on the same local network and select **SpotiDeck** once to pair the local player.
-5. On later sessions, use **Start player on this handheld** on the main page, or **Start player** in Settings. This starts and selects the local receiver; choose Play or a song when ready.
+**Playback device** lists the handheld and your other Spotify Connect devices. Choosing one
+shows **Connecting…** until the device confirms; it does not start music by itself.
 
-The local player stays off after a console restart or Decky reload, even if it was
-running before. Installation, saved credentials and opening the plugin do not start
-Soloist or transfer playback from your phone. The regular Play button controls the
-currently selected Spotify device. Once started, local playback continues when QAM closes.
+### Volume sliders
 
-The executable is downloaded separately from Spotify's servers. It is not included in
-the plugin ZIP. Your Soloist key is saved in the handheld's private settings; while the
-player runs it is also on Soloist's command line (see [How it works](#how-it-works)).
+Choose the mode in **More → Settings → Volume sliders**.
+
+**Separate** (default): **Music volume** sets the volume of the Spotify device playing now;
+**Other audio** lowers everything else on the handheld (games, browser, system sounds)
+without changing their own volume or mute settings.
+
+**Balance**: one **Game / Spotify balance** slider. In the centre both play at 100%; moving
+left lowers only Spotify, moving right lowers only other audio.
+
+| Slider position | Other audio | Spotify |
+|---|---|---|
+| Fully left | 100% | 0% |
+| Halfway to the left | 100% | 50% |
+| **Centre** | **100%** | **100%** |
+| Halfway to the right | 50% | 100% |
+| Fully right | 0% | 100% |
+
+Balance works only while Spotify plays on the handheld. While music plays on another device
+or nothing plays, other audio returns to 100% and the slider waits; SpotiDeck never changes
+another device's volume in this mode.
+
+### Listen on this handheld
+
+**Soloist** is the default and recommended player: in Legion Go 2 tests it used much less
+memory and power than the desktop app. Settings shows until when the installed Soloist build
+is valid (Spotify builds expire after 90 days); 14 days before that, the main page asks you
+to choose **Update player**, which stops the player, updates it from Spotify and starts it
+again.
+
+**Spotify (Flatpak)** is the full desktop app, for its downloads and settings. Install
+**Spotify** from Discover in Desktop mode, sign in with the same account, then choose
+**Spotify (Flatpak)** in **Listen on this handheld** and **Start Spotify**. Play a song in it
+once; SpotiDeck links it after it hears the music on the handheld. Switching back to Soloist
+asks first, because it closes the app.
+
+The player never starts by itself: not after installing, signing in, opening the panel, a
+console restart or a Decky reload. Once started, music keeps playing when you close the Quick
+Access menu or start a game.
+
+### Sleep timer
+
+**More → Sleep timer** pauses the music after 1 to 240 minutes, also while the Quick Access
+menu is closed. It ends when you sign out or SpotiDeck stops, and does not survive a restart.
+
+### About
+
+**More → Settings → About** shows the installed version, author and licence, Rayek's store and
+the update check described in [Updating](#updating).
+
+## Troubleshooting
+
+| What you see | What to do |
+|---|---|
+| "Invalid redirect URI" on Spotify's page | The redirect URI in your Spotify app must be exactly `http://127.0.0.1:43891/callback`. |
+| Sign-in says the account is not allowed | Add that Spotify account under **User Management** in your Spotify app. |
+| Sign-in says Premium is required | Spotify allows playback control only for Premium accounts. |
+| **Connect to Spotify** is unavailable | Read the sentence under it: usually the Client ID from step 3 is missing. |
+| The handheld is not in **Playback device** | Choose **Start player on this handheld**; the first time, pair it from the Spotify app on your phone. |
+| The QR code expired | Choose **Paste from phone** again for a new code; each code works for 5 minutes. |
+| The phone cannot open the QR page | Phone and handheld must be on the same Wi-Fi, and the network must let devices reach each other. |
+| "This player build has expired" | Choose **Update player**. |
+| **Balance works when Spotify plays on this handheld.** | Music plays on another device or nothing plays; start the player on the handheld or choose it in **Playback device**. |
+| **Other audio is unavailable on this device.** | PipeWire, `pw-dump` or `pw-cli` is missing from the session. |
+| A playlist shows **Play** and **Shuffle** but no songs | Spotify lists songs only for playlists you own or collaborate on; the playlist still plays. |
+| **Try again** counts down | Spotify limits requests for a moment; SpotiDeck tries again when it may. |
+| Update check or download failed | Read the error and retry; GitHub may limit requests for a while. |
 
 <details>
-<summary><b>Optional sign-in from a Windows browser</b></summary>
+<summary><b>Signing in from a computer's browser</b></summary>
 
-<br>
-
-Use a trusted SSH connection to forward the callback to the handheld. Replace the account
-and hostname, then keep this command running while signing in:
+The redirect URI points to the handheld itself, so sign-in normally happens in its browser.
+To sign in from a computer instead, forward the callback over a trusted SSH connection and
+keep it running while you sign in:
 
 ```powershell
 ssh -N -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes -L 127.0.0.1:43891:127.0.0.1:43891 HANDHELD_USER@HANDHELD_HOST
 ```
 
-Start **Connect to Spotify** in the installed plugin and open its newly generated
-Spotify authorization URL in the Windows browser. Keep the tunnel open until the plugin
-confirms the connection. Each sign-in attempt expires after five minutes.
-
-The browser preview (`npm run dev`) does not configure the handheld or complete its sign-in flow.
+Start **Connect to Spotify** on the handheld and open the Spotify address it shows in the
+computer's browser. Each sign-in attempt expires after five minutes.
 
 </details>
 
----
-
-## Usage
-
-The main page contains the current track, seek bar, playback buttons and audio sliders.
-**Playlists**, **Search**, **Playback device** and **More** appear underneath.
-
-| Control | Action |
-|---|---|
-| **A** | Select a menu item, open a collection or play a track |
-| **B** | Return to the previous plugin page |
-| **X** | Add a supported, focused track row to the queue |
-| **D-pad** | Navigate native controls and adjust a focused slider |
-
-Open **More** for shuffle, repeat, saving the current track, Queue, Saved albums and
-Settings. Search runs when submitted and offers **Load more** for additional results.
-
-**More → Your library** contains artists, podcasts, recent listening, personal top items
-and pinned collections. Each collection or track has an options button for saving,
-pinning or playlist actions. Selected playlist and album tracks retain their original
-playback context. Starting from Liked Songs queues up to the next 100 available tracks.
-
-Playlist edits check current access and revision before changing anything. Removing one
-occurrence of a duplicated track is blocked because the documented API removes by URI;
-use Spotify to remove that particular occurrence. Browsing contents of playlists you do
-not own or collaborate on remains limited by Spotify's development-mode API.
-
-Set or cancel the **Sleep timer** under More. It continues while QAM is closed and is
-cancelled when the account changes or the plugin unloads. It does not survive a reboot.
-
-### Volume modes
-
-Open **More → Settings → Volume sliders** and select **Separate** or **Balance**.
-
-**Separate** is the default. **Music volume** controls the selected Spotify device.
-**Other audio** controls the handheld's remaining playback streams, including games,
-browsers and system sounds, while preserving their individual volume and mute settings.
-
-**Balance** starts in the centre with **both sources at 100%**. Move left to lower only
-Spotify; move right to lower only other audio. The labels show the resulting source
-volumes, not a percentage split of one shared volume.
-
-| Slider position | Other audio | Spotify |
-|---|---|---|
-| Fully left | 100% | 0% |
-| Halfway from centre to left | 100% | 50% |
-| **Centre** | **100%** | **100%** |
-| Halfway from centre to right | 50% | 100% |
-| Fully right | 0% | 100% |
-
-Later selections reuse the saved balance position. Switching back to Separate keeps the
-current levels. Spotify volume follows the selected Connect device; Other audio always
-controls this handheld. For Other audio, 100% means no additional attenuation of the
-application's own volume.
-
-Closing QAM keeps music and the local mixer running. Unloading the plugin stops its
-local player and restores the audio streams it still controls. Saved preferences remain
-available on the next load.
-
----
-
-## Plugin updates
-
-Open **More → Settings → Plugin updates** and choose **Check for updates**. The plugin
-compares its installed version with the latest stable release in this repository.
-If a newer version has a verified installation ZIP, choose **Download VERSION**.
-
-The ZIP is saved to the handheld user's Downloads folder; the panel shows its full path.
-Install it through **Decky Settings → Developer → Install Plugin from ZIP File**. Checking and
-downloading do not restart playback or replace the running plugin automatically.
-
-Release downloads verify GitHub's SHA-256 digest, size, plugin identity and version before
-publishing the completed file. Checks run only when requested. If no release has been
-published yet, the panel says so. These controls update SpotiDeck; **Update player from
-Spotify** separately updates the Soloist audio engine.
-
----
+**Reporting a problem:** include the plugin version, SteamOS version, console, the player you
+use (Soloist or Spotify (Flatpak)), what the panel says, and what you did.
+[CHANGELOG.md](CHANGELOG.md) lists the changes in each version.
 
 ## How it works
 
-| Component | Role |
-|---|---|
-| **Decky interface** | React panel using native Steam focus groups, buttons, text inputs and sliders |
-| **Spotify Web API** | OAuth PKCE sign-in, library data, search and playback commands |
-| **Spotify Soloist** | Optional local audio engine exposed as a Spotify Connect device |
-| **PipeWire mixer** | Temporary volume adjustments for playback streams other than Spotify |
-
-The panel opens with local settings and available cached playback immediately. Spotify
-profile, playback and saved balance updates run in the background, so a slow profile
-request does not block the menus or an already available player. During startup the
-visible panel checks progress about once per second, then returns to a 15-second interval.
-Transient failures use a short retry delay; Spotify's longer rate limits are respected.
-
-Accepted pause/resume, seek and volume commands update the panel immediately, with
-protection against older status responses. Changes made in another Spotify app can take
-until the next refresh to appear when controlling a remote Connect device. For the local
-Soloist player, a private loopback WebSocket receives playback, position and queue events.
-Library and search results are cached and paginated.
-
-Selecting a playback device sends one command and shows **Connecting** until the
-receiver confirms the change. The list refreshes automatically. If the current session
-contains no music, a remote choice shows **Selected · Choose a song to play**; the next
-explicit playback action targets that device without starting music merely to select it.
-
-Other-audio adjustments leave the system output volume, microphones and Spotify streams
-alone. New playback streams are lowered within a fraction of a second while attenuation
-is active. Streams of virtual outputs such as DeckyEQ are left alone, because Spotify plays
-through them too. Normal application volumes are not saved at the reduced level, so a game closed
-while muted is not permanently remembered as muted by the plugin.
-
-Tokens, the Soloist key and settings live outside the plugin's code directory, with
-private file permissions and atomic saves. Signing out clears account credentials and
-local-player pairing and stops local playback; the music cache may remain. SpotiDeck hands
-the Soloist key to Soloist on its standard input (`soloist setup-api-key`), so the key does
-not appear in process listings such as `ps`. Only a Soloist build older than 1.4, which
-cannot read it that way, gets the key as a startup argument.
-
----
-
-## Troubleshooting
-
 <details>
-<summary><b>Sign-in does not finish, or Spotify rejects the account</b></summary>
+<summary><b>Spotify, the local player and sign-in</b></summary>
 
-<br>
+The panel talks to SpotiDeck's backend, which uses Spotify's Web API for the library,
+search and playback commands (OAuth with PKCE, no Client Secret). Soloist is Spotify's own
+player for devices: SpotiDeck downloads it from Spotify's servers (it is not in the plugin
+ZIP), starts it on request as a Spotify Connect device, and follows its playback, position
+and queue over a private local connection. The Spotify (Flatpak) app is controlled through
+its standard media interface.
 
-Check the Client ID, the exact redirect URI and the account's access to your developer
-app. Complete sign-in on the handheld or through the callback tunnel above. Start a new
-attempt if the five-minute window has expired.
+The account file (sign-in, Client ID, Soloist key) lives in `~/homebrew/settings/SpotiDeck`,
+readable only by your user, and is saved atomically with a last good copy. Nothing from it
+reaches the logs or the panel. The Soloist key is handed to Soloist on its standard input,
+so it does not show in process lists such as `ps`.
 
-Spotify applies Premium and user-access limits to development-mode apps. See the
-[official development-mode guide](https://developer.spotify.com/documentation/web-api/tutorials/february-2026-migration-guide)
-for the current rules.
+**Paste from phone** serves a page only on the handheld's private network address, for five
+minutes, and closes after one successful send. The page is plain HTTP, so the phone encrypts
+what you paste with a one-time key that only the QR code carries (after `#`, which a browser
+never sends).
 
 </details>
 
 <details>
-<summary><b>Nothing is playing, or the local device is missing</b></summary>
+<summary><b>Other audio and the balance</b></summary>
 
-<br>
-
-In Settings, check that the local player is installed and has a saved key. Use
-**Start player on this handheld** on the main page to start it. Pair it once through
-the Spotify app on the same network. After each manual start, SpotiDeck selects it;
-**Playback device** also lets you choose it manually. An account connection alone
-does not start music.
-
-To replace a stopped or outdated Soloist build, stop the player, choose **Update player
-from Spotify**, then start it again. Downloads come from
-[Spotify's official build service](https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates).
+Other audio lowers the playback streams of other apps through PipeWire. It leaves the system
+volume, microphones and Spotify's own stream alone, and it skips virtual outputs such as
+DeckyEQ's, because Spotify plays through them too. New streams are lowered within a fraction
+of a second while it is active. App volumes are never saved at the lowered level, and when
+SpotiDeck stops, updates or is turned off, every stream it lowered goes back.
 
 </details>
-
-<details>
-<summary><b>Other audio or Balance is unavailable</b></summary>
-
-<br>
-
-Other audio requires the handheld user's working PipeWire session, `pw-dump` and
-`pw-cli`. Balance additionally needs an available Spotify device that supports remote
-volume control. At the centre, both sources should read 100%.
-
-The Other audio slider affects local playback streams, not another Connect device or the
-hardware master volume. Apps that also manipulate PipeWire soft gains are outside the
-verified configuration.
-
-</details>
-
-<details>
-<summary><b>A playlist opens but its tracks cannot be loaded</b></summary>
-
-<br>
-
-Spotify can restrict playlist access for development-mode apps. The panel reports the
-read error; try a playlist owned by your account. The playlist playback action remains
-available when Spotify permits playback.
-
-SpotiDeck supports music tracks, albums, playlists, artists and podcasts. Offline
-downloads, lyrics, quality selection and the Spotify Home feed are not implemented.
-
-</details>
-
----
 
 ## Development
 
-Requires Node.js 22+ and Python 3.14.
+<details>
+<summary><b>Build, test and package from source</b></summary>
+
+Requires Node.js 24 and Python 3.14 (the version Decky Loader 3.3.1 and SteamOS use).
 
 ```bash
 npm ci
-npm run check          # everything below in order
-npm run typecheck
-npm run test:backend   # Python unittest, warnings as errors
-npm run test:frontend  # Vitest panel tests
-npm run build          # rollup, then scripts/check-build.mjs
+npm run typecheck      # frontend types
+npm run test:backend   # Python backend tests, warnings as errors
+npm run test:frontend  # panel tests
+npm run build          # compile and check the frontend
 npm run package        # artifacts/SpotiDeck-<version>.zip and .sha256
 ```
 
-The backend suite uses isolated settings and mocked service/audio calls. Frontend tests
-exercise navigation, pending requests, playback state and both volume modes.
+`npm run check` runs all of these in order. Install the ZIP through Decky's **Install Plugin
+from ZIP**. The tests use simulated Spotify, player and audio backends. `npm run dev` starts a
+browser preview of the panel with fictional music; it does not play audio or connect to
+Spotify.
 
-Run `npm run dev` and open [the local preview](http://127.0.0.1:5173/). It renders the same
-App component in a QAM-sized frame with fictional music and simulated playback. It does
-not play audio or connect to your Spotify account.
+</details>
 
 ---
 
 ## Credits
 
+- [Spotify Web API](https://developer.spotify.com/documentation/web-api) and [Spotify Soloist](https://developer.spotify.com/documentation/soloist) - account access, playback control and the local player
+- [PipeWire](https://pipewire.org) - the audio graph behind the volume sliders
 - [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) and [Decky UI](https://github.com/SteamDeckHomebrew/decky-frontend-lib) - the plugin platform and native controls
-- [Spotify Web API](https://developer.spotify.com/documentation/web-api) and [Spotify Soloist](https://developer.spotify.com/documentation/soloist) - account access, playback control and the local audio engine
 - [decky-apple-music](https://github.com/BrielleG116/decky-apple-music) - the original interaction reference for a service-inspired Decky interface
 
-Built by Rayek. SpotiDeck is an independent implementation and is not affiliated with
-or endorsed by Spotify AB.
+SpotiDeck is an independent project and is not affiliated with or endorsed by Spotify AB.
+Component licenses are recorded in [NOTICE](NOTICE).
 
 ---
 
 ## License
 
-BSD-3-Clause - see [LICENSE](LICENSE). Bundled dependency notices and source information are listed
-in [NOTICE](NOTICE). Spotify Soloist is downloaded separately and remains subject to
-Spotify's terms.
+BSD 3-Clause - see [LICENSE](LICENSE) and [NOTICE](NOTICE). The bundled `@decky/api` is
+LGPL-2.1; its license and source ship in the plugin ZIP. Spotify Soloist is downloaded
+separately and remains subject to Spotify's terms.
 
 ---
 
@@ -430,14 +372,16 @@ The AI was used to:
 
 - write the Python backend, the Spotify Web API, Soloist and PipeWire integration and the
   Decky panel;
-- build the automated test suites (about 425 tests; the backend's run on Linux and Windows);
+- build the automated test suites (about 640 tests; the backend's run on Linux and Windows
+  for every change);
 - audit the code for bugs, security issues and wasted work, with every finding checked by
   independent review passes and, where possible, reproduced before it was fixed;
 - research Spotify's Web API, Soloist and the Spotify Flatpak app, and write this
   documentation.
 
-Nothing here is untested AI output. I tested the plugin on my Legion Go 2 in the real QAM:
-sign-in, library reads, transport and seeking, A/B/D-pad navigation, and the game/Spotify
+Nothing here is untested AI output. I tested the plugin on my Legion Go 2 in Gaming Mode:
+sign-in and **Paste from phone** from a real phone, library and playback, A/B/D-pad
+navigation, the Soloist player across Decky restarts and updates, and the game/Spotify
 balance by ear during gameplay. Features were held back until they behaved correctly on the
 real device, and two rules were kept as hard requirements: account tokens and keys stay in
 private files and never reach logs or the panel, and the player never starts or takes over
