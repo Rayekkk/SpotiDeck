@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [2.1.0] - 2026-12-08
 
 ### ✨ Added
 
@@ -10,8 +10,17 @@
 
 ### 🔧 Changed
 
-- **Updates:** **Update to <version>** downloads the release and opens Decky's install window; no more installing
+- **Updates:** **Update to &lt;version&gt;** downloads the release and opens Decky's install window; no more installing
   the ZIP by hand.
+- **Panel:** while music is paused on this handheld the panel checks for changes every 5 seconds instead of every
+  second, and **Devices** refreshes its list every 10 seconds instead of every 3.
+
+### 🐛 Fixed
+
+- **Balance:** Sign out and **Stop** bring other apps back to full volume at once, also without internet.
+- **Queue:** a song from **Up next** is no longer sent a second time when Spotify refuses it (for example its request
+  limit); its message is shown.
+- **Flatpak:** the Spotify (Flatpak) state no longer freezes after an unexpected reply from the app.
 
 ## [2.0.0] - 2026-12-03
 
