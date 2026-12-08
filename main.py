@@ -19,6 +19,7 @@ from spotideck.service import Service  # noqa: E402
 from spotideck.spotify import Spotify, SpotifyError  # noqa: E402
 from spotideck.storage import Store  # noqa: E402
 
+dk_rpc.end_listener_at_eof(decky)  # else Decky 3.3.1 may SIGKILL a stop (DeckyKit DECKY-PITFALLS §1)
 _ready = asyncio.Event()
 
 
