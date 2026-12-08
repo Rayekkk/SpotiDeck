@@ -318,6 +318,6 @@ export const about = {
   description: 'Your Spotify library and game audio balance in the Quick Access menu.',
   license: 'BSD-3-Clause',
   source: 'github.com/Rayekkk/SpotiDeck',
-  notes: 'Copyright (c) 2026 Rayekkk. Independent plugin, not affiliated with Spotify. Dependency notices are included in the plugin package.',
+  notes: 'Copyright (c) 2026 Rayek. Independent plugin, not affiliated with Spotify. Dependency notices are included in the plugin package.',
   credits: [['Spotify Soloist', 'The optional local player, downloaded from Spotify on this handheld. Not included in SpotiDeck.']] as Array<[string, string]>,
 };
