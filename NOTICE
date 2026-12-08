@@ -1,7 +1,7 @@
 SpotiDeck
 Copyright (c) 2026 Rayek. Original plugin code is licensed under BSD-3-Clause.
 
-The plugin bundles @decky/api 1.1.3, Copyright the SteamDeckHomebrew contributors,
+The plugin bundles @decky/api 1.2.0, Copyright the SteamDeckHomebrew contributors,
 licensed under LGPL-2.1. Its license and source are included in the plugin ZIP
 under third_party/decky-api.
 https://github.com/SteamDeckHomebrew/loader-api
