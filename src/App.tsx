@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { AboutPage, UpdateSection } from './about';
+import { AboutPage, UpdateSection, UpdateBanner } from './about';
 import type { UpdateController } from './about';
 import { Action, Group } from './platform';
 import { Icon } from './icons';
@@ -107,6 +107,7 @@ export function App({ client, updates, visible = true }: { client: Client; updat
       <IconButton icon="back" label={common.goBack} onClick={goBack} preferredFocus={['search', 'devices', 'settings', 'about'].includes(route) && !params.section}/>
       <h2>{title}</h2>
     </header>}
+    {updates && route === 'main' && <UpdateBanner controller={updates} onOpen={() => navigate('about', titles.about)}/>}
     {message && <div className="sp-banner" role="alert">
       <span>{message}</span>
       {error && <IconButton icon="close" label={common.dismissError} onClick={() => setError(null)}/>}

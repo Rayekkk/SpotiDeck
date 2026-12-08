@@ -21,7 +21,7 @@ const updater = (client: ReturnType<typeof previewClient>) => {
 const button = (name: string | RegExp) => screen.getByRole('button', { name });
 
 describe('About', () => {
-  it('opens from Settings with the shared page, checks for updates on request and returns to its row', async () => {
+  it('opens from Settings with the shared page, checks for updates and returns to its row', async () => {
     const client = previewClient();
     client.updatesCheck = vi.fn(client.updatesCheck);
     render(<App client={client} updates={updater(client)}/>);
@@ -32,10 +32,10 @@ describe('About', () => {
     expect(screen.getByText(`Version ${version}`)).toBeTruthy();
     expect(screen.getByText(/Rayek · BSD-3-Clause · github.com\/Rayekkk\/SpotiDeck/)).toBeTruthy();
     expect(screen.getByText("Rayek's store")).toBeTruthy();
-    expect(screen.getByText(`Installed version ${version}`)).toBeTruthy();
-    expect(client.updatesCheck).not.toHaveBeenCalled();
+    expect(client.updatesCheck).toHaveBeenCalledOnce();  // the main page's own check
+    expect(await screen.findByText('No public release yet')).toBeTruthy();  // its result is the status row
     await userEvent.click(button('Check for updates'));
-    expect(client.updatesCheck).toHaveBeenCalledOnce();
+    expect(client.updatesCheck).toHaveBeenCalledTimes(2);
     expect(await screen.findByText('No public release yet')).toBeTruthy();
     await userEvent.keyboard('{Escape}');
     expect(document.activeElement).toBe(button('About'));

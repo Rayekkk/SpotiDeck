@@ -13,6 +13,9 @@ export const Field = ({ ref, label, description, children, focusable, onActivate
     <div>{label}{children}</div>{description && <small>{description}</small>}</div>;
 export const ButtonItem = ({ children, onClick, disabled }: any) =>
   <button type="button" className="sp-action sp-secondary" onClick={onClick} disabled={disabled}>{children}</button>;
+export const ToggleField = ({ label, description, checked, onChange }: any) =>
+  <label className="preview-field"><input type="checkbox" checked={checked} onChange={e => onChange?.(e.target.checked)}/>
+    <span>{label}</span>{description && <small>{description}</small>}</label>;
 export const Spinner = () => <div role="progressbar" aria-label="Loading"/>;
 export const Focusable = ({ children, className }: any) => <div className={className}>{children}</div>;
 export const ConfirmModal = ({ strTitle, strDescription, strOKButtonText, strCancelButtonText, onOK, onCancel, closeModal }: any) =>

@@ -7,6 +7,7 @@ import { SpotiDeckIcon } from './SpotiDeckIcon';
 export default definePlugin(() => {
   // One updater per plugin instance: leaving About or closing the QAM keeps its progress.
   const updates = new UpdateController({ check: client.updatesCheck, download: client.updatesDownload }, 'spotideck');
+  updates.watch();
   function Content() { const visible = useQuickAccessVisible(); return <App client={client} updates={updates} visible={visible}/>; }
   return {
     name: 'SpotiDeck',

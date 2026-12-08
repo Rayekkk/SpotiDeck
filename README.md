@@ -48,7 +48,7 @@ so you never type a long key on the handheld.
 | Spotify | A **Premium** account and your own Spotify developer app (its **Client ID**); see [Quick start](#quick-start) |
 | Player on the handheld | **Soloist:** your own Soloist key, Linux x86_64 or AArch64. **Spotify (Flatpak):** `com.spotify.Client` from Discover, signed in |
 | Audio | PipeWire with `pw-dump` and `pw-cli`, as in SteamOS |
-| Internet | For Spotify; GitHub only when you check for plugin updates |
+| Internet | For Spotify; GitHub for plugin updates (when Decky starts, then once a day) |
 
 On the Legion Go 2 these were checked with a real account: sign-in in the handheld's
 browser, **Paste from phone**, library, search, queue, playlists you only follow, playback
@@ -76,11 +76,12 @@ switch back in **Decky Settings → General → Store channel → Default**.
 ### Updating
 
 1. Open **More → Settings → About → Check for updates**.
-2. Choose **Download &lt;version&gt;**; the ZIP appears in your Downloads folder.
-3. Install it through **Decky Settings → Developer → Install Plugin from ZIP**.
+2. Choose **Update to &lt;version&gt;**. The ZIP is checked, saved to your Downloads folder and Decky's install
+   window opens.
+3. Confirm it. If you closed the window, **Install &lt;version&gt;** opens it again.
 
-SpotiDeck never installs anything by itself, and it contacts GitHub only when you press a
-button. Updating the plugin does not update Soloist: that is **Update player** (see
+SpotiDeck installs nothing without your confirmation. It asks GitHub for a new release when Decky starts,
+then once a day, and shows a green banner and Decky's update badge when there is one. Updating the plugin does not update Soloist: that is **Update player** (see
 [Listen on this handheld](#listen-on-this-handheld)).
 
 <details>
