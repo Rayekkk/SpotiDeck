@@ -271,6 +271,18 @@ class Service(Catalog):
         self.balance_target = (self.spotify.epoch, None)
         self.balance_error, self.balance_retry_at = None, 0
 
+    async def _release_here(self):
+        """The handheld stopped playing: the other apps get full volume now, not after the next Spotify read."""
+        async with self.audio_lock:
+            settings = self.audio_status()
+            if settings["mode"] != "balance":
+                return
+            try:
+                await self._release_balance(settings)
+            except Exception as error:
+                self.balance_error = str(error) if isinstance(error, SpotifyError) else "Cannot restore the volume of other apps."
+                self.balance_retry_at = time.monotonic() + 10
+
     def _balance_key(self, state):
         """The balance is applied once per local session (not per Connect ID) and released once elsewhere."""
         return (self.spotify.epoch, "local" if plays_here(state) else None)
@@ -833,6 +845,7 @@ class Service(Catalog):
         await self.spotify.disconnect()
         self.invalidate()
         await self.player.forget_session()
+        await self._release_here()
 
     async def set_engine(self, engine):
         """Switch the local player; everything bound to the previous receiver is dropped."""
@@ -859,6 +872,7 @@ class Service(Catalog):
             await self.cancel_device_selection()
             await self.cancel_auto_select()
             await self.player.stop()
+            await self._release_here()
         elif action == "update":
             # The install refuses a running player: stop it for the update and start it again only if it ran.
             if self.player.status().get("engine") == "flatpak":

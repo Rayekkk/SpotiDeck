@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { App } from '../src/App';
+import { ClientError } from '../src/client';
 import { Action, Group } from '../preview/platform';
 import { UpdateController } from '../src/about';
 import { previewClient, tracks } from '../preview/fixtures';
@@ -79,6 +80,21 @@ describe('Queue', () => {
     await userEvent.click(await screen.findByRole('button', { name: `Play ${tracks[2].title}` }));
     await waitFor(() => expect(client.command).toHaveBeenLastCalledWith('play', { uri: tracks[2].uri }));
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('does not play a queued song again when Spotify limits requests', async () => {
+    const client = previewClient();
+    await client.command('play', { uri: tracks[0].uri, contextUri: 'spotify:album:0000000000000000000001', position: 0 });
+    const play = client.command;
+    client.command = vi.fn(async (name: string, value?: unknown) => {
+      if ((value as { contextUri?: string } | undefined)?.contextUri) throw new ClientError('Spotify is limiting requests.', 'rate_limit', 5);
+      return play(name, value);
+    });
+    render(<App client={client}/>);
+    await openQueue();
+    await userEvent.click(await screen.findByRole('button', { name: `Play ${tracks[2].title}` }));
+    await waitFor(() => expect(screen.getByText('Spotify is limiting requests.')).toBeTruthy());
+    expect(client.command).toHaveBeenCalledOnce();
   });
 });
 

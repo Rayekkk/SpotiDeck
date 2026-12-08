@@ -69,10 +69,12 @@ export function useSnapshot(client: Client, visible: boolean) {
     const cooldown = (next.player.wsConnected && next.player.active) || next.player.selecting || next.deviceSelection?.pending
       ? 0 : retryMilliseconds(next.retryAfter);
     retryAt.current = Date.now() + cooldown;
+    const local = next.player.wsConnected && next.player.active;
+    // Paused on this handheld nothing moves, so 1 s reads are for playing music only.
     pollDelay.current = cooldown ? Math.max(1000, cooldown)
-      : next.refreshing || next.playbackPending || (next.player.wsConnected && next.player.active) || next.player.recovering
+      : next.refreshing || next.playbackPending || (local && next.playback?.playing) || next.player.recovering
         || next.player.selecting || next.deviceSelection?.pending ? 1000
-        : next.connecting || next.pasting ? 2000 : 15000;
+        : next.connecting || next.pasting ? 2000 : local ? 5000 : 15000;
   }
   // The state a change answered with, or a status read when it brought none (no read runs while sliders move).
   function settleWith(next: Snapshot | void) {

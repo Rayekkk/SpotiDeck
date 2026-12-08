@@ -54,3 +54,19 @@ it('does not render the panel again when a status read brings no change', async 
   expect(vi.mocked(client.snapshot).mock.calls.length).toBe(6);
   expect(commits).toBe(0);
 });
+
+it('reads every 5 s while music is paused on this handheld', async () => {
+  vi.useFakeTimers();
+  const client = previewClient();
+  const base = await client.snapshot();
+  base.player = { ...base.player, wsConnected: true, active: true };
+  base.playback = { ...base.playback!, playing: false };
+  client.snapshot = vi.fn(async (): Promise<Snapshot> => structuredClone(base));
+  render(<App client={client}/>);
+  await advance(0);
+  const reads = vi.mocked(client.snapshot).mock.calls.length;
+  await advance(4900);
+  expect(vi.mocked(client.snapshot).mock.calls.length - reads).toBe(0);
+  await advance(100);
+  expect(vi.mocked(client.snapshot).mock.calls.length - reads).toBe(1);
+});

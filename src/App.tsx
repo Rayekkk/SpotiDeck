@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { AboutPage, UpdateSection, UpdateBanner } from './about';
 import type { UpdateController } from './about';
+import { ClientError } from './client';
 import { Action, Group } from './platform';
 import { Icon } from './icons';
 import { Empty, IconButton, isPlayable } from './components/media';
@@ -22,6 +23,8 @@ import { Timer } from './pages/Timer';
 declare const __PLUGIN_VERSION__: string;  // plugin.json's version, put in place by rollup.config.js
 
 const noHistory: string[] = [];
+// Errors after which playing a queued song again outside its context cannot help.
+const refusals = new Set(['rate_limit', 'restricted', 'auth', 'pending', 'no_device']);
 
 /** `updates`: the plugin instance's updater (About, and the first read's failure); without it About has no Updates. */
 export function App({ client, updates, visible = true }: { client: Client; updates?: UpdateController; visible?: boolean }) {
@@ -51,7 +54,11 @@ export function App({ client, updates, visible = true }: { client: Client; updat
     const context = snapshot?.playback?.contextUri;
     if (!context || !/^spotify:(album|playlist):/.test(context)) return openMedia(item);
     // A song queued by hand is not in that context: it plays on its own, as before.
-    void run(() => client.command('play', { uri: item.uri, contextUri: context }).catch(() => client.command('play', { uri: item.uri })));
+    void run(() => client.command('play', { uri: item.uri, contextUri: context }).catch((error: unknown) => {
+      // A refusal that is not about the song's place in that context would only repeat and hide its message.
+      if (error instanceof ClientError && refusals.has(error.code)) throw error;
+      return client.command('play', { uri: item.uri });
+    }));
   });
   const showOptions = useStable((item: Media, context: ItemContext | null = null) =>
     navigate('actions', media.options(item.title), { item, context }));
@@ -86,7 +93,7 @@ export function App({ client, updates, visible = true }: { client: Client; updat
       case 'collection': return params.collection ? <Collection client={client} item={params.collection} play={openMedia} options={showOptions}
         command={command} run={run} busy={blocked} current={current} playing={!!playback?.contextUri && playback.contextUri === params.collection.uri}/> : null;
       case 'queue': return <Queue client={client} current={playback?.track} play={playQueued} busy={blocked}
-        live={visible && !!connected.player.wsConnected && !!connected.player.active} deviceId={playback?.device?.id}/>;
+        live={visible && !!connected.player.wsConnected && !!connected.player.active && !!playback?.playing} deviceId={playback?.device?.id}/>;
       case 'devices': return <Devices {...pageProps} settings={() => navigate('settings', devices.setup, { section: 'player' })} player={connected.player}
         selection={connected.deviceSelection} visible={visible}/>;
       case 'more': return <More {...pageProps} snapshot={connected} canControl={canControl} command={command} navigate={navigate}/>;

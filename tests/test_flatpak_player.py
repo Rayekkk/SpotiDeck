@@ -245,6 +245,22 @@ class RefreshTests(unittest.IsolatedAsyncioTestCase):
         await self.player.refresh()
         self.assertEqual(self.player._bus_owner.await_count, 2)
 
+    async def test_unexpected_refresh_error_does_not_end_the_watch(self):
+        calls = 0
+
+        async def refresh():
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise KeyError(0)
+            self.player._closed = True
+        self.player.refresh = refresh
+        self.player.owner = ':1.5'
+        with patch('spotideck.flatpak_player.asyncio.sleep', AsyncMock()):
+            await self.player._watch()
+        self.assertEqual(calls, 2)
+        self.assertIsNone(self.player.owner)
+
     async def test_new_instance_rechecks_owner_and_closed_app_closes_the_graph(self):
         await self.player.refresh()
         self.instance.stop()

@@ -67,3 +67,18 @@ it('does not restart device polling when a hidden panel receives an older respon
   await act(async () => { await vi.advanceTimersByTimeAsync(30000); });
   expect(client.devices).toHaveBeenCalledTimes(1);
 });
+
+it('reads the device list every 10 s while nothing is connecting', async () => {
+  vi.useFakeTimers();
+  const client = previewClient();
+  client.devices = vi.fn(client.devices);
+  render(<App client={client}/>);
+  await act(async () => {});
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Playback device' })); });
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  const reads = vi.mocked(client.devices).mock.calls.length;
+  await act(async () => { await vi.advanceTimersByTimeAsync(9900); });
+  expect(vi.mocked(client.devices).mock.calls.length - reads).toBe(0);
+  await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+  expect(vi.mocked(client.devices).mock.calls.length - reads).toBe(1);
+});

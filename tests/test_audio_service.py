@@ -387,6 +387,28 @@ class AudioServiceTests(unittest.IsolatedAsyncioTestCase):
         await self.read()
         self.assertEqual((self.local_writes, self.mixer.volume), ([100, 100], 50))
 
+    async def test_stop_and_sign_out_give_other_apps_full_volume_at_once(self):
+        self.player.stop = AsyncMock()
+        self.player.forget_session = AsyncMock()
+        self.spotify.disconnect = AsyncMock()
+        for action in ('stop', 'sign out'):
+            with self.subTest(action):
+                self.store.update(audio_mode='balance', audio_balance=75)
+                await self.read()
+                self.assertEqual(self.mixer.volume, 50)
+                # No Spotify read follows (offline, or signed out): the release must not wait for one.
+                self.spotify.request.side_effect = SpotifyError('Offline.', 'network')
+                await (self.service.player_action('stop') if action == 'stop' else self.service.disconnect())
+                self.assertEqual(self.mixer.volume, 100)
+                self.spotify.request.side_effect = self.spotify_request
+                self.service.invalidate()
+
+    async def test_stop_in_separate_mode_keeps_the_chosen_volume(self):
+        self.player.stop = AsyncMock()
+        await self.service.audio('other', 40)
+        await self.service.player_action('stop')
+        self.assertEqual(self.mixer.volume, 40)
+
     async def test_nothing_playing_does_not_lower_other_apps(self):
         self.store.update(audio_mode='balance', audio_balance=75)
         self.local['is_active'] = False

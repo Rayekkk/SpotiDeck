@@ -337,7 +337,7 @@ class FlatpakPlayer:
                 try:
                     async with self.lock:
                         await self.refresh()
-                except (SpotifyError, OSError, ValueError) as error:
+                except Exception as error:  # odd bus output must not end the loop until the next Start
                     self.owner, self.audio_present = None, False
                     self.error = str(error) if isinstance(error, SpotifyError) and self.instance else None
                 await asyncio.sleep(1)

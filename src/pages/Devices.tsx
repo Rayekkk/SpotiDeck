@@ -29,7 +29,7 @@ export function Devices({ client, run, busy, settings, player, selection, visibl
     let stopped = false;
     const poll = async () => {
       await load();
-      if (!stopped) timer = setTimeout(() => void poll(), selection?.pending ? 1000 : 3000);
+      if (!stopped) timer = setTimeout(() => void poll(), selection?.pending ? 1000 : player.selecting ? 3000 : 10000);
     };
     void poll();
     return () => { stopped = true; alive.current = false; generation.current++; clearTimeout(timer); };
