@@ -5,7 +5,7 @@
     "type": "git",
     "url": "git+https://github.com/Rayekkk/SpotiDeck.git"
   },
-  "description": "A Spotify-inspired music experience for Decky Loader",
+  "description": "Spotify playback, library, search and playlists in Decky, with a game/music volume balance. Needs Spotify Premium and your own free Spotify developer app.",
   "author": "Rayek",
   "license": "BSD-3-Clause",
   "type": "module",

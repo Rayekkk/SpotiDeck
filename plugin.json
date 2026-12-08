@@ -8,7 +8,7 @@
   "version": "2.0.0",
   "publish": {
     "tags": ["music", "spotify"],
-    "description": "Spotify playback, search and your library inside Decky.",
+    "description": "Spotify playback, library, search and playlists in Decky, with a game/music volume balance. Needs Spotify Premium and your own free Spotify developer app.",
     "image": "https://raw.githubusercontent.com/Rayekkk/SpotiDeck/main/SpotiDeck.png"
   }
 }
