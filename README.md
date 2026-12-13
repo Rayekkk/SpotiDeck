@@ -11,7 +11,7 @@
 
 **Spotify in the Quick Access Menu of your SteamOS handheld.** Play your playlists during a game and set how loud the music is next to it. SpotiDeck plays on the handheld or controls your other Spotify devices.
 
-[Features](#features) · [Requirements](#requirements) · [Installation](#installation) · [Quick start](#quick-start) · [Common problems](#common-problems) · **[Full guide](docs/GUIDE.md)**
+[Features](#features) · [Requirements](#requirements) · [Installation](#installation) · [Quick start](#quick-start) · [Common problems](#common-problems) · [Documentation](#documentation)
 
 </div>
 
@@ -26,15 +26,22 @@
 
 ## Features
 
-- **[Player](docs/GUIDE.md#player):** artwork, track position, shuffle, repeat and Liked Songs.
-- **[Game and music volume](docs/GUIDE.md#volume-sliders):** one balance slider, or a separate slider for each.
-- **[Library and search](docs/GUIDE.md#library-and-search):** playlists, albums, artists, podcasts and your recent and top songs.
-- **[Queue and playlists](docs/GUIDE.md#queue-and-playlists):** add a song to the queue with **X**, and edit your own playlists.
-- **[Playback device](docs/GUIDE.md#playback-device):** the handheld or any of your Spotify Connect devices.
-- **[Sleep timer](docs/GUIDE.md#sleep-timer):** pauses the music after 1 to 240 minutes.
-- **[Paste from phone](docs/GUIDE.md#connect-spotify):** scan a QR code instead of typing long keys on the handheld.
+| Feature | What you can do |
+|---|---|
+| **[Player](docs/GUIDE.md#player)** | See the artwork and track position, skip songs, shuffle, repeat and save to Liked Songs |
+| **[Game and music volume](docs/GUIDE.md#volume-sliders)** | Set Spotify and other audio separately, or mix them with one **Game / Spotify balance** slider while music plays on the handheld |
+| **[Library and search](docs/GUIDE.md#library-and-search)** | Open playlists, albums, artists, podcasts and your recent and top songs, pin up to 12 collections and search with history |
+| **[Queue and playlists](docs/GUIDE.md#queue-and-playlists)** | Add a song to the queue with **X**, create playlists and edit the ones you own or collaborate on |
+| **[Playback device](docs/GUIDE.md#playback-device)** | Play on the handheld or on any of your Spotify Connect devices |
+| **[Listen on this handheld](docs/GUIDE.md#listen-on-this-handheld)** | Install Soloist from Spotify, or use the Spotify (Flatpak) app from Discover |
+| **[Sleep timer](docs/GUIDE.md#sleep-timer)** | Pause the music after 1 to 240 minutes, also while the Quick Access menu is closed |
+| **[Paste from phone](docs/GUIDE.md#connect-spotify)** | Scan a QR code and paste the Client ID and player key on your phone instead of typing them on the handheld |
 
-The player on the handheld never starts by itself.
+The player on the handheld never starts by itself, and once started it keeps playing when you close the menu or start a game.
+
+**Safety:** **Other audio** lowers only the playback streams of other apps, never the system volume or microphones.
+App volumes are never saved at the lowered level, and every stream goes back when SpotiDeck stops, updates or is
+turned off. Your account keys stay in a private file and never reach the logs or the panel.
 
 ## Requirements
 
@@ -100,6 +107,15 @@ To play music on the handheld itself:
 | A playlist shows no songs | Spotify lists songs only for playlists you own or edit. It still plays |
 
 More answers are in the [full guide](docs/GUIDE.md#troubleshooting). Still stuck? [Open an issue](https://github.com/Rayekkk/SpotiDeck/issues) with your console, SteamOS and plugin versions, the player you use and what the panel says.
+
+## Documentation
+
+- [Guide](docs/GUIDE.md): [connecting Spotify](docs/GUIDE.md#connect-spotify), [every page](docs/GUIDE.md#using-spotideck)
+  and its buttons, [troubleshooting](docs/GUIDE.md#troubleshooting), [what was tested](docs/GUIDE.md#what-was-tested)
+- [Signing in from a computer's browser](docs/GUIDE.md#signing-in-from-a-computers-browser) over an SSH tunnel
+- [Updates](docs/GUIDE.md#updates): how releases are verified, and [updating from 1.x](docs/GUIDE.md#updating-from-1x)
+- [How it works](docs/GUIDE.md#how-it-works): Spotify's Web API, the local player and how other audio is lowered
+- [Building from source](docs/GUIDE.md#development), [changelog](CHANGELOG.md)
 
 ## AI disclosure
 
