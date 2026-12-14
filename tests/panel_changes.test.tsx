@@ -1,4 +1,4 @@
-// The owner's accepted panel changes (2026-12-03): About with the shared updater, queue in context, 10 s seek,
+// Panel changes I accepted (2026-12-03): About with the shared updater, queue in context, 10 s seek,
 // player setup from the main page, the sign-in QR kept, focus on return, Try again during Spotify's rate limit.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
