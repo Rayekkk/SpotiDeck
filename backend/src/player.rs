@@ -427,8 +427,12 @@ impl Soloist {
         (hex(&value, 40) || uuid).then_some(value)
     }
 
-    /// Retry a stuck, previously paired start only after the caller proved the network works.
-    pub async fn recover_login(self: &Rc<Self>, allowed: Rc<dyn Fn() -> bool>) -> bool {
+    /// Retry a stuck, previously paired start only after the caller proved the network works. A failed restart is
+    /// returned, as 2.x raised it.
+    pub async fn recover_login(
+        self: &Rc<Self>,
+        allowed: Rc<dyn Fn() -> bool>,
+    ) -> Result<bool, Error> {
         let this = self.clone();
         let cancelled = Rc::new(Cell::new(false));
         let flag = cancelled.clone();
@@ -448,23 +452,23 @@ impl Soloist {
                 || mono() - this.started_at.get() < LOGIN_GRACE
                 || !allowed()
             {
-                return false;
+                return Ok(false);
             }
             this.login_attempts.set(this.login_attempts.get() + 1);
-            let _ = this.stop_locked(false).await;
+            this.stop_locked(false).await?;
             if flag.get() || !allowed() {
-                return false;
+                return Ok(false);
             }
             this.wanted.set(true);
-            let restarted = this.launch(this.generation.get()).await.is_ok();
+            let restarted = this.launch(this.generation.get()).await;
             if flag.get() {
                 let _ = this.stop_locked(false).await; // the caller went away: own nothing it started
-                return false;
+                return Ok(false);
             }
-            restarted
+            restarted.map(|()| true)
         });
         let guard = Flag(cancelled);
-        let result = transition.await.unwrap_or(false);
+        let result = transition.await.unwrap_or(Ok(false));
         drop(guard);
         result
     }
@@ -784,6 +788,10 @@ impl Soloist {
             .stderr(std::process::Stdio::piped());
         // Soloist gets SIGTERM when the plugin dies, even when the loader kills it.
         dk::sys::die_with_plugin(&mut command);
+        if self.abandoned.is_cancelled() {
+            // the unload ended the player while this launch awaited: it must not own a new one
+            return Err(sp("The local player was closed.", "player"));
+        }
         let mut child = command.spawn().map_err(|_| {
             sp(
                 "Could not start the player. Update it and check your Linux audio session.",
@@ -1141,6 +1149,19 @@ pub fn runtime_text(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_start_in_progress_launches_nothing_after_the_unload() {
+        let dir = crate::py::Scratch::new();
+        let store = Rc::new(Store::new(&dir.path().join("settings")).unwrap());
+        let player = Soloist::new(store, &dir.path().join("player"));
+        crate::py::block_local(async {
+            player.abandon(None).await;
+            let error = player.launch(player.generation.get()).await.unwrap_err();
+            assert_eq!(error.message(), "The local player was closed.");
+            assert!(player.process.borrow().is_none());
+        });
+    }
 
     #[test]
     fn build_dates_are_read_like_2x() {

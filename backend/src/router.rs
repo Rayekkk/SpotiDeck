@@ -146,7 +146,7 @@ impl Player {
         self.kind.get() == Kind::Soloist
     }
 
-    pub async fn recover_login(&self, allowed: Rc<dyn Fn() -> bool>) -> bool {
+    pub async fn recover_login(&self, allowed: Rc<dyn Fn() -> bool>) -> Result<bool, Error> {
         self.soloist.recover_login(allowed).await
     }
 

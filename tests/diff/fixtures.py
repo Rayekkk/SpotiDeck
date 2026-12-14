@@ -318,8 +318,8 @@ def signin_case():
              {"exec": ["phone", "nothex", "", CLIENT, "", CLIENT, "soloist-key-5678"], "input": 1},
              call("get_state"), call("paste_cancel"), call("paste_start"), call("paste_start"), call("paste_cancel"),
              call("connect", " " + CLIENT + " "), {"exec": ["browser"], "input": 8}, {"sleep": 0.5},
-             call("get_state"), {"sleep": 1.5}, call("get_state"), call("connect", CLIENT), call("cancel_connect"),
-             call("disconnect"), call("get_state"), {"lifecycle": "unload"}]
+             call("get_state"), {"sleep": 1.5}, call("get_state"), call("connect", CLIENT), call("connect", CLIENT),
+             call("cancel_connect"), call("disconnect"), call("get_state"), {"lifecycle": "unload"}]
     home("signin", scenario())
     case("signin", steps)
 

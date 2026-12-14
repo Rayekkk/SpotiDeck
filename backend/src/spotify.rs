@@ -372,7 +372,12 @@ impl Spotify {
             expiry.abort();
             let _ = expiry.await;
         }
-        self.close_server();
+        // Awaited: the aborted task drops its listener before a new sign-in binds the same port again.
+        let server = self.server.borrow_mut().take();
+        if let Some(server) = server {
+            server.abort();
+            let _ = server.await;
+        }
     }
 
     /// Close owned callback connections and the server during unload.
@@ -905,6 +910,20 @@ async fn read_head(stream: &mut tokio::net::TcpStream, limit: usize) -> Option<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_sign_in_replaces_the_open_one() {
+        let dir = crate::py::Scratch::new();
+        let store = Rc::new(crate::store::Store::new(&dir.path().join("settings")).unwrap());
+        let spotify = Spotify::new(store);
+        let id = json!("0123456789abcdef0123456789abcdef");
+        crate::py::block_local(async {
+            spotify.begin_auth(&id).await.unwrap();
+            spotify.begin_auth(&id).await.unwrap();
+            assert!(spotify.pending());
+            spotify.close().await;
+        });
+    }
 
     #[test]
     fn errors_read_like_2x() {

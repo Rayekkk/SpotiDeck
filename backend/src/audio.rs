@@ -719,6 +719,9 @@ impl AudioMixer {
         {
             return Ok(Some(false));
         }
+        if self.closed.get() && !restore {
+            return Ok(Some(false)); // unloading: the apply puts the record back and the restore owns the streams
+        }
         let current = current.clone();
         // A channelVolumes write selects the normal volume and mute again; softVolumes in a restore would turn the
         // soft mode back on.
@@ -1137,14 +1140,23 @@ impl AudioMixer {
     /// `close()` for the unload: every quieter stream is restored now, each PipeWire call bounded, the whole
     /// restore within ABANDON_SECONDS. What cannot be restored stays in the saved ledger for the next start.
     pub async fn abandon(&self) {
-        self.closed.set(true);
-        if let Some(monitor) = self.monitor.borrow_mut().take() {
+        self.closed.set(true); // an apply in progress writes nothing more (see write)
+        let monitor = self.monitor.borrow_mut().take();
+        if let Some(monitor) = monitor {
             monitor.abort();
+            let _ = monitor.await; // its pw-cli is killed with it
         }
         if let Some(graph) = self.graph.borrow_mut().take() {
             graph.close();
         }
+        // The restore runs alone, as 2.x's synchronous one did. The apply in progress (set_volume or the start)
+        // makes its remaining PipeWire calls within the same bound; only a call already running keeps its own 4 s
+        // timeout, so the unload can take up to about 4 s + ABANDON_SECONDS when it lands in one. A loader that
+        // kills earlier leaves the ledger saved for the next start.
+        self.blocking_until.set(Some(mono() + ABANDON_SECONDS));
+        let _lock = self.lock.lock().await;
         if !(self.supported && !self.records.borrow().is_empty()) {
+            self.blocking_until.set(None);
             return;
         }
         self.blocking_until.set(Some(mono() + ABANDON_SECONDS));
@@ -1241,6 +1253,60 @@ mod tests {
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].1.id, 30);
         assert_eq!(nodes[0].1.fingerprint.len(), 64);
+    }
+
+    fn mixer(dir: &crate::py::Scratch) -> Rc<AudioMixer> {
+        let store = Rc::new(Store::new(&dir.path().join("settings")).unwrap());
+        AudioMixer::new(store, Box::new(|| None))
+    }
+
+    #[test]
+    fn the_unload_restore_waits_for_an_apply_in_progress() {
+        let dir = crate::py::Scratch::new();
+        let mixer = mixer(&dir);
+        crate::py::block_local(async {
+            let held = mixer.lock.lock().await;
+            let restore = tokio::task::spawn_local({
+                let mixer = mixer.clone();
+                async move { mixer.abandon().await }
+            });
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert!(mixer.closed.get());
+            assert!(!restore.is_finished());
+            drop(held);
+            restore.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn an_apply_in_progress_writes_nothing_after_the_unload() {
+        let dir = crate::py::Scratch::new();
+        let mixer = mixer(&dir);
+        let objects = json!([
+            {"type": "PipeWire:Interface:Core", "id": 0, "info": {"cookie": 42}},
+            {"type": "PipeWire:Interface:Node", "id": 30, "info": {"props": {"media.class": "Stream/Output/Audio", "object.serial": 300, "application.name": "Game"},
+             "params": {"Props": [{"channelVolumes": [1, 1], "softVolumes": [1.0, 1.0], "channelMap": ["FL", "FR"]}]}}}
+        ]);
+        let graph = Rc::new(GraphMonitor {
+            objects: RefCell::new(Map::new()),
+            ready: Cell::new(false),
+            alive: Cell::new(true),
+            generation: Cell::new(0),
+            changed: Notify::new(),
+            pid: Cell::new(None),
+            reader: RefCell::new(None),
+            text: RefCell::new(String::new()),
+        });
+        graph.feed(&objects.to_string()).unwrap();
+        *mixer.graph.borrow_mut() = Some(graph);
+        let (_, nodes) = parse_snapshot(&objects, None).unwrap();
+        let node = &nodes[0].1;
+        mixer.closed.set(true);
+        // no pw-cli is reached (none exists here, so a call would fail)
+        let written = crate::py::block_local(mixer.write(node, &node.soft, &[0.5, 0.5], false));
+        assert_eq!(written.unwrap(), Some(false));
     }
 
     #[test]

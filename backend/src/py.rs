@@ -178,6 +178,16 @@ pub fn isclose(a: f64, b: f64, rel: f64, abs: f64) -> bool {
     diff <= (rel * b).abs() || diff <= (rel * a).abs() || diff <= abs
 }
 
+/// Run a test's future on one thread, as the plugin runs (spawn_local works inside).
+#[cfg(test)]
+pub fn block_local<F: std::future::Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(tokio::task::LocalSet::new().run_until(future))
+}
+
 /// A folder of its own for one test, removed afterwards.
 #[cfg(test)]
 pub struct Scratch(std::path::PathBuf);

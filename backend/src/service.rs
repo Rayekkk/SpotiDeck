@@ -521,7 +521,7 @@ impl Service {
                     {
                         let _command = self.command_lock.lock().await;
                         if allowed() {
-                            self.player.recover_login(allowed.clone()).await;
+                            self.player.recover_login(allowed.clone()).await?;
                         }
                     }
                 }
@@ -1762,8 +1762,7 @@ impl Service {
                 if running {
                     let restarted =
                         Box::pin(self.player_action(&json!("start"), &Value::Null)).await;
-                    installed?;
-                    return restarted;
+                    restarted?; // as 2.x's try/finally: a failed restart replaces the install's error
                 }
                 installed
             }
