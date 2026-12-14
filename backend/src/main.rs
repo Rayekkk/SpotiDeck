@@ -522,14 +522,14 @@ fn plugin(app: Rc<Spotideck>) -> Plugin {
 }
 
 fn main() {
-    let plugin_dir = drl_plugin::plugin_dir();
+    let plugin_dir = drl_plugin::plugin_dir().unwrap_or_default();
     let home = env_path("DECKY_USER_HOME")
         .or_else(|| env_path("HOME"))
         .unwrap_or_else(|| PathBuf::from("/"));
     let app = Rc::new(Spotideck {
         plugin_dir,
         home,
-        settings: drl_plugin::settings_dir(),
+        settings: drl_plugin::settings_dir().unwrap_or_default(),
         ready: Ready::new(),
         service: RefCell::new(None),
         updates: RefCell::new(None),
