@@ -1,0 +1,513 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Rayek
+
+//! Paste the Client ID and the Soloist key from a phone: a five-minute page on the handheld's private LAN address
+//! (2.x's `phone_paste.py`).
+//!
+//! The page is plain HTTP, so it never sees a key in clear: the QR's address carries a one-time pad after `#`, which a
+//! browser does not send, and the page sends each value XORed with pad bytes no other value or attempt has used.
+
+use std::cell::{Cell, RefCell};
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
+use std::rc::Rc;
+use std::time::Duration;
+
+use dk::Error;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+
+use crate::sp::{mono, sp};
+
+const LIFETIME: u64 = 300;
+/// 144 bytes = 192 base64url characters: the longest address (http://192.168.100.200:65535/<43>#<192>, 265 bytes)
+/// still fits QR version 10 at error correction L, which the handheld's screen shows sharply enough to scan.
+const PAD_BYTES: usize = 144;
+const BODY_LIMIT: usize = 2048;
+const ATTEMPTS: u32 = 5;
+/// asyncio's stream limit given to 2.x's server: the longest request head.
+const HEAD_LIMIT: usize = 16384;
+const EXPIRED: &str =
+    "This page has expired. Select Paste from phone on your handheld for a new code.";
+const INVALID: &str = "The page sent an invalid request. Reload it and try again.";
+const PAGE: &str = include_str!("paste_page.html");
+
+/// What a paste stores: the Client ID and the key (None when left empty), or a refusal for the phone.
+pub type Save =
+    Rc<dyn Fn(Option<String>, Option<String>) -> Pin<Box<dyn Future<Output = Result<(), Error>>>>>;
+
+fn private(address: Ipv4Addr) -> bool {
+    let [a, b, ..] = address.octets();
+    a == 10 || (a == 172 && (16..32).contains(&b)) || (a == 192 && b == 168)
+}
+
+/// Ask the routing table for the LAN interface without sending network traffic.
+fn lan_address() -> std::io::Result<Ipv4Addr> {
+    let mut candidates: Vec<IpAddr> = vec![];
+    for destination in ["192.0.2.1", "198.51.100.1"] {
+        let probe = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|probe| {
+            probe.connect((destination, 9))?;
+            probe.local_addr()
+        });
+        if let Ok(address) = probe {
+            candidates.push(address.ip());
+        }
+    }
+    #[cfg(unix)]
+    if let Ok(name) = nix::unistd::gethostname() {
+        use std::net::ToSocketAddrs;
+        if let Ok(found) = (name.to_string_lossy().as_ref(), 0).to_socket_addrs() {
+            candidates.extend(found.map(|a| a.ip()).filter(IpAddr::is_ipv4));
+        }
+    }
+    candidates
+        .into_iter()
+        .find_map(|a| match a {
+            IpAddr::V4(v4) if private(v4) => Some(v4),
+            _ => None,
+        })
+        .ok_or_else(|| std::io::Error::other("No private Wi-Fi or Ethernet address is available."))
+}
+
+/// `base64.urlsafe_b64decode(value + padding)`: lenient as binascii is (other characters skipped, input after a
+/// full pad ignored); None where Python raises.
+fn unpad(value: &Value) -> Option<Vec<u8>> {
+    let text = value.as_str()?;
+    if text.chars().count() > BODY_LIMIT || !text.is_ascii() {
+        return None;
+    }
+    let padded = format!("{text}{}", "=".repeat((4 - text.len() % 4) % 4));
+    let mut out = vec![];
+    let (mut quad, mut pads, mut left) = (0u8, 0u8, 0u32);
+    for c in padded.bytes() {
+        let c = match c {
+            b'-' => b'+',
+            b'_' => b'/',
+            other => other,
+        };
+        if c == b'=' {
+            pads += 1;
+            if quad >= 2 && quad + pads >= 4 {
+                return Some(out);
+            }
+            continue;
+        }
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => continue,
+        } as u32;
+        pads = 0;
+        match quad {
+            0 => left = v,
+            1 => {
+                out.push(((left << 2) | (v >> 4)) as u8);
+                left = v & 0x0f;
+            }
+            2 => {
+                out.push(((left << 4) | (v >> 2)) as u8);
+                left = v & 0x03;
+            }
+            _ => out.push(((left << 6) | v) as u8),
+        }
+        quad = (quad + 1) % 4;
+    }
+    (quad == 0).then_some(out)
+}
+
+struct Session {
+    host: String,
+    path: String,
+    pad: Vec<u8>,
+    used: Cell<usize>,
+    attempts: Cell<u32>,
+    deadline: f64,
+    expires_at: i64,
+}
+
+pub struct PhonePaste {
+    save: Save,
+    server: RefCell<Option<JoinHandle<()>>>,
+    session: RefCell<Option<Rc<Session>>>,
+    expiry_task: RefCell<Option<JoinHandle<()>>>,
+    tasks: RefCell<Vec<(u64, JoinHandle<()>)>>,
+    next: Cell<u64>,
+}
+
+impl PhonePaste {
+    pub fn new(save: Save) -> Rc<Self> {
+        Rc::new(Self {
+            save,
+            server: RefCell::new(None),
+            session: RefCell::new(None),
+            expiry_task: RefCell::new(None),
+            tasks: RefCell::new(vec![]),
+            next: Cell::new(0),
+        })
+    }
+
+    pub fn status(&self) -> Value {
+        match self.session.borrow().as_ref() {
+            Some(session) => json!({"expiresAt": session.expires_at}),
+            None => Value::Null,
+        }
+    }
+
+    pub async fn start(self: &Rc<Self>) -> Result<Value, Error> {
+        self.cancel();
+        let refused = || {
+            sp(
+                "Connect this handheld to Wi-Fi or Ethernet to paste from your phone.",
+                "setup",
+            )
+        };
+        let address = tokio::task::spawn_blocking(lan_address)
+            .await
+            .map_err(crate::service::panicked)?
+            .map_err(|_| refused())?;
+        // Port 0: the system picks a free one. The QR carries it, so nothing has to be registered or kept free.
+        let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(address), 0))
+            .await
+            .map_err(|_| refused())?;
+        let port = listener.local_addr()?.port();
+        let pad = crate::sp::random_bytes(PAD_BYTES);
+        let path = format!("/{}", crate::sp::token_urlsafe(32));
+        let session = Rc::new(Session {
+            host: format!("{address}:{port}"),
+            path: path.clone(),
+            pad: pad.clone(),
+            used: Cell::new(0),
+            attempts: Cell::new(0),
+            deadline: mono() + LIFETIME as f64,
+            expires_at: crate::sp::now_ms() + LIFETIME as i64 * 1000,
+        });
+        let this = Rc::downgrade(self);
+        *self.server.borrow_mut() = Some(tokio::task::spawn_local(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let Some(paste) = this.upgrade() else { return };
+                let id = paste.next.get();
+                paste.next.set(id + 1);
+                let handler = paste.clone();
+                let task = tokio::task::spawn_local(async move {
+                    handler.handle(stream).await;
+                    handler.tasks.borrow_mut().retain(|(n, _)| *n != id);
+                });
+                paste.tasks.borrow_mut().push((id, task));
+            }
+        }));
+        let expires_at = session.expires_at;
+        *self.session.borrow_mut() = Some(session);
+        let this = Rc::downgrade(self);
+        *self.expiry_task.borrow_mut() = Some(tokio::task::spawn_local(async move {
+            tokio::time::sleep(Duration::from_secs(LIFETIME)).await;
+            if let Some(paste) = this.upgrade() {
+                paste.expiry_task.borrow_mut().take(); // this task ends here: nothing to cancel
+                paste.cancel();
+            }
+        }));
+        Ok(
+            json!({"url": format!("http://{address}:{port}{path}#{}", crate::sp::b64url(&pad)),
+                  "expiresAt": expires_at}),
+        )
+    }
+
+    /// Stop listening now; a request already being answered finishes by itself, without saving.
+    pub fn cancel(&self) {
+        *self.session.borrow_mut() = None;
+        if let Some(server) = self.server.borrow_mut().take() {
+            server.abort();
+        }
+        if let Some(task) = self.expiry_task.borrow_mut().take() {
+            task.abort();
+        }
+    }
+
+    /// `cancel()` and drop open connections at once (the unload).
+    pub fn abandon(&self) {
+        self.cancel();
+        for (_, task) in self.tasks.borrow_mut().drain(..) {
+            task.abort();
+        }
+    }
+
+    pub fn close(&self) {
+        self.abandon();
+    }
+
+    async fn handle(&self, mut stream: TcpStream) {
+        let (status, kind, body, nonce) = match self.answer(&mut stream).await {
+            Ok(answer) => answer,
+            Err(()) => ("400 Bad Request", false, Value::String(String::new()), None),
+        };
+        let body = match (kind, body) {
+            (false, Value::String(_)) => json!({"error": INVALID}),
+            (_, body) => body,
+        };
+        let (payload, policy, content) = match kind {
+            true => {
+                let nonce = nonce.unwrap_or_default();
+                (
+                    body.as_str().unwrap_or_default().as_bytes().to_vec(),
+                    format!(
+                        "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; connect-src 'self'; \
+                         form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
+                    ),
+                    "text/html; charset=utf-8",
+                )
+            }
+            false => (
+                crate::spotify::dumps_ascii(&body).into_bytes(),
+                "default-src 'none'; frame-ancestors 'none'".to_owned(),
+                "application/json",
+            ),
+        };
+        let mut response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content}\r\nCache-Control: no-store\r\n\
+             Referrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: {policy}\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(&payload);
+        let _ = stream.write_all(&response).await;
+        let _ = stream.shutdown().await;
+    }
+
+    /// The answer: status, HTML (true) or JSON, its body and the page's nonce; Err for 2.x's caught errors and its
+    /// unexpected ones alike (both answered with the default 400).
+    async fn answer(
+        &self,
+        stream: &mut TcpStream,
+    ) -> Result<(&'static str, bool, Value, Option<String>), ()> {
+        let deadline = Duration::from_secs(5);
+        let mut buffer: Vec<u8> = vec![];
+        let head_end = tokio::time::timeout(deadline, async {
+            let mut chunk = [0u8; 4096];
+            loop {
+                if let Some(at) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                    return (at <= HEAD_LIMIT).then_some(at + 4).ok_or(());
+                }
+                if buffer.len() > HEAD_LIMIT + 3 {
+                    return Err(());
+                }
+                match stream.read(&mut chunk).await {
+                    Ok(0) | Err(_) => return Err(()),
+                    Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+                }
+            }
+        })
+        .await
+        .map_err(|_| ())??;
+        let head = std::str::from_utf8(&buffer[..head_end]).map_err(|_| ())?;
+        if !head.is_ascii() {
+            return Err(());
+        }
+        let lines: Vec<&str> = head.split("\r\n").collect();
+        let mut first = lines[0].splitn(3, ' ');
+        let (Some(method), Some(target), Some(protocol)) =
+            (first.next(), first.next(), first.next())
+        else {
+            return Err(());
+        };
+        let mut hosts: Vec<&str> = vec![];
+        let mut lengths: Vec<&str> = vec![];
+        for line in &lines[1..] {
+            if let Some((name, value)) = line.split_once(':') {
+                match crate::py::strip(name).to_ascii_lowercase().as_str() {
+                    "host" => hosts.push(crate::py::strip(value)),
+                    "content-length" => lengths.push(crate::py::strip(value)),
+                    _ => {}
+                }
+            }
+        }
+        let session = self.session.borrow().clone();
+        let Some(session) = session.filter(|s| {
+            mono() <= s.deadline
+                && ["HTTP/1.0", "HTTP/1.1"].contains(&protocol)
+                && hosts == [s.host.as_str()]
+                && crate::sp::compare_digest(target.as_bytes(), s.path.as_bytes())
+        }) else {
+            return Ok(("404 Not Found", false, json!({"error": EXPIRED}), None));
+        };
+        match method {
+            "GET" => {
+                let nonce = crate::sp::token_urlsafe(18);
+                let page = PAGE
+                    .replace("{nonce}", &nonce)
+                    .replace(
+                        "{redirect}",
+                        &crate::sp::html_escape(crate::spotify::REDIRECT),
+                    )
+                    .replace("{used}", &session.used.get().to_string());
+                Ok(("200 OK", true, Value::String(page), Some(nonce)))
+            }
+            "POST" => {
+                let length = match lengths.as_slice() {
+                    [one] if !one.is_empty() && one.bytes().all(|b| b.is_ascii_digit()) => {
+                        one.parse::<usize>().unwrap_or(usize::MAX)
+                    }
+                    _ => usize::MAX,
+                };
+                if length > BODY_LIMIT {
+                    return Ok((
+                        "413 Content Too Large",
+                        false,
+                        json!({"error": "The page sent too much data."}),
+                        None,
+                    ));
+                }
+                let mut raw = buffer[head_end..].to_vec();
+                tokio::time::timeout(deadline, async {
+                    let mut chunk = [0u8; 4096];
+                    while raw.len() < length {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return Err(()),
+                            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|_| ())??;
+                raw.truncate(length);
+                let (status, body) = self.submit(&session, &raw).await?;
+                Ok((status, false, body, None))
+            }
+            _ => Ok((
+                "405 Method Not Allowed",
+                false,
+                json!({"error": "Use the page on your phone."}),
+                None,
+            )),
+        }
+    }
+
+    async fn submit(&self, session: &Rc<Session>, raw: &[u8]) -> Result<(&'static str, Value), ()> {
+        session.attempts.set(session.attempts.get() + 1);
+        if session.attempts.get() > ATTEMPTS {
+            self.cancel();
+            return Ok((
+                "429 Too Many Requests",
+                json!({"error": "Too many attempts. Select Paste from phone on your handheld for a new code."}),
+            ));
+        }
+        let parsed = crate::sp::loads_bytes(raw).ok().and_then(|data| {
+            let data = data.as_object()?.clone();
+            let offset = data.get("offset")?.clone();
+            let client = unpad(data.get("clientId")?)?;
+            let key = unpad(data.get("key")?)?;
+            crate::sp::int(&offset).map(|o| (o, client, key))
+        });
+        let used = session.used.get();
+        let Some((offset, client, key)) = parsed else {
+            return Ok(("400 Bad Request", json!({"error": INVALID, "offset": used})));
+        };
+        if offset != used as i64 {
+            return Ok((
+                "409 Conflict",
+                json!({"error": "This page is out of date. Reload it and try again.", "offset": used}),
+            ));
+        }
+        let need = client.len() + key.len();
+        if need == 0 {
+            return Ok((
+                "400 Bad Request",
+                json!({"error": "Enter a Client ID, a player key or both.", "offset": offset}),
+            ));
+        }
+        if used + need > session.pad.len() {
+            return Ok((
+                "400 Bad Request",
+                json!({"error": "This is too long for this code. Select Paste from phone on your handheld for a new code.",
+                       "offset": offset}),
+            ));
+        }
+        // Spent even if the values are refused: they have crossed the network once.
+        session.used.set(used + need);
+        let pad = &session.pad[used..used + need];
+        let open = |sealed: &[u8], pad: &[u8]| -> Option<Option<String>> {
+            let plain: Vec<u8> = sealed.iter().zip(pad).map(|(a, b)| a ^ b).collect();
+            let text = String::from_utf8(plain).ok()?;
+            let text = crate::py::strip(&text);
+            Some((!text.is_empty()).then(|| text.to_owned()))
+        };
+        let (Some(client_id), Some(key)) = (
+            open(&client, &pad[..client.len()]),
+            open(&key, &pad[client.len()..]),
+        ) else {
+            return Ok((
+                "400 Bad Request",
+                json!({"error": INVALID, "offset": session.used.get()}),
+            ));
+        };
+        let current = |paste: &Self| {
+            paste
+                .session
+                .borrow()
+                .as_ref()
+                .is_some_and(|s| Rc::ptr_eq(s, session))
+        };
+        if !current(self) {
+            return Ok(("404 Not Found", json!({"error": EXPIRED})));
+        }
+        let saved = match (&client_id, &key) {
+            (Some(_), Some(_)) => "Client ID and player key saved.",
+            (Some(_), None) => "Client ID saved.",
+            _ => "Player key saved.",
+        };
+        match (self.save)(client_id, key).await {
+            Ok(()) => {}
+            Err(e) if crate::sp::is_sp(&e) => {
+                return Ok((
+                    "400 Bad Request",
+                    json!({"error": e.message(), "offset": session.used.get()}),
+                ));
+            }
+            Err(_) => return Err(()),
+        }
+        if current(self) {
+            self.cancel(); // one successful paste per code
+        }
+        Ok((
+            "200 OK",
+            json!({"message": format!("{saved} Return to your handheld.")}),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_are_decoded_like_binascii() {
+        assert_eq!(unpad(&json!("aGk")), Some(b"hi".to_vec()));
+        assert_eq!(unpad(&json!("")), Some(vec![]));
+        assert_eq!(unpad(&json!("-_-_")), Some(vec![0xfb, 0xff, 0xbf]));
+        assert_eq!(unpad(&json!("a")), None);
+        assert_eq!(unpad(&json!("aG!k")), None);
+        assert_eq!(unpad(&json!("aGk=x")), Some(b"hi".to_vec()));
+        assert_eq!(unpad(&json!(5)), None);
+        assert_eq!(unpad(&json!("é")), None);
+    }
+
+    #[test]
+    fn only_private_addresses_are_offered() {
+        assert!(private(Ipv4Addr::new(192, 168, 1, 2)));
+        assert!(private(Ipv4Addr::new(172, 31, 0, 1)));
+        assert!(!private(Ipv4Addr::new(172, 32, 0, 1)));
+        assert!(!private(Ipv4Addr::new(8, 8, 8, 8)));
+    }
+
+    #[test]
+    fn the_page_has_its_placeholders() {
+        assert_eq!(PAGE.matches("{nonce}").count(), 2);
+        assert!(PAGE.contains("{redirect}") && PAGE.contains("{used}"));
+    }
+}

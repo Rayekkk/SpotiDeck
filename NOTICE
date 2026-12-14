@@ -1,6 +1,16 @@
 SpotiDeck
 Copyright (c) 2026 Rayek. Original plugin code is licensed under BSD-3-Clause.
 
+The plugin code (backend/ except backend/drl-plugin, src/, scripts/) is licensed
+under the BSD 3-Clause License, see LICENSE. main.py and backend/drl-plugin are
+the drl-plugin crate of DeckyReloaded (Copyright (c) 2026 DeckyReloaded
+contributors), licensed under MIT OR Apache-2.0; its licence texts are in
+third_party/rust/THIRD-PARTY-LICENSES.txt.
+
+The backend programs (bin/backend-x86_64, bin/backend-aarch64) are built from
+backend/ and statically link Rust crates, the Rust standard library and musl;
+their licences are in third_party/rust/THIRD-PARTY-LICENSES.txt.
+
 The plugin bundles @decky/api 1.2.0, Copyright the SteamDeckHomebrew contributors,
 licensed under LGPL-2.1. Its license and source are included in the plugin ZIP
 under third_party/decky-api.

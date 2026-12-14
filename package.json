@@ -1,6 +1,6 @@
 {
   "name": "spotideck",
-  "version": "2.1.0",
+  "version": "3.0.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Rayekkk/SpotiDeck.git"
@@ -11,13 +11,14 @@
   "type": "module",
   "private": true,
   "scripts": {
-    "build": "rollup -c && node scripts/check-build.mjs",
+    "build": "rollup -c && node scripts/check-build.mjs && bash scripts/build-backend.sh",
     "watch": "rollup -c -w",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json",
     "test:backend": "python -W error -m unittest discover -s tests -p \"test_*.py\"",
+    "test:rust": "bash scripts/check-rust.sh",
     "test:frontend": "vitest run",
     "package": "node scripts/package.mjs",
-    "check": "npm run typecheck && npm run test:backend && npm run test:frontend && npm run build && npm run package",
+    "check": "npm run typecheck && npm run test:backend && npm run test:rust && npm run test:frontend && npm run build && npm run package",
     "dev": "vite --host 127.0.0.1",
     "build:preview": "vite build"
   },
@@ -48,12 +49,8 @@
   "decky": {
     "files": [
       "main.py",
-      "spotideck",
-      "dk_fs.py",
-      "dk_net.py",
-      "dk_process.py",
-      "dk_rpc.py",
-      "dk_update.py",
+      "bin/backend-x86_64",
+      "bin/backend-aarch64",
       "plugin.json",
       "package.json",
       "README.md",

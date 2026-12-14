@@ -1,0 +1,1276 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Rayek
+
+//! A temporary per-stream gain on the other apps' PipeWire streams (2.x's `audio.py`); their normal volumes and the
+//! device volume stay as they are. Before every change the intent is saved in the account file's `audio_restore`
+//! ledger, so a crash or an unload never leaves the other apps quiet: the next start restores them.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::time::Duration;
+
+use dk::Error;
+use serde_json::{Map, Value, json};
+use tokio::io::AsyncReadExt;
+use tokio::sync::{Mutex, Notify};
+use tokio::task::JoinHandle;
+
+use crate::sp::{get, mono, num_f, sp};
+use crate::store::Store;
+
+const MAX_RECORDS: usize = 64;
+const MAX_LEDGER_BYTES: usize = 24576;
+/// Only without a graph monitor.
+const POLL_SECONDS: f64 = 1.0;
+/// Rewrite unchanged gains this often: a stream can leave soft mode without showing it.
+const REASSERT_SECONDS: f64 = 30.0;
+/// How long a write waits for the monitor to report it.
+const SETTLE_SECONDS: f64 = 1.0;
+/// A new stream arrives as a burst of updates.
+const COALESCE_SECONDS: f64 = 0.05;
+const MAX_PENDING: usize = 8 * 1024 * 1024;
+/// The whole restore on the unload; each PipeWire call gets at most 1 s of it.
+const ABANDON_SECONDS: f64 = 2.0;
+const U32: u64 = u32::MAX as u64;
+
+fn secs(s: f64) -> Duration {
+    Duration::from_secs_f64(s.max(0.0))
+}
+
+fn audio(message: &str) -> Error {
+    sp(message, "audio")
+}
+
+/// `_integer(value, maximum)`: an int, or the str of one, from 0 to `maximum`.
+pub fn integer(value: &Value, maximum: u64) -> Option<u64> {
+    let n = match value {
+        Value::Number(n) if !n.is_f64() => n.as_u64()?,
+        Value::String(s) => {
+            // int(s) accepts what its str() gives back only: plain digits, without a sign or leading zeros
+            if s.is_empty()
+                || !s.bytes().all(|b| b.is_ascii_digit())
+                || (s.len() > 1 && s.starts_with('0'))
+            {
+                return None;
+            }
+            s.parse().ok()?
+        }
+        _ => return None,
+    };
+    (n <= maximum).then_some(n)
+}
+
+/// `_volumes(value)`: 1 to 32 finite numbers from 0 to 10, as floats.
+pub fn volumes(value: &Value) -> Option<Vec<f64>> {
+    let list = value.as_array()?;
+    if !(1..=32).contains(&list.len()) {
+        return None;
+    }
+    list.iter()
+        .map(|v| match v {
+            Value::Number(n) => n
+                .as_f64()
+                .filter(|f| f.is_finite() && (0.0..=10.0).contains(f)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `_same(left, right)`.
+pub fn same(left: &[f64], right: &[f64]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(a, b)| crate::py::isclose(*a, *b, 0.0001, 0.00001))
+}
+
+fn floats(values: &[f64]) -> Value {
+    Value::Array(values.iter().map(|v| num_f(*v)).collect())
+}
+
+fn text_of(source: &Map<String, Value>, key: &str) -> String {
+    let value = source.get(key).unwrap_or(&Value::Null);
+    match crate::py::truthy(value) {
+        true => crate::py::str_of(value),
+        false => String::new(),
+    }
+}
+
+/// `_spotify(props, client, owned_pid)`: a stream of Spotify itself (any player), never balanced.
+fn is_spotify(
+    props: &Map<String, Value>,
+    client: &Map<String, Value>,
+    owned_pid: Option<u64>,
+) -> bool {
+    for source in [props, client] {
+        if let Some(pid) = owned_pid.filter(|p| *p != 0)
+            && ["pipewire.sec.pid", "application.process.id"]
+                .iter()
+                .any(|k| integer(source.get(*k).unwrap_or(&Value::Null), u64::MAX) == Some(pid))
+        {
+            return true;
+        }
+        let binary = text_of(source, "application.process.binary").replace('\\', "/");
+        let binary = binary.rsplit('/').next().unwrap_or("").to_lowercase();
+        let app_id = text_of(source, "application.id").to_lowercase();
+        let name = crate::py::strip(&text_of(source, "application.name")).to_lowercase();
+        let node = crate::py::strip(&text_of(source, "node.name")).to_lowercase();
+        if ["soloist", "spotify", "spotify.exe"].contains(&binary.as_str())
+            || ["com.spotify.client", "com.spotify"].contains(&app_id.as_str())
+        {
+            return true;
+        }
+        // The previous player name stays excluded while an existing session moves to SpotiDeck.
+        let names = ["spotify", "spotideck", "spotify for decky"];
+        if names.contains(&name.as_str()) || names.contains(&node.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `json.dumps(value, sort_keys=True)`.
+fn dumps_sorted(value: &Value) -> String {
+    fn sorted(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                Value::Object(
+                    keys.into_iter()
+                        .map(|k| (k.clone(), sorted(&map[k])))
+                        .collect(),
+                )
+            }
+            Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
+            other => other.clone(),
+        }
+    }
+    crate::spotify::dumps_ascii(&sorted(value))
+}
+
+/// A stream the balance may change.
+#[derive(Clone, Debug)]
+pub struct Node {
+    pub id: u64,
+    pub cookie: u64,
+    pub serial: u64,
+    pub fingerprint: String,
+    pub volumes: Vec<f64>,
+    pub soft: Vec<f64>,
+    pub mute: bool,
+    pub soft_mute: bool,
+}
+
+impl Node {
+    fn key(&self) -> (u64, u64) {
+        (self.cookie, self.serial)
+    }
+}
+
+/// The nodes of a graph, in the graph's order.
+pub type Nodes = Vec<((u64, u64), Node)>;
+
+fn find(nodes: &Nodes, key: (u64, u64)) -> Option<&Node> {
+    nodes.iter().find(|(k, _)| *k == key).map(|(_, n)| n)
+}
+
+/// `parse_snapshot(objects, owned_pid)`: only explicit output streams with a verifiable identity and volume.
+pub fn parse_snapshot(objects: &Value, owned_pid: Option<u64>) -> Result<(u64, Nodes), Error> {
+    let Some(objects) = objects.as_array().filter(|o| o.len() <= 8192) else {
+        return Err(audio("PipeWire returned an invalid audio graph."));
+    };
+    let empty = Map::new();
+    let info_of = |item: &Value| -> Map<String, Value> {
+        crate::sp::or_empty(get(item, "info"))
+            .cloned()
+            .unwrap_or_default()
+    };
+    let props_of = |info: &Map<String, Value>| -> Map<String, Value> {
+        crate::sp::or_empty(info.get("props").unwrap_or(&Value::Null))
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut clients: Vec<(Value, Map<String, Value>)> = vec![];
+    let mut cookie = None;
+    for item in objects.iter().filter(|i| i.is_object()) {
+        let info = info_of(item);
+        match get(item, "type").as_str() {
+            Some("PipeWire:Interface:Core") => {
+                cookie = integer(info.get("cookie").unwrap_or(&Value::Null), U32);
+            }
+            Some("PipeWire:Interface:Client") => {
+                let id = get(item, "id").clone();
+                let props = props_of(&info);
+                match clients.iter_mut().find(|(k, _)| crate::py::eq(k, &id)) {
+                    Some(entry) => entry.1 = props,
+                    None => clients.push((id, props)),
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(cookie) = cookie else {
+        return Err(audio("Cannot identify the desktop audio session."));
+    };
+    let mut nodes: Nodes = vec![];
+    for item in objects.iter().filter(|i| i.is_object()) {
+        if get(item, "type") != "PipeWire:Interface:Node" {
+            continue;
+        }
+        let info = info_of(item);
+        let props = props_of(&info);
+        if props.get("media.class") != Some(&json!("Stream/Output/Audio")) {
+            continue;
+        }
+        // The mixed hardware output (and the playback side of a virtual sink such as DeckyEQ's filter, a loopback,
+        // echo-cancel) carries Spotify too: infrastructure, not an app.
+        let loopback = matches!(props.get("alsa.loopback"), Some(v) if *v == json!(true) || *v == json!("true"));
+        if loopback
+            || crate::py::truthy(props.get("node.link-group").unwrap_or(&Value::Null))
+            || text_of(&props, "node.name").starts_with("alsa_loopback_stream.")
+                && crate::py::truthy(props.get("node.name").unwrap_or(&Value::Null))
+        {
+            continue;
+        }
+        let client_id = integer(props.get("client.id").unwrap_or(&Value::Null), u64::MAX);
+        let client = client_id
+            .and_then(|id| {
+                clients
+                    .iter()
+                    .find(|(k, _)| k.as_u64() == Some(id) && !k.is_f64())
+            })
+            .map_or(&empty, |(_, c)| c);
+        if is_spotify(&props, client, owned_pid) {
+            continue;
+        }
+        let (Some(id), Some(serial)) = (
+            integer(get(item, "id"), U32),
+            integer(props.get("object.serial").unwrap_or(&Value::Null), u64::MAX),
+        ) else {
+            continue;
+        };
+        let params = crate::sp::or_empty(info.get("params").unwrap_or(&Value::Null))
+            .and_then(|p| p.get("Props").cloned())
+            .unwrap_or(json!([]));
+        let values = match &params {
+            Value::Array(list) => list
+                .iter()
+                .find(|p| p.is_object() && volumes(get(p, "channelVolumes")).is_some())
+                .cloned(),
+            _ => None,
+        };
+        let Some(values) = values else {
+            continue;
+        };
+        let channel = volumes(get(&values, "channelVolumes")).expect("checked above");
+        let Some(soft) = volumes(get(&values, "softVolumes")).filter(|s| s.len() == channel.len())
+        else {
+            continue;
+        };
+        let mut identity: Vec<Value> = [
+            "application.id",
+            "application.name",
+            "application.process.binary",
+            "media.role",
+            "node.name",
+        ]
+        .iter()
+        .map(|k| {
+            let own = props.get(*k).unwrap_or(&Value::Null);
+            let value = if crate::py::truthy(own) {
+                own
+            } else {
+                client.get(*k).unwrap_or(&Value::Null)
+            };
+            let text = match crate::py::truthy(value) {
+                true => crate::py::str_of(value),
+                false => String::new(),
+            };
+            Value::String(crate::py::head(&text, 256).to_owned())
+        })
+        .collect();
+        identity.push(json!(channel.len()));
+        identity.push(values.get("channelMap").cloned().unwrap_or(json!([])));
+        use sha2::Digest;
+        let fingerprint = dk::fs::hex(&sha2::Sha256::digest(
+            dumps_sorted(&Value::Array(identity)).as_bytes(),
+        ));
+        let node = Node {
+            id,
+            cookie,
+            serial,
+            fingerprint,
+            volumes: channel,
+            soft,
+            mute: crate::py::truthy(get(&values, "mute")),
+            soft_mute: crate::py::truthy(get(&values, "softMute")),
+        };
+        match nodes.iter_mut().find(|(k, _)| *k == node.key()) {
+            Some(entry) => entry.1 = node,
+            None => nodes.push((node.key(), node)),
+        }
+    }
+    Ok((cookie, nodes))
+}
+
+/// The PipeWire graph kept from one `pw-dump --monitor` (a full dump is ~400 KB on SteamOS, too much to read several
+/// times a second for as long as other audio is quieter).
+pub struct GraphMonitor {
+    objects: RefCell<Map<String, Value>>,
+    /// The initial dump has arrived.
+    pub ready: Cell<bool>,
+    pub alive: Cell<bool>,
+    /// Counts updates, so a waiter cannot miss one that arrived while it worked.
+    pub generation: Cell<u64>,
+    changed: Notify,
+    pid: Cell<Option<u32>>,
+    reader: RefCell<Option<JoinHandle<()>>>,
+    text: RefCell<String>,
+}
+
+impl GraphMonitor {
+    pub fn open() -> Result<Rc<Self>, Error> {
+        let env = dk::process::session_env(&[("LC_ALL", "C.UTF-8")]);
+        let program = dk::process::which("pw-dump").ok_or_else(|| Error::os(Some(2), "pw-dump"))?;
+        let mut command = tokio::process::Command::new(program);
+        command
+            .args(["--monitor", "--no-colors"])
+            .env_clear()
+            .envs(env)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        dk::sys::die_with_plugin(&mut command);
+        let mut child = command.spawn()?;
+        let graph = Rc::new(Self {
+            objects: RefCell::new(Map::new()),
+            ready: Cell::new(false),
+            alive: Cell::new(true),
+            generation: Cell::new(0),
+            changed: Notify::new(),
+            pid: Cell::new(child.id()),
+            reader: RefCell::new(None),
+            text: RefCell::new(String::new()),
+        });
+        let mut stdout = child.stdout.take().expect("piped");
+        let this = graph.clone();
+        *graph.reader.borrow_mut() = Some(tokio::task::spawn_local(async move {
+            let mut chunk = vec![0u8; 65536];
+            let mut pending: Vec<u8> = vec![];
+            loop {
+                let n = match stdout.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                pending.extend_from_slice(&chunk[..n]);
+                // an incremental UTF-8 decoder: a character cut between chunks waits for the rest
+                let valid = match std::str::from_utf8(&pending) {
+                    Ok(text) => text.len(),
+                    Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                    Err(_) => break,
+                };
+                let text = String::from_utf8(pending[..valid].to_vec()).expect("checked above");
+                pending.drain(..valid);
+                if this.feed(&text).is_err() {
+                    break;
+                }
+            }
+            this.close();
+            drop(child); // kill_on_drop: the monitor never outlives this reader
+        }));
+        Ok(graph)
+    }
+
+    /// Each update is a JSON array of whole objects; a removed one is `{"id": n, "info": null}`.
+    pub fn feed(&self, chunk: &str) -> Result<(), ()> {
+        let mut text = self.text.borrow_mut();
+        text.push_str(chunk);
+        if text.chars().count() > MAX_PENDING {
+            return Err(());
+        }
+        let mut updated = false;
+        loop {
+            let rest = text.trim_start_matches(crate::py::is_space).to_owned();
+            if rest.is_empty() {
+                text.clear();
+                break;
+            }
+            let (objects, end) = match crate::pyjson::raw_decode(&rest) {
+                Ok(found) => found,
+                Err(_) => {
+                    *text = rest; // incomplete: wait for the rest
+                    break;
+                }
+            };
+            *text = rest[end..].to_owned();
+            let Some(objects) = objects.as_array() else {
+                return Err(());
+            };
+            let mut map = self.objects.borrow_mut();
+            for item in objects {
+                if !item.is_object() || integer(get(item, "id"), U32).is_none() {
+                    continue;
+                }
+                let key = serde_json::to_string(get(item, "id")).unwrap_or_default();
+                if get(item, "info").is_null() && item.get("type").is_none() {
+                    map.shift_remove(&key);
+                } else {
+                    map.insert(key, item.clone());
+                }
+            }
+            self.ready.set(true);
+            updated = true;
+        }
+        if updated {
+            self.generation.set(self.generation.get() + 1);
+            self.changed.notify_waiters();
+        }
+        Ok(())
+    }
+
+    pub fn snapshot(&self) -> Option<Value> {
+        (self.ready.get() && self.alive.get())
+            .then(|| Value::Array(self.objects.borrow().values().cloned().collect()))
+    }
+
+    /// True when the graph changed after generation `since` (or now) or the monitor ended, within `timeout`.
+    pub async fn wait(&self, timeout: f64, since: Option<u64>) -> bool {
+        let notified = self.changed.notified();
+        if !self.alive.get() || since.is_some_and(|s| s != self.generation.get()) {
+            return true;
+        }
+        tokio::time::timeout(secs(timeout), notified).await.is_ok()
+    }
+
+    /// Synchronous, so the unload can call it at once.
+    pub fn close(&self) {
+        self.alive.set(false);
+        self.changed.notify_waiters();
+        if let Some(pid) = self.pid.take() {
+            #[cfg(unix)]
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid as i32),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+            #[cfg(not(unix))]
+            let _ = pid;
+        }
+        if let Some(reader) = self.reader.borrow_mut().take() {
+            reader.abort();
+        }
+    }
+}
+
+/// A saved restore entry: a JSON object kept in the key order it was written in (2.x wrote new entries and loaded
+/// ones in different orders).
+type Record = Map<String, Value>;
+
+/// A record and the identity Python's dict object had (its place in the list can change).
+struct Entry {
+    uid: u64,
+    map: Record,
+}
+
+fn record_key(r: &Record) -> (u64, u64) {
+    (
+        r.get("cookie").and_then(Value::as_u64).unwrap_or(0),
+        r.get("serial").and_then(Value::as_u64).unwrap_or(0),
+    )
+}
+
+fn record_floats(r: &Record, key: &str) -> Vec<f64> {
+    r.get(key)
+        .and_then(Value::as_array)
+        .map(|l| l.iter().filter_map(Value::as_f64).collect())
+        .unwrap_or_default()
+}
+
+fn record_bool(r: &Record, key: &str) -> bool {
+    r.get(key) == Some(&Value::Bool(true))
+}
+
+pub struct AudioMixer {
+    store: Rc<Store>,
+    owned_player_pid: Box<dyn Fn() -> Option<u64>>,
+    pub volume: Cell<i64>,
+    pub supported: bool,
+    pub error: RefCell<Option<String>>,
+    pub other_streams: Cell<usize>,
+    records: RefCell<Vec<Entry>>,
+    /// Records removed from the list while an apply still holds them.
+    detached: RefCell<Vec<Entry>>,
+    next_uid: Cell<u64>,
+    overrides: RefCell<HashSet<(u64, u64)>>,
+    lock: Mutex<()>,
+    monitor: RefCell<Option<JoinHandle<()>>>,
+    graph: RefCell<Option<Rc<GraphMonitor>>>,
+    graph_opened: Cell<Option<f64>>,
+    started: Cell<bool>,
+    closed: Cell<bool>,
+    /// Set while the unload restores with bounded calls.
+    blocking_until: Cell<Option<f64>>,
+}
+
+impl AudioMixer {
+    pub fn new(store: Rc<Store>, owned_player_pid: Box<dyn Fn() -> Option<u64>>) -> Rc<Self> {
+        let saved = integer(&store.get("audio_other_volume"), 100);
+        let supported = cfg!(target_os = "linux")
+            && !dk::fs::is_root()
+            && dk::process::which("pw-dump").is_some()
+            && dk::process::which("pw-cli").is_some();
+        let records: Vec<Entry> = Self::load_records(&store.get("audio_restore"))
+            .into_iter()
+            .enumerate()
+            .map(|(uid, map)| Entry {
+                uid: uid as u64,
+                map,
+            })
+            .collect();
+        let next_uid = records.len() as u64;
+        Rc::new(Self {
+            store,
+            owned_player_pid,
+            volume: Cell::new(saved.map_or(100, |v| v as i64)),
+            supported,
+            error: RefCell::new(None),
+            other_streams: Cell::new(0),
+            records: RefCell::new(records),
+            detached: RefCell::new(vec![]),
+            next_uid: Cell::new(next_uid),
+            overrides: RefCell::new(HashSet::new()),
+            lock: Mutex::new(()),
+            monitor: RefCell::new(None),
+            graph: RefCell::new(None),
+            graph_opened: Cell::new(None),
+            started: Cell::new(false),
+            closed: Cell::new(false),
+            blocking_until: Cell::new(None),
+        })
+    }
+
+    fn load_records(value: &Value) -> Vec<Record> {
+        let mut records = vec![];
+        let Some(list) = value.as_array().filter(|l| l.len() <= MAX_RECORDS) else {
+            return records;
+        };
+        for entry in list {
+            let Some(map) = entry.as_object() else {
+                continue;
+            };
+            let channels = volumes(get(entry, "channels"));
+            let last = volumes(get(entry, "last"));
+            let fingerprint = get(entry, "fingerprint").as_str();
+            let (Some(channels), Some(last), Some(fingerprint)) = (channels, last, fingerprint)
+            else {
+                continue;
+            };
+            if get(entry, "kind") != "soft"
+                || channels.len() != last.len()
+                || fingerprint.len() != 64
+                || !fingerprint
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                || !get(entry, "mute").is_boolean()
+                || !get(entry, "lastMute").is_boolean()
+            {
+                continue;
+            }
+            let ids: Vec<Option<u64>> = ["cookie", "serial", "id"]
+                .iter()
+                .map(|k| integer(map.get(*k).unwrap_or(&Value::Null), u64::MAX))
+                .collect();
+            if ids.iter().any(Option::is_none) {
+                continue;
+            }
+            let mut record = Record::new();
+            for (k, v) in ["cookie", "serial", "id"].iter().zip(ids) {
+                record.insert((*k).into(), json!(v.expect("checked above")));
+            }
+            record.insert("kind".into(), json!("soft"));
+            record.insert("fingerprint".into(), json!(fingerprint));
+            record.insert("channels".into(), floats(&channels));
+            record.insert("last".into(), floats(&last));
+            record.insert("mute".into(), map["mute"].clone());
+            record.insert("lastMute".into(), map["lastMute"].clone());
+            records.push(record);
+        }
+        records
+    }
+
+    pub fn status(&self) -> Value {
+        json!({"supported": self.supported, "otherVolume": self.volume.get(),
+               "otherStreams": self.other_streams.get(), "error": *self.error.borrow()})
+    }
+
+    fn ledger(&self) -> Value {
+        Value::Array(
+            self.records
+                .borrow()
+                .iter()
+                .map(|e| Value::Object(e.map.clone()))
+                .collect(),
+        )
+    }
+
+    fn save(&self, settings: &[(&str, Value)]) -> Result<(), Error> {
+        let ledger = self.ledger();
+        if self.records.borrow().len() > MAX_RECORDS
+            || crate::spotify::dumps_ascii(&ledger).len() > MAX_LEDGER_BYTES
+        {
+            return Err(audio(
+                "Too many audio streams to control safely. Close unused audio applications and retry.",
+            ));
+        }
+        let mut values = vec![("audio_restore", ledger)];
+        values.extend(settings.iter().cloned());
+        self.store
+            .update(&values)
+            .map_err(|_| audio("Cannot save the audio restoration state. Check available storage."))
+    }
+
+    async fn run(&self, args: &[&str]) -> Result<Vec<u8>, Error> {
+        let unreachable =
+            || audio("Cannot reach the desktop audio session. Check that PipeWire is running.");
+        let timeout = match self.blocking_until.get() {
+            Some(until) => {
+                let remaining = until - mono();
+                if remaining <= 0.0 {
+                    return Err(unreachable());
+                }
+                remaining.min(1.0)
+            }
+            None => 4.0,
+        };
+        let env = dk::process::session_env(&[("LC_ALL", "C.UTF-8")]);
+        let done = dk::process::run(
+            args,
+            secs(timeout),
+            dk::process::Options {
+                env: Some(env),
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|_| unreachable())?;
+        if done.stdout.len() > 8 * 1024 * 1024 || done.stderr.len() > 65536 {
+            return Err(audio("The desktop audio response exceeded its size limit."));
+        }
+        // pw-cli 1.6 can report failed registry bindings of internal ALSA nodes when a command to an app's stream
+        // succeeded: the addressed stream is read back by write(); every other error stays fatal.
+        let errors: Vec<&[u8]> = done
+            .stderr
+            .split(|b| *b == b'\n')
+            .flat_map(|l| l.split(|b| *b == b'\r'))
+            .filter(|l| !registry_miss(crate::sp::strip_bytes(l)))
+            .collect();
+        let errors = errors.join(&b'\n').to_ascii_lowercase();
+        if done.returncode != 0 || (args[0] == "pw-cli" && errors.windows(5).any(|w| w == b"error"))
+        {
+            return Err(audio(
+                "PipeWire could not change an audio stream. Retry after the application starts playing.",
+            ));
+        }
+        Ok(done.stdout)
+    }
+
+    async fn snapshot(&self, fresh: bool) -> Result<(u64, Nodes), Error> {
+        let graph = self.graph.borrow().clone();
+        let mut result = match (fresh, graph, self.blocking_until.get()) {
+            (false, Some(graph), None) => graph.snapshot(),
+            _ => None,
+        };
+        if result.is_none() {
+            let output = self.run(&["pw-dump"]).await?;
+            result = Some(
+                crate::sp::loads_bytes(&output)
+                    .map_err(|_| audio("PipeWire returned an invalid audio graph."))?,
+            );
+        }
+        let (cookie, nodes) =
+            parse_snapshot(&result.expect("set above"), (self.owned_player_pid)())?;
+        self.other_streams.set(nodes.len());
+        Ok((cookie, nodes))
+    }
+
+    /// Change one stream: Some(true) done, Some(false) not the stream we saw, None gone meanwhile.
+    async fn write(
+        &self,
+        node: &Node,
+        expected: &[f64],
+        target: &[f64],
+        restore: bool,
+    ) -> Result<Option<bool>, Error> {
+        // pw-cli takes a transient id: check the stream again just before addressing it.
+        let (cookie, nodes) = self.snapshot(false).await?;
+        let Some(current) = find(&nodes, node.key())
+            .filter(|c| cookie == node.cookie && c.fingerprint == node.fingerprint)
+        else {
+            return Ok(Some(false));
+        };
+        if current.id != node.id
+            || !same(&current.soft, expected)
+            || current.soft_mute != node.soft_mute
+            || current.mute != node.mute
+            || !same(&current.volumes, &node.volumes)
+        {
+            return Ok(Some(false));
+        }
+        let current = current.clone();
+        // A channelVolumes write selects the normal volume and mute again; softVolumes in a restore would turn the
+        // soft mode back on.
+        let payload = match restore {
+            true => json!({"channelVolumes": floats(&current.volumes)}),
+            false => json!({"softVolumes": floats(target), "softMute": current.mute}),
+        };
+        let id = current.id.to_string();
+        let payload = crate::soloist::compact_ascii(&payload);
+        self.run(&["pw-cli", "set-param", &id, "Props", &payload])
+            .await?;
+        let accepted = |actual: &Node| {
+            actual.fingerprint == node.fingerprint
+                && same(&actual.volumes, &current.volumes)
+                && actual.mute == current.mute
+                && (restore || (same(&actual.soft, target) && actual.soft_mute == current.mute))
+        };
+        let Some(actual) = self.settled(node.key(), &accepted).await? else {
+            // WirePlumber keeps no softVolumes, so a stream that exited needs no repair.
+            return Ok(None);
+        };
+        if !accepted(&actual) {
+            return Err(audio(
+                "The application did not accept its audio volume. Retry while it is playing.",
+            ));
+        }
+        Ok(Some(true))
+    }
+
+    /// The node after a write: from the monitor once it reports the write, else from a fresh dump.
+    async fn settled(
+        &self,
+        key: (u64, u64),
+        accepted: &dyn Fn(&Node) -> bool,
+    ) -> Result<Option<Node>, Error> {
+        let graph = self.graph.borrow().clone();
+        let deadline = mono() + SETTLE_SECONDS;
+        while let Some(graph) = graph
+            .as_ref()
+            .filter(|g| g.alive.get() && self.blocking_until.get().is_none())
+        {
+            let (_, nodes) = self.snapshot(false).await?;
+            if let Some(actual) = find(&nodes, key).filter(|a| accepted(a)) {
+                return Ok(Some(actual.clone()));
+            }
+            if !graph.wait(deadline - mono(), None).await {
+                break;
+            }
+        }
+        // No monitor, or it has not shown the write: a fresh dump is the authoritative answer.
+        let (_, nodes) = self.snapshot(true).await?;
+        Ok(find(&nodes, key).cloned())
+    }
+
+    async fn apply(
+        &self,
+        volume: i64,
+        explicit: bool,
+        restore: bool,
+        reassert: bool,
+    ) -> Result<(), Error> {
+        let (_, nodes) = self.snapshot(false).await?;
+        self.detached.borrow_mut().clear();
+        let mut restore_errors: Vec<Error> = vec![];
+        // A settings failure during a restore must not stop the other streams' restore.
+        let save = |errors: &mut Vec<Error>| -> Result<(), Error> {
+            match self.save(&[]) {
+                Err(e) if restore => {
+                    errors.push(e);
+                    Ok(())
+                }
+                other => other,
+            }
+        };
+        if explicit {
+            self.overrides.borrow_mut().clear();
+        }
+        self.overrides
+            .borrow_mut()
+            .retain(|k| find(&nodes, *k).is_some());
+        let before_count = self.records.borrow().len();
+        self.records.borrow_mut().retain(|e| {
+            find(&nodes, record_key(&e.map)).is_some_and(|n| {
+                Some(n.fingerprint.as_str()) == e.map.get("fingerprint").and_then(Value::as_str)
+            })
+        });
+        if self.records.borrow().len() != before_count {
+            save(&mut restore_errors)?;
+        }
+        // {key: record}: the last record of each key
+        let mut matches: Vec<((u64, u64), u64)> = vec![];
+        for e in self.records.borrow().iter() {
+            let key = record_key(&e.map);
+            matches.retain(|(k, _)| *k != key);
+            matches.push((key, e.uid));
+        }
+        for (key, node) in &nodes {
+            let mut record = matches.iter().find(|(k, _)| k == key).map(|(_, uid)| *uid);
+            if let Some(uid) = record {
+                let map = self.entry(uid);
+                let standard_changed = !same(&record_floats(&map, "channels"), &node.volumes)
+                    || record_bool(&map, "mute") != node.mute;
+                let soft_changed = !same(&record_floats(&map, "last"), &node.soft)
+                    || record_bool(&map, "lastMute") != node.soft_mute;
+                if soft_changed && (restore || volume == 100 || !standard_changed) {
+                    // Another soft mixer took the stream over: never restore over its gain.
+                    self.remove_equal(uid);
+                    if !explicit {
+                        self.overrides.borrow_mut().insert(*key);
+                    }
+                    record = None;
+                    save(&mut restore_errors)?;
+                }
+            }
+            if self.overrides.borrow().contains(key) {
+                continue;
+            }
+            let uid = match record {
+                Some(uid) => uid,
+                None => {
+                    if restore || volume == 100 {
+                        continue;
+                    }
+                    let mut map = Record::new();
+                    map.insert("id".into(), json!(node.id));
+                    map.insert("cookie".into(), json!(node.cookie));
+                    map.insert("serial".into(), json!(node.serial));
+                    map.insert("fingerprint".into(), json!(node.fingerprint));
+                    map.insert("kind".into(), json!("soft"));
+                    map.insert("channels".into(), floats(&node.volumes));
+                    map.insert("mute".into(), json!(node.mute));
+                    map.insert("last".into(), floats(&node.soft));
+                    map.insert("lastMute".into(), json!(node.soft_mute));
+                    let uid = self.push(map);
+                    if let Err(e) = save(&mut restore_errors) {
+                        self.remove_equal(uid);
+                        return Err(e);
+                    }
+                    uid
+                }
+            };
+            let resetting = restore || volume == 100;
+            let target: Vec<f64> = match resetting {
+                true => node.volumes.clone(),
+                false => node
+                    .volumes
+                    .iter()
+                    .map(|v| v * volume as f64 / 100.0)
+                    .collect(),
+            };
+            let before = self.entry(uid);
+            if !resetting {
+                self.update_entry(
+                    uid,
+                    &[
+                        ("last", floats(&target)),
+                        ("lastMute", json!(node.mute)),
+                        ("channels", floats(&node.volumes)),
+                        ("mute", json!(node.mute)),
+                    ],
+                );
+                if self.entry(uid) != before {
+                    save(&mut restore_errors)?; // the durable intent comes before every change, mute too
+                } else if !reassert && same(&node.soft, &target) && node.soft_mute == node.mute {
+                    continue; // already as quiet as intended
+                }
+            }
+            // A standard volume or mute write can turn the soft mode off without changing the soft array shown:
+            // write again while the other apps are quieter.
+            let changed = match self.write(node, &node.soft, &target, resetting).await {
+                Ok(changed) => changed,
+                Err(e) if restore => {
+                    // One stream that goes away or fails must not leave the others quiet: its entry stays.
+                    restore_errors.push(e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if changed == Some(false) {
+                let values: Vec<(String, Value)> = before.into_iter().collect();
+                let values: Vec<(&str, Value)> = values
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.clone()))
+                    .collect();
+                self.update_entry(uid, &values);
+                save(&mut restore_errors)?;
+                continue;
+            }
+            if restore || volume == 100 {
+                self.remove_equal(uid);
+                save(&mut restore_errors)?;
+            }
+        }
+        match restore_errors.into_iter().next() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// A record's content (also after it left the list, as a dict Python still holds).
+    fn entry(&self, uid: u64) -> Record {
+        let records = self.records.borrow();
+        records
+            .iter()
+            .find(|e| e.uid == uid)
+            .map(|e| e.map.clone())
+            .or_else(|| {
+                self.detached
+                    .borrow()
+                    .iter()
+                    .find(|e| e.uid == uid)
+                    .map(|e| e.map.clone())
+            })
+            .unwrap_or_default()
+    }
+
+    fn update_entry(&self, uid: u64, values: &[(&str, Value)]) {
+        let mut records = self.records.borrow_mut();
+        let mut detached = self.detached.borrow_mut();
+        let entry = records
+            .iter_mut()
+            .chain(detached.iter_mut())
+            .find(|e| e.uid == uid);
+        if let Some(entry) = entry {
+            for (k, v) in values {
+                entry.map.insert((*k).into(), v.clone());
+            }
+        }
+    }
+
+    fn push(&self, map: Record) -> u64 {
+        let uid = self.next_uid.get();
+        self.next_uid.set(uid + 1);
+        self.records.borrow_mut().push(Entry { uid, map });
+        uid
+    }
+
+    /// `records.remove(record)`: the first equal record leaves the list.
+    fn remove_equal(&self, uid: u64) {
+        let map = self.entry(uid);
+        let mut records = self.records.borrow_mut();
+        if let Some(first) = records.iter().position(|e| e.map == map) {
+            let entry = records.remove(first);
+            if entry.uid == uid {
+                self.detached.borrow_mut().push(entry);
+            }
+        }
+    }
+
+    fn ensure_monitor(self: &Rc<Self>) {
+        if self.started.get()
+            && !self.closed.get()
+            && self.supported
+            && (self.volume.get() < 100 || !self.records.borrow().is_empty())
+            && self
+                .monitor
+                .borrow()
+                .as_ref()
+                .is_none_or(|m| m.is_finished())
+        {
+            let this = self.clone();
+            *self.monitor.borrow_mut() =
+                Some(tokio::task::spawn_local(async move { this.watch().await }));
+        }
+    }
+
+    pub async fn start(self: &Rc<Self>) -> Result<(), Error> {
+        if self.started.get() || self.closed.get() {
+            return Ok(());
+        }
+        self.started.set(true);
+        if !self.supported {
+            return Ok(());
+        }
+        {
+            let _lock = self.lock.lock().await;
+            let result = async {
+                if !self.records.borrow().is_empty() {
+                    self.apply(100, false, true, true).await?;
+                }
+                self.apply(self.volume.get(), false, false, true).await
+            }
+            .await;
+            match result {
+                Ok(()) => *self.error.borrow_mut() = None,
+                Err(e) if crate::sp::is_sp(&e) => {
+                    *self.error.borrow_mut() = Some(e.message().into())
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.ensure_monitor();
+        Ok(())
+    }
+
+    pub async fn set_volume(self: &Rc<Self>, volume: &Value) -> Result<Value, Error> {
+        let Some(volume) = crate::sp::int(volume).filter(|v| (0..=100).contains(v)) else {
+            return Err(audio("Choose an audio volume between 0 and 100."));
+        };
+        if !self.supported || self.closed.get() {
+            return Err(audio(
+                "Other audio volume requires the handheld desktop audio session.",
+            ));
+        }
+        let lock = self.lock.lock().await;
+        let previous = self.volume.get();
+        let result = async {
+            self.apply(volume, true, false, true).await?;
+            self.save(&[("audio_other_volume", json!(volume))])
+        }
+        .await;
+        let outcome = match result {
+            Ok(()) => {
+                self.volume.set(volume);
+                *self.error.borrow_mut() = None;
+                Ok(())
+            }
+            Err(e) => {
+                if crate::sp::is_sp(&e) {
+                    *self.error.borrow_mut() = Some(e.message().into());
+                    // The ledger stays, so a later retry or the unload can restore.
+                    let _ = self.apply(previous, false, false, true).await;
+                }
+                Err(e)
+            }
+        };
+        drop(lock);
+        self.ensure_monitor();
+        outcome.map(|()| self.status())
+    }
+
+    /// The running monitor, a new one, or None to poll with pw-dump.
+    fn open_graph(&self) -> Option<Rc<GraphMonitor>> {
+        if let Some(graph) = self.graph.borrow().as_ref().filter(|g| g.alive.get()) {
+            return Some(graph.clone());
+        }
+        if self
+            .graph_opened
+            .get()
+            .is_some_and(|at| mono() - at < REASSERT_SECONDS)
+        {
+            return None; // the last one ended soon after it started: poll for a while instead
+        }
+        self.graph_opened.set(Some(mono()));
+        GraphMonitor::open().ok()
+    }
+
+    /// React to graph changes (a new game stream is made quieter at once); poll only without a monitor.
+    async fn watch(self: Rc<Self>) {
+        let this = self.clone();
+        // A panic (a bug) ends the watch as an unexpected error ended 2.x's; the graph is closed either way.
+        let _ = crate::service::caught(async move { this.watch_loop().await }).await;
+        if let Some(graph) = self.graph.borrow_mut().take() {
+            graph.close();
+        }
+    }
+
+    async fn watch_loop(&self) {
+        let mut reassert_at = mono() + REASSERT_SECONDS;
+        let mut seen = None;
+        while !self.closed.get() && (self.volume.get() < 100 || !self.records.borrow().is_empty()) {
+            let graph = self.open_graph();
+            *self.graph.borrow_mut() = graph.clone();
+            match &graph {
+                None => tokio::time::sleep(secs(POLL_SECONDS)).await,
+                Some(graph) => {
+                    graph.wait(reassert_at - mono(), seen).await;
+                    tokio::time::sleep(secs(COALESCE_SECONDS)).await;
+                }
+            }
+            {
+                let _lock = self.lock.lock().await;
+                if self.closed.get() {
+                    return;
+                }
+                let reassert =
+                    graph.as_ref().is_none_or(|g| !g.ready.get()) || mono() >= reassert_at;
+                if reassert {
+                    reassert_at = mono() + REASSERT_SECONDS;
+                }
+                seen = graph.as_ref().map(|g| g.generation.get());
+                match self.apply(self.volume.get(), false, false, reassert).await {
+                    Ok(()) => *self.error.borrow_mut() = None,
+                    Err(e) if crate::sp::is_sp(&e) => {
+                        *self.error.borrow_mut() = Some(e.message().into())
+                    }
+                    Err(_) => return,
+                }
+            }
+            if self.error.borrow().is_some() {
+                tokio::time::sleep(secs(4.0)).await; // a disconnected audio server must not cause a busy loop
+            }
+        }
+    }
+
+    pub async fn close(&self) {
+        self.closed.set(true);
+        let monitor = self.monitor.borrow_mut().take();
+        if let Some(monitor) = monitor {
+            monitor.abort();
+            let _ = monitor.await;
+        }
+        if let Some(graph) = self.graph.borrow_mut().take() {
+            graph.close();
+        }
+        let _lock = self.lock.lock().await;
+        let restore = self.supported && !self.records.borrow().is_empty();
+        if restore
+            && let Err(e) = self.apply(100, false, true, true).await
+            && crate::sp::is_sp(&e)
+        {
+            *self.error.borrow_mut() = Some(e.message().into());
+        }
+    }
+
+    /// `close()` for the unload: every quieter stream is restored now, each PipeWire call bounded, the whole
+    /// restore within ABANDON_SECONDS. What cannot be restored stays in the saved ledger for the next start.
+    pub async fn abandon(&self) {
+        self.closed.set(true);
+        if let Some(monitor) = self.monitor.borrow_mut().take() {
+            monitor.abort();
+        }
+        if let Some(graph) = self.graph.borrow_mut().take() {
+            graph.close();
+        }
+        if !(self.supported && !self.records.borrow().is_empty()) {
+            return;
+        }
+        self.blocking_until.set(Some(mono() + ABANDON_SECONDS));
+        if let Err(e) = self.apply(100, false, true, true).await
+            && crate::sp::is_sp(&e)
+        {
+            *self.error.borrow_mut() = Some(e.message().into());
+        }
+        self.blocking_until.set(None);
+    }
+}
+
+/// `remote \d+: error id:\d+ seq:\d+ res:-2 (No such file or directory): (no global \d+|unknown resource \d+ op:\d+)`.
+fn registry_miss(line: &[u8]) -> bool {
+    let Ok(line) = std::str::from_utf8(line) else {
+        return false;
+    };
+    let digits = |s: &str| -> Option<usize> {
+        let n = s.bytes().take_while(u8::is_ascii_digit).count();
+        (n > 0).then_some(n)
+    };
+    let mut rest = line;
+    let mut take = |prefix: &str, number: bool| -> bool {
+        let Some(after) = rest.strip_prefix(prefix) else {
+            return false;
+        };
+        rest = after;
+        if number {
+            let Some(n) = digits(rest) else { return false };
+            rest = &rest[n..];
+        }
+        true
+    };
+    if !(take("remote ", true)
+        && take(": error id:", true)
+        && take(" seq:", true)
+        && take(" res:-2 (No such file or directory): ", false))
+    {
+        return false;
+    }
+    if let Some(after) = rest.strip_prefix("no global ") {
+        return digits(after) == Some(after.len());
+    }
+    if let Some(after) = rest.strip_prefix("unknown resource ") {
+        let Some(n) = digits(after) else { return false };
+        let after = &after[n..];
+        return after
+            .strip_prefix(" op:")
+            .is_some_and(|op| digits(op) == Some(op.len()));
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integers_are_read_like_2x() {
+        assert_eq!(integer(&json!(5), 100), Some(5));
+        assert_eq!(integer(&json!("5"), 100), Some(5));
+        assert_eq!(integer(&json!("05"), 100), None);
+        assert_eq!(integer(&json!(5.0), 100), None);
+        assert_eq!(integer(&json!(true), 100), None);
+        assert_eq!(integer(&json!(101), 100), None);
+        assert_eq!(integer(&json!(-1), 100), None);
+    }
+
+    #[test]
+    fn registry_misses_are_recognised() {
+        assert!(registry_miss(
+            b"remote 0: error id:2 seq:7 res:-2 (No such file or directory): no global 55"
+        ));
+        assert!(registry_miss(b"remote 1: error id:3 seq:9 res:-2 (No such file or directory): unknown resource 12 op:3"));
+        assert!(!registry_miss(
+            b"remote 1: error id:3 seq:9 res:-1 (No such file or directory): no global 55"
+        ));
+    }
+
+    #[test]
+    fn the_graph_reads_streams_and_skips_spotify() {
+        let graph = json!([
+            {"type": "PipeWire:Interface:Core", "info": {"cookie": 42}},
+            {"type": "PipeWire:Interface:Client", "id": 7, "info": {"props": {"application.process.binary": "spotify"}}},
+            {"type": "PipeWire:Interface:Node", "id": 30, "info": {"props": {"media.class": "Stream/Output/Audio", "object.serial": 300, "application.name": "Game"},
+             "params": {"Props": [{"channelVolumes": [1, 1], "softVolumes": [1.0, 1.0], "channelMap": ["FL", "FR"]}]}}},
+            {"type": "PipeWire:Interface:Node", "id": 31, "info": {"props": {"media.class": "Stream/Output/Audio", "object.serial": 301, "client.id": 7},
+             "params": {"Props": [{"channelVolumes": [1], "softVolumes": [1]}]}}},
+            {"type": "PipeWire:Interface:Node", "id": 32, "info": {"props": {"media.class": "Stream/Output/Audio", "object.serial": 302, "node.link-group": "eq"},
+             "params": {"Props": [{"channelVolumes": [1], "softVolumes": [1]}]}}}
+        ]);
+        let (cookie, nodes) = parse_snapshot(&graph, None).unwrap();
+        assert_eq!(cookie, 42);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].1.id, 30);
+        assert_eq!(nodes[0].1.fingerprint.len(), 64);
+    }
+
+    #[test]
+    fn the_monitor_keeps_whole_updates_in_order() {
+        let graph = GraphMonitor {
+            objects: RefCell::new(Map::new()),
+            ready: Cell::new(false),
+            alive: Cell::new(true),
+            generation: Cell::new(0),
+            changed: Notify::new(),
+            pid: Cell::new(None),
+            reader: RefCell::new(None),
+            text: RefCell::new(String::new()),
+        };
+        graph
+            .feed("[{\"id\": 1, \"type\": \"a\"}, {\"id\": 2, \"type\": \"b\"}]\n[{\"id\": 1, \"in")
+            .unwrap();
+        assert_eq!(graph.generation.get(), 1);
+        graph
+            .feed("fo\": null}] [{\"id\": 3, \"type\": \"c\"}]")
+            .unwrap();
+        let ids: Vec<Value> = graph
+            .snapshot()
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["id"].clone())
+            .collect();
+        assert_eq!(ids, vec![json!(2), json!(3)]);
+        assert!(graph.feed("{}").is_err());
+    }
+}

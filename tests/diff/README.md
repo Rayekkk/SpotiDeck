@@ -1,0 +1,69 @@
+# Backend comparison with SpotiDeck 2.1.0
+
+Each case gives the Python backend of 2.1.0 and the Rust backend the same calls in the same sandbox and compares
+their answers, the files they write (bytes and modes: the account file and its last good copy, Soloist's files, the
+requests Spotify received) and the programs they run, with their arguments, in order. Run in WSL or Linux, Python 3.14,
+with DeckyReloaded's `tests/compat/diff.py`, from a checkout on a Linux file system (a Windows drive under WSL keeps no
+file modes), with `gcc` (static libc), `openssl`, `unshare` and `ip`:
+
+```sh
+git archive 2.1.0 | tar -x -C ~/sd-2.1.0     # the version in plugin.json and package.json set to 3.0.0
+python3.14 tests/diff/fixtures.py            # writes the cases into tests/diff/build/
+python3.14 tests/diff/run.py tests/diff/build/rpc/rpc.json --diff diff.py --python ~/sd-2.1.0 --rust bin/backend-x86_64
+python3.14 tests/diff/run.py tests/diff/build/rpc/rpc.json --diff diff.py --python ~/sd-2.1.0 --rust bin/backend-x86_64 --masked
+```
+
+`run.py` is diff.py with each side in a network namespace of its own (see its docstring): Spotify's three hosts are
+`fakeworld.py` on 127.0.0.1:443 with a test CA, the handheld has a private LAN address for the phone page, and nothing
+can leave. The fake world (`fakeworld.py`, copied into each case's home under the names of the programs it stands in
+for) is the Web API, the sign-in endpoint (PKCE checked), the Soloist download (a static ELF stand-in that runs
+`fakeworld.py`), Soloist itself (its WebSocket protocol; it plays nothing), PipeWire's graph (`pw-dump`, `pw-cli`),
+Flatpak, the session bus and systemd, a browser and a phone. `side.py` adds a step that runs one of them with an
+earlier answer on stdin. Requests and Soloist's commands are logged once each, sorted: how often a backend polls is
+timing, not behaviour.
+
+- `rpc`: every method with missing, extra and wrong arguments and every refusal that needs no account (searches,
+  library sections, pins, playlists, the timer, preferences, commands, audio, the player's key, start, install, update,
+  open and engine, sign-in, updates); Soloist installed from the download without a key; the Flatpak engine chosen
+  without the app; unload, then a call after it.
+- `account`: an account file of 2.1.0 with an expired access token: the session goes on without signing in again (a
+  refresh); the profile, playback, devices, queue, every library section, search, tracks, saved state, every transport
+  command on a Connect device, playback of a context, a list, liked songs, an episode, playlists created, added to,
+  reordered and removed from (a stale snapshot refused), the timer, a transfer and the playback that follows it.
+- `errors`: Spotify's rate limit (`Retry-After`), a missing permission, no active device, a server error, then a
+  revoked sign-in (signed out, the account kept).
+- `signin`: the phone page (a wrong Client ID, then one saved, the page closed after it), paste cancelled and started
+  twice, sign-in through Spotify's page in the browser (the callback, the token, the first refresh of the state), a
+  second sign-in cancelled, sign-out.
+- `soloist`: Soloist installed, its key given (`setup-api-key`), started and selected without playing, its commands
+  (volume, seek, shuffle, queue, pause), the balance, Soloist killed (started again by its watch), a key change
+  refused while it runs, stopped, started again, updated; the unload stops it.
+- `audio`: other apps' volume lowered, raised, lowered again, the balance mode on and off, and restored by the unload
+  (the restore record written before every change and cleared after); a record left by a crash.
+- `flatpak`: Spotify's Flatpak app chosen: installed but not running (no MPRIS on the bus), started, opened, its
+  refusals (key, install, update, a transfer to it), stopped, Soloist chosen again.
+- `broken`, `newer`: a damaged account file with no good copy (signed out, then written anew); an account file of a
+  newer version with extra keys (kept), then uninstall.
+
+Left out of the comparison: the backend's log, the time an access token expires (`expires_at`), positions and times in
+the answers (`progress`, `updatedAt`, `sourceTimestamp`, `endsAt`, `remaining`, `retryAfter` and the like), the
+sign-in address (its random state and code challenge; the PKCE verifier is checked by the fake server instead) and
+Soloist's pid and port files. `run.py --masked` compares every file again whole with these left out.
+
+Also checked outside the cases: the Rust backend killed with SIGKILL while Soloist runs leaves no Soloist behind (the
+child gets SIGTERM from the kernel). Not in a case (it needs the real app or depends on timing): the Flatpak app
+running with MPRIS (its playback, volume and audio graph), Soloist's sign-in recovery after a stuck login, a sleep
+timer that runs out, the 30 s reassertion of other apps' volume, the updater (shared `dk::update`, compared in DeckyLS's
+cases). These are tested on the device or covered by the unit tests.
+
+Known differences from 2.1.0, not in the cases:
+
+- JSON from Spotify, Soloist or PipeWire nested deeper than 512 levels is refused as invalid data (a RecursionError in
+  Python's terms); 2.1.0 read it. Integers beyond 64 bits in it are read as floats (every number SpotiDeck reads is
+  range-checked far below that); a lone surrogate (`"\ud800"`) is read as U+0000.
+- An unexpected error is named `PanicException` (a bug in the Rust code) instead of Python's own exception class.
+- Playback accepted from a command is compared with the last snapshot by value; 2.1.0 compared the same object.
+- `updates_download` with a version that is not a string checks its text (`str(value)`), as the other Rust ports do.
+- Spotify's Flatpak app is started in its own process group; 2.1.0 started it in its own session (no terminal either
+  way).
+- A process found by the owner check is signalled by its pid after the check; 2.1.0 pinned it with a pidfd first.

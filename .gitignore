@@ -11,3 +11,10 @@ __pycache__/
 settings/
 data/
 coverage/
+
+# Built backend
+bin/
+backend/target/
+
+# Cases of tests/diff, written by tests/diff/fixtures.py
+tests/diff/build/

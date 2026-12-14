@@ -1,240 +1,150 @@
+# The main.py of a plugin whose backend is in Rust (drl-plugin). Copy it unchanged next to plugin.json.
+#
+# DeckyReloaded never runs this file: it runs the program named in plugin.json ("decky_reloaded": {"backend": {...}})
+# itself. Decky Loader imports it, and it runs that program for this device's processor, passes the panel's calls and
+# the program's events between them, and tells it when the plugin stops or is uninstalled.
 import asyncio
+import itertools
 import json
 import os
+import platform
 import sys
-from pathlib import Path
+import tempfile
 
 import decky
 
-# Decky loads this file by absolute path without adding its directory to sys.path.
-PLUGIN_ROOT = str(Path(__file__).resolve().parent)
-if PLUGIN_ROOT not in sys.path:
-    sys.path.insert(0, PLUGIN_ROOT)
-
-import dk_rpc  # noqa: E402
-import dk_update  # noqa: E402
-from spotideck.player_router import Player  # noqa: E402
-from spotideck.audio import AudioMixer  # noqa: E402
-from spotideck.service import Service  # noqa: E402
-from spotideck.spotify import Spotify, SpotifyError  # noqa: E402
-from spotideck.storage import Store  # noqa: E402
-
-dk_rpc.end_listener_at_eof(decky)  # else Decky 3.3.1 may SIGKILL a stop (DeckyKit DECKY-PITFALLS §1)
-_ready = asyncio.Event()
+HERE = os.path.dirname(os.path.abspath(__file__))
+RESTART_CODE = 75  # the program asks to be started again
 
 
-def _version():
-    """The installed version: Decky's, else plugin.json's (development and tests)."""
-    return os.environ.get("DECKY_PLUGIN_VERSION") or json.loads(
-        Path(PLUGIN_ROOT, "plugin.json").read_text(encoding="utf-8"))["version"]
+def _park_at_socket_eof():
+    # Decky's plugin socket spins at EOF, so _unload and _uninstall do not run before its SIGKILL
+    # (SteamDeckHomebrew/decky-loader#975): wait there instead. Does nothing when Decky renames the reader.
+    module = sys.modules.get("decky_loader.localplatform.localsocket")
+    read = getattr(getattr(module, "UnixSocket", None), "_read_single_line", None)
+    if read is None:
+        return
+
+    async def read_or_park(self, reader):
+        line = await read(self, reader)
+        if not line and reader.at_eof():
+            await asyncio.get_running_loop().create_future()
+        return line
+
+    module.UnixSocket._read_single_line = read_or_park
 
 
-def _refusal_state(plugin):
-    """A refusal carries the state as it is, so the panel shows it beside the reason."""
-    return plugin.service.state() if plugin.service and not plugin.closing else None
+_park_at_socket_eof()
 
 
-# private: errors may hold tokens, OAuth callbacks or keys, so only their type and frames are logged.
-rpc = dk_rpc.boundary(decky.logger, _ready, shown=(SpotifyError,), private=True, state=_refusal_state,
-                      extra=lambda e: {"code": e.code, "retry_after": e.retry_after})
+def _program():
+    with open(os.path.join(HERE, "plugin.json"), encoding="utf-8") as f:
+        backends = json.load(f)["decky_reloaded"]["backend"]
+    path = backends.get(platform.machine())
+    if path is None:
+        raise RuntimeError(f"this plugin has no backend for {platform.machine()}")
+    path = os.path.join(HERE, path)
+    if not os.access(path, os.X_OK):  # a loader that did not set the plugin's modes
+        os.chmod(path, os.stat(path).st_mode | 0o100)
+    return path
 
 
-async def close_gracefully(service):
-    """A service's full close while the event loop still runs (a second start, a failed start)."""
-    try:
-        await service.spotify.close()
-    finally:
+def _decky_plugin():
+    # Decky's SandboxedPlugin, which decky.emit closes over: it knows whether the stop is an uninstall
+    for cell in getattr(getattr(decky, "emit", None), "__closure__", None) or ():
         try:
-            await service.player.stop(persist=False)
-        finally:
-            await service.close()
+            if hasattr(cell.cell_contents, "uninstalling"):
+                return cell.cell_contents
+        except ValueError:  # an empty cell
+            continue
+    return None
 
 
 class Plugin:
-    service = None
-    updates = None
-    startup_error = None
-    closing = False
+    def __init__(self):
+        self._writer = None
+        self._ready = asyncio.Event()
+        self._pending = {}
+        self._ids = itertools.count()
+        self._socket = os.path.join(tempfile.mkdtemp(prefix="drl-plugin-"), "backend.sock")
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+
+        async def call(*args):
+            return await self._send({"method": name, "args": list(args)})
+
+        return call
+
+    async def _send(self, message):
+        await asyncio.wait_for(self._ready.wait(), 10)
+        key = str(next(self._ids))
+        reply = asyncio.get_running_loop().create_future()
+        self._pending[key] = reply
+        self._writer.write(json.dumps({**message, "id": key}).encode() + b"\n")
+        await self._writer.drain()
+        return await reply
 
     async def _main(self):
-        _ready.clear()  # requests wait while this start runs, also a second one on this instance
-        # A service _unload has abandoned is ended already; one still running is closed first.
-        previous = None if self.closing else self.service
-        self.service, self.closing, self.startup_error = None, False, None
-        try:
-            if self.updates:
-                self.updates.close()
-            if previous:
-                await close_gracefully(previous)  # Started again on this instance: the old service goes first.
-            home = getattr(decky, "DECKY_USER_HOME", None) or str(Path.home())
-            self.updates = dk_update.Updates(
-                repo="Rayekkk/SpotiDeck", folder="SpotiDeck", plugin_name="SpotiDeck", package_name="spotideck",
-                current=_version(), home=home, flags=[], logger=decky.logger)
-            directory = getattr(decky, "DECKY_PLUGIN_SETTINGS_DIR", None) or os.environ.get("DECKY_PLUGIN_SETTINGS_DIR")
-            if not directory:
-                raise ValueError("Decky did not provide a settings directory.")
-            runtime = getattr(decky, "DECKY_PLUGIN_RUNTIME_DIR", None) or os.environ.get("DECKY_PLUGIN_RUNTIME_DIR") or str(Path(directory) / "runtime")
-            store = Store(directory)
-            if store.status in ("recovered", "lost"):
-                decky.logger.warning("SpotiDeck account file was damaged: %s", "restored the last good copy"
-                                     if store.status == "recovered" else "starting signed out")
-            # A saved Start choice from an older version is not consent to take
-            # over Spotify Connect on the next boot or Decky reload.
-            if store.data.get("player_enabled"):
-                store.update(player_enabled=False)
-            # Balance lowers other apps only while Spotify plays here, and the player is off after a start.
-            if store.data.get("audio_mode") == "balance" and store.data.get("audio_other_volume", 100) != 100:
-                store.update(audio_other_volume=100)
-            player = Player(store, runtime)
-            mixer = AudioMixer(store, owned_player_pid=lambda: getattr(player.process, "pid", None))
-            # Set before the awaits below, so an unload arriving meanwhile ends this service too.
-            self.service = Service(Spotify(store), player, mixer, home)
-            await player.initialize()
-            await mixer.start()
-            if self.closing:
-                return  # Decky unloaded us while starting; _unload has ended the service.
-            # Spotify reads begin when the panel is opened. Local playback and
-            # Connect selection begin only after an explicit player action.
-            decky.logger.info("SpotiDeck %s loaded (pid=%s uid=%s)", self.updates.current, os.getpid(),
-                              os.geteuid() if hasattr(os, "geteuid") else "unavailable")
-        except Exception as error:
-            self.startup_error = "SpotiDeck could not initialize its settings or local services. Check the plugin installation."
-            decky.logger.error("SpotiDeck startup failed (%s)", type(error).__name__)
-            service, self.service = self.service, None
-            if service:
-                await close_gracefully(service)
-        finally:
-            _ready.set()
+        program = _program()
+        while True:
+            env = {**os.environ, "DRL_PLUGIN_SOCKET": self._socket}
+            if getattr(decky, "DECKY_PLUGIN_LOG", None):
+                env["DRL_PLUGIN_LOG"] = decky.DECKY_PLUGIN_LOG  # one log for both
+            process = await asyncio.create_subprocess_exec(program, env=env)
+            reader = await self._connect(process)
+            if reader is not None:
+                await self._relay(reader)
+            code = await process.wait()
+            self._ready.clear()
+            for reply in self._pending.values():
+                reply.set_exception(RuntimeError("the plugin's backend stopped"))
+            self._pending.clear()
+            if code != RESTART_CODE:
+                decky.logger.error(f"the backend ended with {code}")
+                return
 
-    def _service(self, change=None, detail=None):
-        """The running service; a change is logged by name and action, never with its values."""
-        if not self.service or self.closing:
-            raise SpotifyError(self.startup_error or "SpotiDeck is starting. Please reopen the panel.", "startup")
-        if change:
-            decky.logger.info("SpotiDeck request: %s %s", change, detail if isinstance(detail, str) else "")
-        return self.service
+    async def _connect(self, process):
+        for _ in range(200):
+            if process.returncode is not None:
+                return None
+            try:
+                reader, self._writer = await asyncio.open_unix_connection(self._socket)
+                self._ready.set()
+                return reader
+            except (FileNotFoundError, ConnectionRefusedError):
+                await asyncio.sleep(0.05)
+        return None
 
-    @rpc
-    async def get_state(self):
-        return dk_rpc.ok(await self._service().quick_snapshot())
+    async def _relay(self, reader):
+        while line := await reader.readline():
+            message = json.loads(line)
+            if message.get("type") == 1:
+                reply = self._pending.pop(message["id"], None)
+                if reply is None:
+                    continue
+                if message["success"]:
+                    reply.set_result(message["res"])
+                else:
+                    reply.set_exception(RuntimeError(message["res"]))
+            elif message.get("type") == 2:
+                await decky.emit(message["event"], *message["args"])
 
-    @rpc
-    async def library(self, kind, offset=0):
-        return dk_rpc.ok(page=await self._service().library(kind, offset))
-
-    @rpc
-    async def search(self, query, kind, offset=0):
-        return dk_rpc.ok(page=await self._service().search(query, kind, offset))
-
-    @rpc
-    async def tracks(self, kind, media_id, offset=0):
-        return dk_rpc.ok(page=await self._service().tracks(kind, media_id, offset))
-
-    @rpc
-    async def devices(self):
-        return dk_rpc.ok(devices=await self._service().devices())
-
-    @rpc
-    async def queue(self):
-        return dk_rpc.ok(items=await self._service().queue())
-
-    @rpc
-    async def library_state(self, uris):
-        return dk_rpc.ok(states=(await self._service().library_state(uris))["states"])
-
-    @rpc
-    async def pin(self, action, value):
-        service = self._service("pin", action)
-        await service.pin(action, value)
-        return dk_rpc.ok(service.state())
-
-    @rpc
-    async def playlist(self, action, value):
-        service = self._service("playlist", action)
-        result = await service.playlist(action, value)
-        return dk_rpc.ok(service.state(), **(result or {}))
-
-    @rpc
-    async def timer(self, minutes):
-        service = self._service("timer")
-        await service.timer(minutes)
-        return dk_rpc.ok(service.state())
-
-    @rpc
-    async def preferences(self, action, value=None):
-        service = self._service("preferences", action)
-        await service.preferences(action, value)
-        return dk_rpc.ok(service.state())
-
-    @rpc
-    async def command(self, command, value=None):
-        service = self._service("command", command)
-        await service.command(command, value)
-        return dk_rpc.ok(service.state())
-
-    @rpc
-    async def audio(self, action, value):
-        service = self._service("audio", action)
-        await service.audio(action, value)
-        return dk_rpc.ok(service.state())
-
-    @rpc
-    async def connect(self, client_id):
-        service = self._service("connect")
-        connection = await service.connect(client_id)
-        return dk_rpc.ok(service.state(), connection=connection)
-
-    @rpc
-    async def cancel_connect(self):
-        service = self._service("cancel_connect")
-        await service.cancel_connect()
-        return dk_rpc.ok(service.state())
-
-    @rpc
-    async def paste_start(self):
-        service = self._service("paste_start")
-        paste = await service.paste_start()
-        return dk_rpc.ok(service.state(), paste=paste)
-
-    @rpc
-    async def paste_cancel(self):
-        service = self._service("paste_cancel")
-        service.paste_cancel()
-        return dk_rpc.ok(service.state())
-
-    @rpc
-    async def disconnect(self):
-        service = self._service("disconnect")
-        await service.disconnect()
-        return dk_rpc.ok(service.state())
-
-    @rpc
-    async def player(self, action, key=None):
-        service = self._service("player", action)
-        await service.player_action(action, key)
-        return dk_rpc.ok(service.state())
-
-    @rpc
-    async def updates_check(self):
-        if not self.updates:
-            raise SpotifyError(self.startup_error or "SpotiDeck is starting. Please reopen the panel.", "startup")
-        return await asyncio.to_thread(self.updates.check, True)  # The panel checks only when asked to.
-
-    @rpc
-    async def updates_download(self, version):
-        if not self.updates:
-            raise SpotifyError(self.startup_error or "SpotiDeck is starting. Please reopen the panel.", "startup")
-        decky.logger.info("SpotiDeck request: updates_download")
-        return await asyncio.to_thread(self.updates.download, version)
+    async def _lifecycle(self, step):
+        if self._ready.is_set():
+            try:
+                await asyncio.wait_for(self._send({"lifecycle": step}), 4)  # Decky kills the plugin after 5 s
+            except Exception as e:
+                decky.logger.error(f"the backend's {step} step: {e}")
 
     async def _unload(self):
-        self.closing = True
-        if self.updates:
-            self.updates.close()
-        if self.service:
-            self.service.abandon()  # Never await here: Decky 3.3 starves the loop once it has closed our socket.
+        # the program ends when this process does and the connection closes, after _uninstall if that comes. It
+        # learns of an uninstall first, so it still runs that step if Decky kills this process during the unload step.
+        plugin = _decky_plugin()
+        if self._ready.is_set() and plugin is not None and plugin.uninstalling:
+            self._writer.write(b'{"uninstall": true}\n')
+        await self._lifecycle("unload")
 
     async def _uninstall(self):
-        # Decky runs this on every update too: end the player and restore the other apps' volume like _unload.
-        # The account, the Soloist key and the settings stay.
-        await self._unload()
+        await self._lifecycle("uninstall")

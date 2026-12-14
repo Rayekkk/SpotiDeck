@@ -304,14 +304,17 @@ SpotiDeck stops, updates or is turned off, every stream it lowered goes back.
 
 ## Development
 
-Requires Node.js 24 and Python 3.14 (the version Decky Loader 3.3.1 and SteamOS use).
+Requires Node.js 24, Python 3.14 (the version Decky Loader 3.3.1 and SteamOS use) and rustup
+(on Windows also WSL with python3.14, which `npm run test:rust` uses for the Linux tests). The
+backend is written in Rust (`backend/`); version 2.1.0 was the last with a Python backend.
 
 ```bash
 npm ci
 npm run typecheck      # frontend types
-npm run test:backend   # Python backend tests, warnings as errors
+npm run test:backend   # RPC contract tests
+npm run test:rust      # the backend: format, clippy, tests on Windows and Linux, cargo deny
 npm run test:frontend  # panel tests
-npm run build          # compile and check the frontend
+npm run build          # compile and check the frontend, build bin/backend-x86_64 and bin/backend-aarch64
 npm run package        # artifacts/SpotiDeck-<version>.zip and .sha256
 ```
 

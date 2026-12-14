@@ -1,0 +1,386 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Rayek
+
+"""Writes the cases of tests/diff (see README.md) into tests/diff/build/: each case's JSON and its home folder.
+
+    python3.14 tests/diff/fixtures.py      (Linux or WSL: needs gcc with a static libc and openssl)
+
+Each home holds the fake world (fakebin/: fakeworld.py under the names of the programs it stands in for, see its
+docstring), its state (.fakeworld/: the scenario, the PipeWire graph, a test CA and server certificate, the Soloist
+download built from a static ELF stand-in) and the account file a case starts from. The account is fake: its tokens
+are accepted only by fakeworld.py.
+"""
+
+import io
+import json
+import os
+import shutil
+import subprocess
+import tarfile
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+BUILD = HERE / "build"
+SANDBOX = Path(tempfile.gettempdir()) / f"drl-diff-{os.getuid()}"
+HOME = SANDBOX / "home"
+NAME = "SpotiDeck"
+CLIENT = "0123456789abcdef0123456789abcdef"
+ALBUM = "1DFixLWuPkv3KT3TnV35m3"
+PLAYLIST = "37i9dQZF1DXcBWIGoYBM5M"
+TRACK = "4uLU6hMCjMI75M1A2tKUQC"
+TRACK2 = "0VjIjW4GlUZAMYd2vXMi3b"
+EPISODE = "512ojhOuo1ktJprKbVcKyQ"
+ROLES = ["pw-dump", "pw-cli", "flatpak", "busctl", "systemctl", "browser", "phone", "set"]
+SOLOIST_C = r"""
+#include <unistd.h>
+int main(int argc, char **argv) {
+    char *args[64];
+    int n = 0;
+    args[n++] = "python3";
+    args[n++] = FAKEWORLD;
+    args[n++] = "soloist";
+    for (int i = 1; i < argc && n < 63; i++) args[n++] = argv[i];
+    args[n] = 0;
+    execv("/usr/bin/python3", args);
+    return 127;
+}
+"""
+# Python's `ignore` and the account's time values: when a token expires, the random parts Soloist writes
+IGNORE = [r'"expires_at": [0-9.e+-]+', r"\A\d+\n\Z", r'"expiresAt": \d+', r"'expiresAt': \d+"]
+IGNORE_KEYS = ["updatedAt", "progress", "expiresAt", "received_at", "sourceTimestamp", "timestamp_ms", "endsAt", "retryAfter",
+               "remaining", "url"]
+
+
+def write(path, data, mode=None):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data if isinstance(data, bytes) else data.encode())
+    if mode is not None:
+        path.chmod(mode)
+
+
+def certificates(folder):
+    """A test-only CA and a server certificate for the three hosts, made once per build."""
+    if (folder / "server.pem").exists():
+        return
+    folder.mkdir(parents=True)
+    run = lambda *a: subprocess.run(a, check=True, capture_output=True, cwd=folder)  # noqa: E731
+    run("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout",
+        "ca-key.pem", "-out", "ca.pem", "-days", "30", "-subj", "/CN=SpotiDeck diff test CA",
+        "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-addext", "basicConstraints=critical,CA:TRUE")
+    run("openssl", "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout",
+        "server-key.pem", "-out", "server.csr", "-subj", "/CN=api.spotify.com")
+    (folder / "ext.cnf").write_text("subjectAltName=DNS:api.spotify.com,DNS:accounts.spotify.com,"
+                                    "DNS:soloist-builds.spotifycdn.com\nbasicConstraints=critical,CA:FALSE\n"
+                                    "keyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n"
+                                    "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n")
+    run("openssl", "x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca-key.pem", "-CAcreateserial",
+        "-out", "server.pem", "-days", "30", "-extfile", "ext.cnf")
+
+
+def soloist_download(folder):
+    """The Soloist release as Spotify's CDN serves it, its `soloist` a static ELF that runs fakeworld.py."""
+    if (folder / "soloist.tar.gz").exists():
+        return
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "soloist.c").write_text(SOLOIST_C)
+    script = HOME / "fakebin" / "fakeworld.py"
+    subprocess.run(["gcc", "-static", "-O2", f'-DFAKEWORLD="{script}"', "-o", str(folder / "soloist"),
+                    str(folder / "soloist.c")], check=True)
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode="w:gz") as tar:
+        info = tarfile.TarInfo("soloist_release/soloist")
+        binary = (folder / "soloist").read_bytes()
+        info.size, info.mode, info.mtime = len(binary), 0o755, 0
+        tar.addfile(info, io.BytesIO(binary))
+        notice = b"Soloist stand-in for tests\n"
+        info = tarfile.TarInfo("soloist_release/README")
+        info.size, info.mtime = len(notice), 0
+        tar.addfile(info, io.BytesIO(notice))
+    (folder / "soloist.tar.gz").write_bytes(data.getvalue())
+
+
+def media(kind, id, name, **extra):
+    value = {"type": kind, "id": id, "uri": f"spotify:{kind}:{id}", "name": name}
+    value.update(extra)
+    return value
+
+
+def track(id=TRACK, name="Song", **extra):
+    return media("track", id, name, duration_ms=200000, artists=[{"name": "Artist"}],
+                 album={"images": [{"url": "https://i.scdn.co/image/a"}]}, **extra)
+
+
+def device(id, name, active=False, volume=50):
+    return {"id": id, "name": name, "type": "Computer", "is_active": active, "is_restricted": False,
+            "volume_percent": volume, "supports_volume": True}
+
+
+def playback(device_id="dev1", playing=True):
+    return {"device": device(device_id, "Desk", True), "is_playing": playing, "progress_ms": 1000,
+            "shuffle_state": False, "repeat_state": "off", "item": track(), "context": {"uri": f"spotify:album:{ALBUM}"},
+            "actions": {"disallows": {}}, "timestamp": 1}
+
+
+def page(items, next_url=None, total=None, **extra):
+    return {"items": items, "next": next_url, "total": len(items) if total is None else total, **extra}
+
+
+def routes():
+    profile = {"id": "listener", "display_name": "Listener", "images": [{"url": "https://i.scdn.co/image/p"}]}
+    return {
+        "GET /me": {"body": profile},
+        "GET /me/player": {"body": playback()},
+        "GET /me/player/devices": {"body": {"devices": [device("dev1", "Desk", True), device("dev2", "Phone")]}},
+        "GET /me/player/queue": {"body": {"queue": [track(TRACK2, "Next")]}},
+        "GET /me/playlists": {"body": page([media("playlist", PLAYLIST, "Mine", owner={"id": "listener"},
+                                                  tracks={"total": 2})])},
+        "GET /me/albums": {"body": page([{"album": media("album", ALBUM, "Album", artists=[{"name": "A"}])}])},
+        "GET /me/tracks": {"body": page([{"track": track()}, {"track": track(TRACK2, "Two")}])},
+        "GET /me/following": {"body": {"artists": page([media("artist", ALBUM, "Band")], "https://n",
+                                                       cursors={"after": ALBUM})}},
+        "GET /me/player/recently-played": {"body": page([{"track": track(), "played_at": "2026-12-01T10:00:00Z"}],
+                                                        "https://n", cursors={"before": "1764583200000"})},
+        "GET /search": {"body": {"tracks": page([track()], "https://n", 30)}},
+        f"GET /albums/{ALBUM}/tracks": {"body": page([track(), track(TRACK2, "Two")])},
+        f"GET /playlists/{PLAYLIST}": {"body": {"id": PLAYLIST, "uri": f"spotify:playlist:{PLAYLIST}", "name": "Mine",
+                                                "owner": {"id": "listener"}, "collaborative": False,
+                                                "snapshot_id": "snap1", "items": {"total": 2}}},
+        f"GET /playlists/{PLAYLIST}/items": {"body": page([{"item": track()}, {"item": track(TRACK2, "Two")}])},
+        "GET /me/library/contains": {"body": [True, False]},
+        "POST /me/playlists": {"status": 201, "body": media("playlist", PLAYLIST, "New", snapshot_id="snap0")},
+        f"PUT /playlists/{PLAYLIST}/items": {"body": {"snapshot_id": "snap2"}},
+        f"POST /playlists/{PLAYLIST}/items": {"body": {"snapshot_id": "snap3"}},
+    }
+
+
+def pipewire(streams=True):
+    objects = [{"id": 0, "type": "PipeWire:Interface:Core", "info": {"cookie": 1234567, "name": "pipewire-0"}},
+               {"id": 70, "type": "PipeWire:Interface:Client", "info": {"props": {"application.name": "Game",
+                                                                                "application.process.binary": "game"}}},
+               {"id": 71, "type": "PipeWire:Interface:Client", "info": {"props": {"application.name": "Spotify",
+                                                                                "application.process.binary": "spotify"}}}]
+    if streams:
+        objects += [
+            {"id": 80, "type": "PipeWire:Interface:Node", "info": {"state": "running", "props": {
+                "media.class": "Stream/Output/Audio", "object.serial": 800, "client.id": 70, "node.name": "game"},
+                "params": {"Props": [{"channelVolumes": [1.0, 1.0], "softVolumes": [1.0, 1.0], "mute": False,
+                                      "softMute": False, "channelMap": ["FL", "FR"]}]}}},
+            {"id": 81, "type": "PipeWire:Interface:Node", "info": {"state": "running", "props": {
+                "media.class": "Stream/Output/Audio", "object.serial": 801, "client.id": 71, "node.name": "spotify"},
+                "params": {"Props": [{"channelVolumes": [1.0, 1.0], "softVolumes": [1.0, 1.0], "mute": False,
+                                      "softMute": False}]}}},
+            {"id": 82, "type": "PipeWire:Interface:Node", "info": {"state": "running", "props": {
+                "media.class": "Stream/Output/Audio", "object.serial": 802, "node.name": "deckyeq.playback",
+                "node.link-group": "deckyeq"},
+                "params": {"Props": [{"channelVolumes": [1.0, 1.0], "softVolumes": [1.0, 1.0]}]}}}]
+    return objects
+
+
+def account(**extra):
+    value = {"client_id": CLIENT, "access_token": "AT-OLD", "refresh_token": "RT-OLD", "expires_at": 0,
+             "granted_scopes": "user-read-private user-read-playback-state user-modify-playback-state"}
+    value.update(extra)
+    return value
+
+
+def home(name, scenario, *, graph=None, account_file=None, files=(), installed=False):
+    folder = BUILD / name / "home"
+    shutil.rmtree(folder, ignore_errors=True)
+    fakebin = folder / "fakebin"
+    fakebin.mkdir(parents=True)
+    shutil.copy2(HERE / "fakeworld.py", fakebin / "fakeworld.py")
+    (fakebin / "fakeworld.py").chmod(0o755)
+    for role in ROLES:
+        (fakebin / role).symlink_to("fakeworld.py")
+    world = folder / ".fakeworld"
+    shutil.copytree(BUILD / "tls", world / "tls")
+    for leftover in ("ca-key.pem", "server.csr", "ext.cnf", "ca.srl"):
+        (world / "tls" / leftover).unlink(missing_ok=True)
+    shutil.copy2(BUILD / "soloist" / "soloist.tar.gz", world / "soloist.tar.gz")
+    write(world / "scenario.json", json.dumps(scenario, indent=1, sort_keys=True))
+    write(world / "pipewire.json", json.dumps(graph if graph is not None else pipewire(False), indent=1))
+    settings = folder / "homebrew" / "settings" / NAME
+    if account_file is not None:
+        text = account_file if isinstance(account_file, str) else json.dumps(account_file, indent=1)
+        write(settings / "account.json", text, 0o600)
+        settings.chmod(0o700)
+    if installed:
+        write(folder / "homebrew" / "data" / NAME / "player" / "soloist",
+              (BUILD / "soloist" / "soloist").read_bytes(), 0o700)
+    for path, data in files:
+        write(folder / path, data)
+    return folder
+
+
+def call(name, *args):
+    return {"call": name, "args": list(args)}
+
+
+def case(name, steps, **options):
+    value = {"name": NAME, "home": "home", "steps": steps, "ignore": IGNORE, "ignore_keys": IGNORE_KEYS,
+             "env": {"LANG": "C.UTF-8"}}
+    value.update(options)
+    write(BUILD / name / f"{name}.json", json.dumps(value, indent=1, ensure_ascii=False))
+
+
+def scenario(**extra):
+    value = {"tokens": [], "refresh_tokens": ["RT-OLD"], "routes": routes()}
+    value.update(extra)
+    return value
+
+
+def rpc_case():
+    """Every method with missing, extra and wrong arguments and the refusals that need no account."""
+    uri = f"spotify:album:{ALBUM}"
+    steps = [call("get_state"), call("get_state", 1), call("library"), call("library", "nope"),
+             call("library", ["x"]), call("library", "pinned", 0), call("library", "pinned", -1),
+             call("library", "pinned", True), call("library", "artists", "bad"), call("search"),
+             call("search", "", "track"), call("search", "abc", "nope"), call("search", "abc", "track", 1001),
+             call("search", ["a"], "track"), call("tracks", "album", "bad"), call("tracks", "x", ALBUM),
+             call("tracks", ["a"], ALBUM), call("tracks", "album", ALBUM, -5), call("devices"), call("queue"),
+             call("library_state", []), call("library_state", "x"), call("library_state", ["spotify:x:y"]),
+             call("pin", "x", {}), call("pin", "add", []),
+             call("pin", "add", {"uri": uri, "title": "T" * 400, "image": "https://i.scdn.co/image/x"}),
+             call("pin", "add", {"uri": "spotify:track:" + TRACK}), call("library", "pinned"),
+             call("pin", "remove", {"uri": uri}), call("playlist", "x", {}), call("playlist", "create", {"name": " "}),
+             call("playlist", "create", {"name": "N", "public": 1}), call("timer", -1), call("timer", True),
+             call("timer", 241), call("timer", 0), call("preferences", "x"), call("preferences", "clear_search_history"),
+             call("preferences", "clear_search_history", 1, 2), call("command"), call("command", "nope"),
+             call("command", "volume", 5), call("command", "transfer", "bad id!"), call("command", "save", "x"),
+             call("audio", "mode", "x"), call("audio", "other", 101), call("audio", "other", True),
+             call("audio", "nope", 5), call("audio", "balance", 30), call("audio", "other", 50),
+             call("audio", "mode", "balance"), call("audio", "other", 40), call("audio", "balance", 30),
+             call("audio", "mode", "separate"), call("connect", "bad"), call("connect"), call("cancel_connect"),
+             call("paste_cancel"), call("disconnect"), call("player"), call("player", "nope"),
+             call("player", "key", "short"), call("player", "key", "has a space in it"), call("player", "key", 5),
+             call("player", "start"), call("player", "update"), call("player", "open"), call("player", "engine", "x"),
+             call("player", "engine", "flatpak"), call("player", "start"), call("player", "key", "soloist-key-1"),
+             call("player", "install"), call("player", "update"), call("player", "engine", "soloist"),
+             call("player", "key", "soloist-key-1234"), call("player", "stop"), call("updates_download", "bad"),
+             call("updates_download"), call("nope"), {"lifecycle": "unload"}, call("get_state")]
+    home("rpc", scenario())
+    case("rpc", steps)
+
+
+def account_case():
+    """A signed-in account from 2.1.0 (its access token expired): a session without signing in again; the catalog,
+    the transport on a Connect device, a transfer, playlists, the timer."""
+    uri = f"spotify:track:{TRACK}"
+    steps = [call("get_state"), {"sleep": 1.5}, call("get_state"), call("devices"), call("queue"),
+             call("library", "playlists"), call("library", "albums"), call("library", "liked"),
+             call("library", "artists"), call("library", "artists", ALBUM), call("library", "recent"),
+             call("library", "shows"), call("search", " song ", "track"), call("search", "song", "track", 10),
+             call("get_state"), call("tracks", "album", ALBUM), call("tracks", "playlist", PLAYLIST),
+             call("tracks", "show", ALBUM), call("library_state", [uri, f"spotify:track:{TRACK2}", uri]),
+             call("command", "pause"), call("command", "resume"), call("command", "volume", 40),
+             call("command", "seek", 1000), call("command", "seek", 10 ** 9), call("command", "shuffle", True),
+             call("command", "repeat", "track"), call("command", "next"), call("command", "previous"),
+             call("command", "queue", uri), call("command", "queue", "spotify:album:" + ALBUM),
+             call("command", "save", uri), call("command", "unsave", uri),
+             call("command", "play", {"uri": uri, "contextUri": f"spotify:album:{ALBUM}", "position": 0}),
+             call("command", "play", {"uri": uri, "uris": [uri, f"spotify:track:{TRACK2}"]}),
+             call("command", "play", {"uri": uri, "source": "liked", "position": 0}),
+             call("command", "play", {"uri": f"spotify:episode:{EPISODE}", "positionMs": 5000}),
+             call("command", "play", {"uri": f"spotify:album:{ALBUM}"}),
+             call("playlist", "create", {"name": " New ", "description": "d"}),
+             call("playlist", "add", {"id": PLAYLIST, "uris": [uri]}),
+             call("playlist", "reorder", {"id": PLAYLIST, "snapshotId": "snap1", "position": 0, "insertBefore": 2}),
+             call("playlist", "reorder", {"id": PLAYLIST, "snapshotId": "old", "position": 0, "insertBefore": 2}),
+             call("playlist", "remove", {"id": PLAYLIST, "snapshotId": "snap1", "position": 0, "uri": uri}),
+             call("timer", 5), call("timer", 0), call("command", "transfer", "dev2"),
+             {"exec": ["set", "routes", json.dumps({**routes(), "GET /me/player": {"body": playback("dev2")}})]},
+             {"sleep": 1.5}, call("get_state"), call("devices"), call("command", "transfer", "nope"),
+             {"lifecycle": "unload"}]
+    home("account", scenario(), account_file=account())
+    case("account", steps)
+
+
+def errors_case():
+    """Spotify's refusals: a rate limit, a missing permission, no active device, a revoked sign-in."""
+    limited = {**routes(), "GET /me/player": {"status": 429, "headers": {"Retry-After": "7"},
+                                              "body": {"error": {"status": 429, "message": "API rate limit exceeded"}}},
+               "GET /me/player/devices": {"status": 403, "body": {"error": {"status": 403, "message": "Forbidden"}}},
+               "GET /me/player/queue": {"status": 404, "body": {"error": {"status": 404, "message": "No device"}}},
+               "GET /me/playlists": {"status": 500, "body": {}}}
+    steps = [call("get_state"), {"sleep": 1.5}, call("get_state"), call("devices"), call("queue"),
+             call("library", "playlists"), call("command", "pause"),
+             {"exec": ["set", "token_status", "400"]}, {"exec": ["set", "revoked", "true"]},
+             {"exec": ["set", "routes", json.dumps(routes())]}, call("library", "albums"), call("get_state"),
+             {"lifecycle": "unload"}]
+    home("errors", scenario(routes=limited), account_file=account())
+    case("errors", steps)
+
+
+def signin_case():
+    """Signing in with a Client ID pasted from the phone page, Spotify's page in the handheld's browser, sign out."""
+    steps = [call("paste_start"),
+             {"exec": ["phone", "nothex", "", CLIENT, "", CLIENT, "soloist-key-5678"], "input": 1},
+             call("get_state"), call("paste_cancel"), call("paste_start"), call("paste_start"), call("paste_cancel"),
+             call("connect", " " + CLIENT + " "), {"exec": ["browser"], "input": 8}, {"sleep": 0.5},
+             call("get_state"), {"sleep": 1.5}, call("get_state"), call("connect", CLIENT), call("cancel_connect"),
+             call("disconnect"), call("get_state"), {"lifecycle": "unload"}]
+    home("signin", scenario())
+    case("signin", steps)
+
+
+def soloist_case():
+    """The local player: installed from Spotify's download, its key given, started (selected, never played), its
+    commands, the balance, killed (started again by the watch), stopped, started again; it ends with the plugin."""
+    uri = f"spotify:track:{TRACK}"
+    steps = [call("player", "key", "soloist-key-1234"), call("player", "install"), call("get_state"),
+             call("player", "start"), {"sleep": 4}, call("get_state"), call("devices"), call("queue"),
+             call("command", "volume", 30), call("command", "seek", 5000), call("command", "shuffle", True),
+             call("command", "queue", uri), call("command", "pause"), call("audio", "mode", "balance"),
+             call("audio", "balance", 30), {"sleep": 0.5}, call("get_state"),
+             {"exec": ["pkill", "-KILL", "-f", "fakeworld.py soloist --device-name"]}, {"sleep": 4}, call("get_state"),
+             call("player", "key", "soloist-key-9999"),
+             call("player", "stop"), {"sleep": 1}, call("get_state"), call("player", "start"), {"sleep": 6},
+             call("get_state"),
+             call("player", "update"), {"sleep": 4}, call("get_state"), {"lifecycle": "unload"}]
+    home("soloist", scenario(), graph=pipewire(), account_file=account())
+    case("soloist", steps)
+
+
+def audio_case():
+    """Other apps' volume: lowered, restored, lowered again and restored by the unload; a restore left by a crash."""
+    ledger = [{"id": 80, "cookie": 1234567, "serial": 800, "fingerprint": "0" * 64, "kind": "soft",
+               "channels": [1.0, 1.0], "mute": False, "last": [0.5, 0.5], "lastMute": False}]
+    steps = [call("get_state"), call("audio", "other", 30), call("get_state"), call("audio", "other", 100),
+             call("audio", "other", 20), call("audio", "mode", "balance"), call("audio", "mode", "separate"),
+             call("audio", "other", 25), {"sleep": 0.3}, {"lifecycle": "unload"}]
+    home("audio", scenario(), graph=pipewire(), account_file={"audio_restore": ledger, "audio_other_volume": 60})
+    case("audio", steps)
+
+
+def flatpak_case():
+    """Spotify's Flatpak app chosen: installed but not running (no MPRIS on the bus), started, opened, stopped."""
+    steps = [call("player", "engine", "flatpak"), call("get_state"), call("player", "start"), {"sleep": 1.2},
+             call("get_state"), call("player", "open"), call("player", "key", "soloist-key-1234"),
+             call("player", "install"), call("player", "update"), call("command", "transfer", "local:flatpak"),
+             call("player", "stop"), call("player", "engine", "soloist"), call("get_state"), {"lifecycle": "unload"}]
+    home("flatpak", scenario(flatpak_installed=True), account_file=account())
+    case("flatpak", steps)
+
+
+def broken_case():
+    """A damaged account file with no good copy (signed out), and one of a newer version with extra keys."""
+    home("broken", scenario(), account_file="{not json")
+    case("broken", [call("get_state"), call("audio", "other", 50), call("get_state"), {"lifecycle": "unload"}])
+    home("newer", scenario(), account_file=account(version=9, future={"x": 1}, player_enabled=True,
+                                                   audio_mode="balance", audio_other_volume=40))
+    case("newer", [call("get_state"), {"sleep": 1.5}, call("get_state"), {"lifecycle": "uninstall"}])
+
+
+def main():
+    BUILD.mkdir(exist_ok=True)
+    certificates(BUILD / "tls")
+    soloist_download(BUILD / "soloist")
+    for build in (rpc_case, account_case, errors_case, signin_case, soloist_case, audio_case, flatpak_case,
+                  broken_case):
+        build()
+    print("cases written to", BUILD)
+
+
+if __name__ == "__main__":
+    main()

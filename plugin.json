@@ -5,7 +5,7 @@
   "api_version": 1,
   "main": "main.py",
   "bin": "dist/index.js",
-  "version": "2.1.0",
+  "version": "3.0.0",
   "publish": {
     "tags": [
       "audio",
@@ -15,5 +15,12 @@
     ],
     "description": "Spotify playback, library, search and playlists in Decky, with a game/music volume balance. Needs Spotify Premium and your own free Spotify developer app.",
     "image": "https://raw.githubusercontent.com/Rayekkk/SpotiDeck/main/SpotiDeck.png"
+  },
+  "decky_reloaded": {
+    "backend": {
+      "x86_64": "bin/backend-x86_64",
+      "aarch64": "bin/backend-aarch64"
+    },
+    "protocol": 1
   }
 }

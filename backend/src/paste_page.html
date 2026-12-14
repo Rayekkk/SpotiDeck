@@ -1,0 +1,73 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SpotiDeck</title><style nonce="{nonce}">
+body{font:17px/1.45 system-ui,sans-serif;background:#121212;color:#fff;margin:0 auto;padding:20px;max-width:560px}
+h1{font-size:24px;margin:0 0 12px}h2{font-size:17px;margin:22px 0 6px}p{margin:6px 0;color:#d6d6d6}
+a{color:#1ed760}label{display:block;margin:14px 0 4px;font-weight:600}
+input{box-sizing:border-box;width:100%;padding:12px;font:15px ui-monospace,monospace;border-radius:8px;border:1px solid #555;background:#242424;color:#fff}
+.row{display:flex;gap:8px}.row input{flex:1}
+button{padding:12px 18px;border:0;border-radius:24px;font-weight:700;font-size:16px;background:#2a2a2a;color:#fff}
+#send{display:block;width:100%;margin-top:20px;background:#1ed760;color:#000}button:disabled{opacity:.5}
+#status{min-height:1.4em;margin-top:14px;font-weight:600}.error{color:#ff8a8a}.done{color:#1ed760}
+</style>
+<h1>SpotiDeck</h1>
+<p>Paste your Client ID, your player key or both. They are encrypted on this phone and sent only to your handheld.</p>
+<h2>1. Create a Spotify app</h2>
+<p>Open the <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noreferrer">Spotify developer dashboard</a> and create an app with Web API selected.</p>
+<h2>2. Add the redirect URI</h2>
+<p>In the app's settings, add this exact redirect URI and save:</p>
+<div class="row"><input id="redirect" value="{redirect}" readonly aria-label="Redirect URI"><button id="copy" type="button">Copy</button></div>
+<h2>3. Paste your keys</h2>
+<label for="client">Client ID</label><input id="client" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="32 letters and digits">
+<label for="key">Soloist player key</label><input id="key" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Only to play on the handheld">
+<p>Get the player key on the <a href="https://developer.spotify.com/dashboard/soloist" target="_blank" rel="noreferrer">Soloist page of the Spotify developer dashboard</a>.</p>
+<button id="send" type="button">Send</button>
+<p id="status" role="status"></p>
+<script nonce="{nonce}">
+(() => {
+  const $ = id => document.getElementById(id);
+  const say = (text, kind) => { $('status').textContent = text; $('status').className = kind || ''; };
+  let offset = {used};
+  let pad = new Uint8Array(0);
+  try {
+    const text = location.hash.slice(1).replace(/-/g, '+').replace(/_/g, '/');
+    pad = Uint8Array.from(atob(text + '==='.slice((text.length + 3) % 4)), c => c.charCodeAt(0));
+  } catch (error) { pad = new Uint8Array(0); }
+  if (!pad.length) say('This address is incomplete. Scan the code on your handheld again.', 'error');
+  const encode = bytes => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  $('copy').addEventListener('click', async () => {
+    const field = $('redirect');
+    try {
+      if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(field.value); return say('Copied.', 'done'); }
+    } catch (error) { /* fall back to the selection below */ }
+    field.focus(); field.select(); field.setSelectionRange(0, field.value.length);
+    let copied = false;
+    try { copied = document.execCommand('copy'); } catch (error) { copied = false; }
+    say(copied ? 'Copied.' : 'Copy is not available here. The address is selected: copy it from the field.', copied ? 'done' : 'error');
+  });
+  $('send').addEventListener('click', async () => {
+    const client = $('client').value.trim(), key = $('key').value.trim();
+    if (!client && !key) return say('Enter a Client ID, a player key or both.', 'error');
+    if (client && !/^[a-fA-F0-9]{32}$/.test(client)) return say('A Client ID has 32 letters and digits. Copy it again from your Spotify app.', 'error');
+    if (key && /\s/.test(key)) return say('A player key has no spaces. Copy it again from the Spotify dashboard.', 'error');
+    const values = [client, key].map(value => new TextEncoder().encode(value));
+    if (!pad.length) return say('This address is incomplete. Scan the code on your handheld again.', 'error');
+    if (offset + values[0].length + values[1].length > pad.length)
+      return say('This is too long for this code. Select Paste from phone on your handheld for a new code.', 'error');
+    let at = offset;
+    const sealed = values.map(value => { const out = value.map((byte, i) => byte ^ pad[at + i]); at += value.length; return encode(out); });
+    $('send').disabled = true;
+    say('Sending…');
+    try {
+      const response = await fetch(location.pathname, { method: 'POST', cache: 'no-store', referrerPolicy: 'no-referrer',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ offset, clientId: sealed[0], key: sealed[1] }) });
+      const answer = await response.json();
+      if (response.ok) { $('client').value = $('key').value = ''; return say(answer.message, 'done'); }
+      if (typeof answer.offset === 'number') offset = answer.offset;
+      say(answer.error || 'Your handheld refused this. Try again.', 'error');
+    } catch (error) {
+      say('Your handheld did not answer. Check that it is on the same Wi-Fi, then try again.', 'error');
+    }
+    $('send').disabled = false;
+  });
+})();
+</script></html>
