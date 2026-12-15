@@ -135,6 +135,10 @@ pub async fn http(
     headers: &[(&str, &str)],
     payload: Option<&[u8]>,
 ) -> Result<Answer, Error> {
+    #[cfg(test)]
+    if let Some(fake) = tests::FAKE.with_borrow(Clone::clone) {
+        return fake.answer(url, payload).await;
+    }
     let options = Options {
         redirects: Redirects::Never,
         headers: headers
@@ -230,6 +234,7 @@ struct RefreshFailure {
 }
 
 pub struct Spotify {
+    me: std::rc::Weak<Self>,
     pub store: Rc<Store>,
     token_lock: Mutex<()>,
     auth_lock: Mutex<()>,
@@ -247,7 +252,8 @@ pub struct Spotify {
 
 impl Spotify {
     pub fn new(store: Rc<Store>) -> Rc<Self> {
-        Rc::new(Self {
+        Rc::new_cyclic(|me| Self {
+            me: me.clone(),
             store,
             token_lock: Mutex::new(()),
             auth_lock: Mutex::new(()),
@@ -395,6 +401,7 @@ impl Spotify {
 
     /// `close()` without awaiting, for the unload: the sign-in server stops listening now.
     pub fn abandon(&self) {
+        self.store.save_kept(true);
         self.epoch.set(self.epoch.get() + 1);
         *self.pending.borrow_mut() = None;
         self.close_server();
@@ -609,7 +616,16 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
         Ok(())
     }
 
+    /// The access token, refreshed when it runs out. In a task of its own: a caller that gives up must not lose the
+    /// answer to a refresh, which may hold a new refresh token and have ended the old one.
     async fn token(&self) -> Result<String, Error> {
+        let this = self.me.upgrade().expect("called on a live Spotify");
+        tokio::task::spawn_local(async move { this.token_steps().await })
+            .await
+            .map_err(crate::service::panicked)?
+    }
+
+    async fn token_steps(&self) -> Result<String, Error> {
         let _token = self.token_lock.lock().await;
         let identity = (
             self.epoch.get(),
@@ -627,6 +643,7 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
         if !truthy(&self.store.get("refresh_token")) {
             return Err(sp("Connect your Spotify account to continue.", "auth"));
         }
+        self.store.save_kept(false);
         // A refresh before this one can set Retry-After while this caller waited for the lock.
         self.check_backoff()?;
         let access = self.store.get("access_token");
@@ -656,12 +673,7 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
             *self.refresh_failure.borrow_mut() = None;
         }
         let epoch = self.epoch.get();
-        let body = [
-            ("grant_type".to_owned(), json!("refresh_token")),
-            ("refresh_token".to_owned(), self.store.get("refresh_token")),
-            ("client_id".to_owned(), self.store.get("client_id")),
-        ];
-        let result = self.refresh(epoch, &crate::sp::urlencode(&body)).await;
+        let result = self.refresh(epoch, &identity.1, &identity.2).await;
         match result {
             Ok(token) => {
                 *self.refresh_failure.borrow_mut() = None;
@@ -694,7 +706,12 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
         }
     }
 
-    async fn refresh(&self, epoch: u64, body: &str) -> Result<String, Error> {
+    async fn refresh(&self, epoch: u64, client: &Value, old: &Value) -> Result<String, Error> {
+        let body = crate::sp::urlencode(&[
+            ("grant_type".to_owned(), json!("refresh_token")),
+            ("refresh_token".to_owned(), old.clone()),
+            ("client_id".to_owned(), client.clone()),
+        ]);
         let answer = http(
             "POST",
             TOKEN_URL,
@@ -703,10 +720,16 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
         )
         .await?;
         if epoch != self.epoch.get() {
+            // A sign-in was opened meanwhile. It may still be cancelled: the account then goes on with the new token.
+            let same =
+                self.store.get("client_id") == *client && self.store.get("refresh_token") == *old;
+            if same && answer.status == 200 && truthy(get(&answer.data, "refresh_token")) {
+                self.keep_tokens(&answer.data)?;
+            }
             return Err(sp("Your account changed. Please try again.", "auth"));
         }
         if answer.status == 400 || answer.status == 401 {
-            self.store.update(&[
+            self.store.keep(&[
                 ("access_token", Value::Null),
                 ("refresh_token", Value::Null),
                 ("expires_at", json!(0)),
@@ -728,17 +751,26 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
         if !data.is_object() || !truthy(get(data, "access_token")) {
             return Err(sp("Spotify returned an invalid sign-in response.", "auth"));
         }
-        let expires_in = py_int_value(data.get("expires_in").unwrap_or(&json!(3600)))?;
+        self.keep_tokens(data)?;
+        bearer(&data["access_token"])
+    }
+
+    fn keep_tokens(&self, data: &Value) -> Result<(), Error> {
         let refresh = data
             .get("refresh_token")
             .cloned()
             .unwrap_or_else(|| self.store.get("refresh_token"));
-        self.store.update(&[
-            ("access_token", data["access_token"].clone()),
+        // The refresh token first, whatever else is wrong with the answer.
+        let expires_in = py_int_value(data.get("expires_in").unwrap_or(&json!(3600)));
+        self.store.keep(&[
+            ("access_token", get(data, "access_token").clone()),
             ("refresh_token", refresh),
-            ("expires_at", crate::sp::num_f(wall() + expires_in as f64)),
+            (
+                "expires_at",
+                crate::sp::num_f(wall() + *expires_in.as_ref().unwrap_or(&0) as f64),
+            ),
         ])?;
-        bearer(&data["access_token"])
+        expires_in.map(|_| ())
     }
 
     fn check_backoff(&self) -> Result<(), Error> {
@@ -834,7 +866,7 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
                 return Err(sp("Your account changed. Please try again.", "auth"));
             }
             if answer.status == 401 && attempt == 0 {
-                self.store.update(&[("expires_at", json!(0))])?;
+                self.store.keep(&[("expires_at", json!(0))])?;
                 continue;
             }
             self.check(&answer, &answer.data)?;
@@ -911,6 +943,177 @@ async fn read_head(stream: &mut tokio::net::TcpStream, limit: usize) -> Option<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spotify for a test: answers of the token endpoint in order, each given once `gate` lets it through.
+    pub struct Fake {
+        pub answers: RefCell<std::collections::VecDeque<(u16, Value)>>,
+        pub gate: tokio::sync::Semaphore,
+        pub sent: RefCell<Vec<String>>,
+        pub asked: tokio::sync::Notify,
+    }
+
+    thread_local! {
+        pub static FAKE: RefCell<Option<Rc<Fake>>> = const { RefCell::new(None) };
+    }
+
+    impl Fake {
+        pub async fn answer(&self, url: &str, payload: Option<&[u8]>) -> Result<Answer, Error> {
+            assert_eq!(url, TOKEN_URL);
+            let body = String::from_utf8(payload.unwrap().to_vec()).unwrap();
+            self.sent.borrow_mut().push(body);
+            self.asked.notify_one();
+            self.gate.acquire().await.unwrap().forget();
+            let (status, data) = self
+                .answers
+                .borrow_mut()
+                .pop_front()
+                .expect("an answer left");
+            Ok(Answer {
+                status,
+                headers: vec![],
+                data,
+            })
+        }
+    }
+
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+
+    /// Signed in with the refresh token "old" and an access token that ran out; `answers` follow.
+    fn signed_in(
+        dir: &std::path::Path,
+        open: usize,
+        answers: &[(u16, Value)],
+    ) -> (Rc<Spotify>, Rc<Fake>) {
+        let store = Rc::new(Store::new(&dir.join("settings")).unwrap());
+        store
+            .update(&[
+                ("client_id", json!(ID)),
+                ("access_token", json!("gone")),
+                ("refresh_token", json!("old")),
+                ("expires_at", json!(0)),
+            ])
+            .unwrap();
+        let fake = Rc::new(Fake {
+            answers: RefCell::new(answers.iter().cloned().collect()),
+            gate: tokio::sync::Semaphore::new(open),
+            sent: RefCell::new(vec![]),
+            asked: tokio::sync::Notify::new(),
+        });
+        FAKE.set(Some(fake.clone()));
+        (Spotify::new(store), fake)
+    }
+
+    fn rotated() -> (u16, Value) {
+        (
+            200,
+            json!({"access_token": "a1", "refresh_token": "new", "expires_in": 3600}),
+        )
+    }
+
+    /// What a restart would read.
+    fn on_disk(dir: &std::path::Path) -> Value {
+        Store::new(&dir.join("settings"))
+            .unwrap()
+            .get("refresh_token")
+    }
+
+    #[test]
+    fn a_new_refresh_token_is_used_and_saved_later_when_the_disk_is_full() {
+        let dir = crate::py::Scratch::new();
+        let (spotify, fake) = signed_in(
+            dir.path(),
+            9,
+            &[
+                rotated(),
+                (200, json!({"access_token": "a2", "expires_in": 3600})),
+            ],
+        );
+        crate::py::block_local(async {
+            dk::fs::fault::fail_after_bytes(0, dk::fs::fault::ENOSPC);
+            assert_eq!(spotify.token().await.unwrap(), "a1");
+            assert_eq!(spotify.token().await.unwrap(), "a1");
+            dk::fs::fault::clear();
+            assert_eq!(on_disk(dir.path()), json!("old"));
+            // The next refresh sends the new one, and its save writes both.
+            spotify.store.keep(&[("expires_at", json!(0))]).unwrap();
+            assert_eq!(on_disk(dir.path()), json!("new"));
+            assert_eq!(spotify.token().await.unwrap(), "a2");
+        });
+        assert!(
+            fake.sent.borrow()[1].contains("refresh_token=new"),
+            "{:?}",
+            fake.sent
+        );
+        assert_eq!(on_disk(dir.path()), json!("new"));
+    }
+
+    #[test]
+    fn what_could_not_be_saved_is_written_at_the_unload() {
+        let dir = crate::py::Scratch::new();
+        let (spotify, _) = signed_in(dir.path(), 9, &[rotated()]);
+        crate::py::block_local(async {
+            dk::fs::fault::fail_after_bytes(0, dk::fs::fault::ENOSPC);
+            spotify.token().await.unwrap();
+            dk::fs::fault::clear();
+            spotify.store.save_kept(false); // not yet: tried a moment ago
+            assert_eq!(on_disk(dir.path()), json!("old"));
+            spotify.abandon();
+        });
+        assert_eq!(on_disk(dir.path()), json!("new"));
+    }
+
+    #[test]
+    fn a_sign_in_opened_during_a_refresh_keeps_the_new_token() {
+        let dir = crate::py::Scratch::new();
+        let (spotify, fake) = signed_in(dir.path(), 0, &[rotated()]);
+        crate::py::block_local(async {
+            let this = spotify.clone();
+            let read = tokio::task::spawn_local(async move { this.token().await });
+            fake.asked.notified().await;
+            spotify.epoch.set(spotify.epoch.get() + 1); // as begin_auth does
+            fake.gate.add_permits(1);
+            let e = read.await.unwrap().unwrap_err();
+            assert_eq!(e.message(), "Your account changed. Please try again.");
+            assert_eq!(on_disk(dir.path()), json!("new"));
+            assert_eq!(spotify.token().await.unwrap(), "a1");
+        });
+    }
+
+    #[test]
+    fn a_refresh_for_an_account_that_was_replaced_changes_nothing() {
+        let dir = crate::py::Scratch::new();
+        let (spotify, fake) = signed_in(dir.path(), 0, &[rotated()]);
+        crate::py::block_local(async {
+            let this = spotify.clone();
+            let read = tokio::task::spawn_local(async move { this.token().await });
+            fake.asked.notified().await;
+            spotify
+                .store
+                .update(&[("refresh_token", json!("other account"))])
+                .unwrap();
+            spotify.epoch.set(spotify.epoch.get() + 1);
+            fake.gate.add_permits(1);
+            read.await.unwrap().unwrap_err();
+        });
+        assert_eq!(on_disk(dir.path()), json!("other account"));
+    }
+
+    #[test]
+    fn a_caller_that_gives_up_does_not_lose_the_new_token() {
+        let dir = crate::py::Scratch::new();
+        let (spotify, fake) = signed_in(dir.path(), 0, &[rotated()]);
+        crate::py::block_local(async {
+            let this = spotify.clone();
+            let read = tokio::task::spawn_local(async move { this.token().await });
+            fake.asked.notified().await;
+            read.abort();
+            let _ = read.await;
+            fake.gate.add_permits(1);
+            assert_eq!(spotify.token().await.unwrap(), "a1");
+        });
+        assert_eq!(fake.sent.borrow().len(), 1);
+        assert_eq!(on_disk(dir.path()), json!("new"));
+    }
 
     #[test]
     fn a_second_sign_in_replaces_the_open_one() {

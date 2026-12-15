@@ -8,6 +8,12 @@
 - **Plugin:** the backend is a native program instead of Python. Your Spotify sign-in, the player key and every
   setting carry over without signing in again, and every function in the panel stays as it was.
 
+### 🐛 Fixed
+
+- **Sign-in:** a renewed Spotify sign-in is no longer lost when it cannot be saved (a full disk), or when you open a new
+  sign-in and cancel it while it is being renewed. Before, SpotiDeck could ask you to connect again later.
+- **Plugin:** SpotiDeck starts on a full disk too, also when the player was on before.
+
 ## [2.1.0] - 2026-12-08
 
 ### ✨ Added

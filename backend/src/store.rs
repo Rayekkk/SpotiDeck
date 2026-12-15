@@ -6,12 +6,14 @@
 //! last-good copy, 0600 in a 0700 folder of this user, never through a symbolic link (2.x's `storage.py`, the same
 //! file and format, so an account signed in with 2.x stays signed in).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 
 use dk::Error;
 use dk::fs::{Json, Status};
 use serde_json::{Map, Value};
+
+use crate::sp::mono;
 
 /// Of the settings as compact JSON.
 const MAX_BYTES: usize = 65536;
@@ -21,11 +23,15 @@ const FILE_BYTES: usize = 4 * MAX_BYTES;
 const OLD_TEMP_PREFIX: &str = ".account-";
 /// The certificate and private key of the phone sign-in that SpotiDeck 1.1 had.
 const OLD_PHONE_LOGIN: &str = "phone-login";
+/// Between two tries to write what could not be saved (a full disk).
+const RETRY_SECONDS: f64 = 30.0;
 
 pub struct Store {
     path: PathBuf,
     data: RefCell<Map<String, Value>>,
     pub status: Status,
+    /// Set while `data` holds something the file does not: when to try writing it again.
+    unsaved: Cell<Option<f64>>,
 }
 
 fn options() -> Json<'static> {
@@ -74,6 +80,7 @@ impl Store {
             path,
             data: RefCell::new(data),
             status: loaded.status,
+            unsaved: Cell::new(None),
         })
     }
 
@@ -89,18 +96,58 @@ impl Store {
 
     /// `store.update(**values)`: everything or nothing is saved.
     pub fn update(&self, values: &[(&str, Value)]) -> Result<(), Error> {
+        let updated = self.with(values)?;
+        self.write(&updated)?;
+        *self.data.borrow_mut() = updated;
+        Ok(())
+    }
+
+    /// `update` for what Spotify has already changed on its side, such as a new refresh token that ended the old one:
+    /// used from now on even when it cannot be saved yet, and written again later (`save_kept`, or any `update`).
+    pub fn keep(&self, values: &[(&str, Value)]) -> Result<(), Error> {
+        *self.data.borrow_mut() = self.with(values)?;
+        if self.unsaved.get().is_none() {
+            self.unsaved.set(Some(0.0));
+        }
+        self.save_kept(true);
+        Ok(())
+    }
+
+    /// Writes what `keep` could not save: every RETRY_SECONDS at most, or `now`.
+    pub fn save_kept(&self, now: bool) {
+        let Some(at) = self.unsaved.get() else { return };
+        if !now && mono() < at {
+            return;
+        }
+        let data = self.data.borrow().clone();
+        if self.write(&data).is_err() {
+            if at == 0.0 {
+                dk::plugin::warn!(
+                    "The account settings could not be saved yet; trying again every 30 s"
+                );
+            }
+            self.unsaved.set(Some(mono() + RETRY_SECONDS));
+        }
+    }
+
+    fn with(&self, values: &[(&str, Value)]) -> Result<Map<String, Value>, Error> {
         let mut updated = self.data.borrow().clone();
         for (key, value) in values {
             updated.insert((*key).to_owned(), value.clone());
         }
-        let updated = Value::Object(updated);
-        if dk::json::dumps(&updated, None).len() > MAX_BYTES {
+        let whole = Value::Object(updated);
+        if dk::json::dumps(&whole, None).len() > MAX_BYTES {
             return Err(Error::new("ValueError", "Cannot save account settings."));
         }
-        dk::fs::write_json(&self.path, &updated, &options())?;
-        if let Value::Object(map) = updated {
-            *self.data.borrow_mut() = map;
+        match whole {
+            Value::Object(updated) => Ok(updated),
+            _ => unreachable!("made above"),
         }
+    }
+
+    fn write(&self, data: &Map<String, Value>) -> Result<(), Error> {
+        dk::fs::write_json(&self.path, &Value::Object(data.clone()), &options())?;
+        self.unsaved.set(None);
         Ok(())
     }
 }

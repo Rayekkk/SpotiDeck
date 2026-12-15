@@ -63,6 +63,9 @@ Known differences from 2.1.0, not in the cases:
   range-checked far below that); a lone surrogate (`"\ud800"`) is read as U+0000.
 - An unexpected error is named `PanicException` (a bug in the Rust code) instead of Python's own exception class.
 - Playback accepted from a command is compared with the last snapshot by value; 2.1.0 compared the same object.
+- A new refresh token that cannot be saved is used anyway and written later (at most every 30 s, and at the unload); one
+  that arrives after a new sign-in was opened, or after its caller gave up, is kept. 2.1.0 lost it in all three cases.
+- A start that cannot save "the player is off" goes on and saves it later; 2.1.0 did not start.
 - `updates_download` with a version that is not a string checks its text (`str(value)`), as the other Rust ports do.
 - Spotify's Flatpak app is started in its own process group; 2.1.0 started it in its own session (no terminal either
   way).

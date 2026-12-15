@@ -135,17 +135,7 @@ impl Spotideck {
             }
             _ => {}
         }
-        // A saved Start choice from an older version is not consent to take over Spotify Connect on the next boot
-        // or loader restart.
-        if crate::py::truthy(&store.get("player_enabled")) {
-            store.update(&[("player_enabled", json!(false))])?;
-        }
-        // Balance lowers other apps only while Spotify plays here, and the player is off after a start.
-        if store.get("audio_mode") == "balance"
-            && store.get_or("audio_other_volume", json!(100)) != json!(100)
-        {
-            store.update(&[("audio_other_volume", json!(100))])?;
-        }
+        player_off(&store)?;
         let player = Player::new(store.clone(), &runtime);
         let owner = player.clone();
         let mixer = AudioMixer::new(store.clone(), Box::new(move || owner.owned_pid()));
@@ -216,6 +206,22 @@ impl Spotideck {
             service.abandon().await;
         }
     }
+}
+
+/// After a start the player is off. Never an error on a full disk, which would keep the whole plugin from starting.
+fn player_off(store: &Store) -> Result<(), Error> {
+    // A saved Start choice from an older version is not consent to take over Spotify Connect on the next boot
+    // or loader restart.
+    if crate::py::truthy(&store.get("player_enabled")) {
+        store.keep(&[("player_enabled", json!(false))])?;
+    }
+    // Balance lowers other apps only while Spotify plays here.
+    if store.get("audio_mode") == "balance"
+        && store.get_or("audio_other_volume", json!(100)) != json!(100)
+    {
+        store.keep(&[("audio_other_volume", json!(100))])?;
+    }
+    Ok(())
 }
 
 fn uid() -> String {
@@ -538,4 +544,28 @@ fn main() {
         closing: Cell::new(false),
     });
     plugin(app).run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_disk_does_not_stop_the_start() {
+        let dir = crate::py::Scratch::new();
+        let store = Store::new(&dir.path().join("settings")).unwrap();
+        store
+            .update(&[
+                ("player_enabled", json!(true)),
+                ("audio_mode", json!("balance")),
+                ("audio_other_volume", json!(40)),
+            ])
+            .unwrap();
+        dk::fs::fault::fail_after_bytes(0, dk::fs::fault::ENOSPC);
+        let started = player_off(&store);
+        dk::fs::fault::clear();
+        started.unwrap();
+        assert_eq!(store.get("player_enabled"), json!(false));
+        assert_eq!(store.get("audio_other_volume"), json!(100));
+    }
 }
