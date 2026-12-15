@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 import { Focusable, TextField, SliderField, Navigation } from '@decky/ui';
 import { useContext, useEffect, useRef } from 'react';
 import type { ComponentType } from 'react';

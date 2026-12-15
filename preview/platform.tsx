@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 import { useContext, useEffect, useRef } from 'react';
 import type { CSSProperties, KeyboardEvent } from 'react';
 import { FocusTarget, useReturnTarget } from '../src/control-types';

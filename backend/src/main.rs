@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 // Copyright (c) 2026 Rayek
 
 //! SpotiDeck - Spotify in the Quick Access Menu: the Web API for the account and its devices, Soloist or Spotify's
@@ -32,9 +33,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use dk::Error;
+use dk::plugin::{Plugin, error, info, warn};
 use dk::rpc::{Boundary, Methods, Ready, ok, with};
 use dk::update::{Config, Updates};
-use drl_plugin::{Plugin, error, info, warn};
 use serde_json::{Map, Value, json};
 
 use crate::audio::AudioMixer;
@@ -522,14 +523,14 @@ fn plugin(app: Rc<Spotideck>) -> Plugin {
 }
 
 fn main() {
-    let plugin_dir = drl_plugin::plugin_dir().unwrap_or_default();
+    let plugin_dir = dk::plugin::plugin_dir().unwrap_or_default();
     let home = env_path("DECKY_USER_HOME")
         .or_else(|| env_path("HOME"))
         .unwrap_or_else(|| PathBuf::from("/"));
     let app = Rc::new(Spotideck {
         plugin_dir,
         home,
-        settings: drl_plugin::settings_dir().unwrap_or_default(),
+        settings: dk::plugin::settings_dir().unwrap_or_default(),
         ready: Ready::new(),
         service: RefCell::new(None),
         updates: RefCell::new(None),

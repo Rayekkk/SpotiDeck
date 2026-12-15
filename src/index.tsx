@@ -1,6 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 import { definePlugin, useQuickAccessVisible } from '@decky/api';
 import { staticClasses } from '@decky/ui';
-import { UpdateController } from './about';
+import { UpdateController } from '@rayek/deckykit/frontend/about';
 import { App } from './App';
 import { client } from './client';
 import { SpotiDeckIcon } from './SpotiDeckIcon';

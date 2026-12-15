@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 // Copyright (c) 2026 Rayek
 
 //! Python's `json.loads` (CPython 3.14's C scanner), for the Web API's, Soloist's and PipeWire's answers: the same values

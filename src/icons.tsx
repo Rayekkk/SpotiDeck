@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 export type IconName = 'more' | 'spotify' | 'home' | 'search' | 'library' | 'play' | 'pause' | 'next' | 'previous' | 'shuffle' | 'repeat' | 'device' | 'volume' | 'back' | 'down' | 'queue' | 'settings' | 'plus' | 'check' | 'music' | 'heart' | 'close' | 'external' | 'pin' | 'artist' | 'podcast' | 'clock' | 'up';
 const paths: Record<Exclude<IconName, 'spotify'>, string> = {
   more: 'M5 12h.01M12 12h.01M19 12h.01',

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
+//
 // Written by scripts/unicode_tables.py from Python 3.14.8's unicodedata (Unicode 16.0.0). Do not edit.
 
 /// Categories Cc, Cf, Co, Cn, Zl and Zp (model.disguising).

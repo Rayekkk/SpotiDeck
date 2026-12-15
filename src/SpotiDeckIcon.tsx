@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 /** SpotiDeck's own handheld/music mark, independent of Spotify's branding. */
 export function SpotiDeckIcon() {
   return <svg aria-hidden="true" width={22} height={22} viewBox="0 0 24 24" fill="none"

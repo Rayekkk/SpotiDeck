@@ -311,6 +311,7 @@ backend is written in Rust (`backend/`); version 2.1.0 was the last with a Pytho
 ```bash
 npm ci
 npm run typecheck      # frontend types
+npm run test:copies    # the files taken from DeckyKit-RS match its tag
 npm run test:backend   # RPC contract tests
 npm run test:rust      # the backend: format, clippy, tests on Windows and Linux, cargo deny
 npm run test:frontend  # panel tests
@@ -322,6 +323,11 @@ npm run package        # artifacts/SpotiDeck-<version>.zip and .sha256
 from ZIP**. The tests use simulated Spotify, player and audio backends. `npm run dev` starts a
 browser preview of the panel with fictional music; it does not play audio or connect to
 Spotify.
+
+The files, network, update and plugin protocol code, the About page and the build and check scripts come from
+[DeckyKit-RS](https://github.com/Rayekkk/DeckyKit-RS), which all my plugins share, at one tag for Rust, the panel and CI.
+Pushing a tag `X.Y.Z` that matches `plugin.json` and the top of the changelog runs its release workflow, which builds and
+attests the ZIP and makes a draft release; I publish it after testing on hardware.
 
 ## Credits
 

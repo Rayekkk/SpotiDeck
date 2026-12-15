@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { LibraryKind, Media, Page } from '../types';
 import { useStable } from './hooks';

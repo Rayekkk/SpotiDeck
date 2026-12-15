@@ -1,9 +1,10 @@
 # Changelog
 
-## [3.0.0] - 2026-12-14
+## [3.0.0] - 2026-12-15
 
 ### 🔧 Changed
 
+- **Plugin:** the license is GPL-3.0-or-later with additional terms instead of BSD 3-Clause; older versions keep theirs.
 - **Plugin:** the backend is a native program instead of Python. Your Spotify sign-in, the player key and every
   setting carry over without signing in again, and every function in the panel stays as it was.
 

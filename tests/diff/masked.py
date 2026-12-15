@@ -1,4 +1,5 @@
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 # Copyright (c) 2026 Rayek
 
 """diff.py's file comparison again, for files longer than diff.py shows (4096 bytes): every file of both sandboxes is

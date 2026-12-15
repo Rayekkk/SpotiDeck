@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
+//
 // Panel changes I accepted (2026-12-03): About with the shared updater, queue in context, 10 s seek,
 // player setup from the main page, the sign-in QR kept, focus on return, Try again during Spotify's rate limit.
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -6,7 +9,7 @@ import userEvent from '@testing-library/user-event';
 import { App } from '../src/App';
 import { ClientError } from '../src/client';
 import { Action, Group } from '../preview/platform';
-import { UpdateController } from '../src/about';
+import { UpdateController } from '@rayek/deckykit/frontend/about';
 import { previewClient, tracks } from '../preview/fixtures';
 import { version } from '../plugin.json';
 
@@ -31,7 +34,7 @@ describe('About', () => {
     expect(screen.queryByText(/Installed version/)).toBeNull();  // the updater lives on About now
     await userEvent.click(button('About'));
     expect(screen.getByText(`Version ${version}`)).toBeTruthy();
-    expect(screen.getByText(/Rayek · BSD-3-Clause · github.com\/Rayekkk\/SpotiDeck/)).toBeTruthy();
+    expect(screen.getByText(/Rayek · GPL-3.0-or-later · github.com\/Rayekkk\/SpotiDeck/)).toBeTruthy();
     expect(screen.getByText("Rayek's store")).toBeTruthy();
     expect(client.updatesCheck).toHaveBeenCalledOnce();  // the main page's own check
     expect(await screen.findByText('No public release yet')).toBeTruthy();  // its result is the status row

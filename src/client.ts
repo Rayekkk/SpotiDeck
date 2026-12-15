@@ -1,6 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 import { callable } from '@decky/api';
-import type { UpdateCheck, UpdateDownload } from './about';
-import { settle, type Result } from './result';
+import type { UpdateCheck, UpdateDownload } from '@rayek/deckykit/frontend/about';
+import { settle, type Result } from '@rayek/deckykit/frontend/result';
 import { common } from './texts';
 import type { Client, Connection, Device, LibraryKind, Media, MediaKind, Page, PageOffset, PasteSession, PlaylistMutation, Snapshot } from './types';
 

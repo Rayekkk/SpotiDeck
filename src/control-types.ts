@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 import { createContext, useLayoutEffect, useState } from 'react';
 import type { ReactNode, RefObject } from 'react';
 export const FocusTarget = createContext('');

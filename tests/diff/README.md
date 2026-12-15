@@ -3,14 +3,14 @@
 Each case gives the Python backend of 2.1.0 and the Rust backend the same calls in the same sandbox and compares
 their answers, the files they write (bytes and modes: the account file and its last good copy, Soloist's files, the
 requests Spotify received) and the programs they run, with their arguments, in order. Run in WSL or Linux, Python 3.14,
-with DeckyReloaded's `tests/compat/diff.py`, from a checkout on a Linux file system (a Windows drive under WSL keeps no
+with `tools/compare/diff.py` of a DeckyKit-RS checkout next to this repository, from a checkout on a Linux file system (a Windows drive under WSL keeps no
 file modes), with `gcc` (static libc), `openssl`, `unshare` and `ip`:
 
 ```sh
 git archive 2.1.0 | tar -x -C ~/sd-2.1.0     # the version in plugin.json and package.json set to 3.0.0
 python3.14 tests/diff/fixtures.py            # writes the cases into tests/diff/build/
-python3.14 tests/diff/run.py tests/diff/build/rpc/rpc.json --diff diff.py --python ~/sd-2.1.0 --rust bin/backend-x86_64
-python3.14 tests/diff/run.py tests/diff/build/rpc/rpc.json --diff diff.py --python ~/sd-2.1.0 --rust bin/backend-x86_64 --masked
+python3.14 tests/diff/run.py tests/diff/build/rpc/rpc.json --diff ../DeckyKit-RS/tools/compare/diff.py --python ~/sd-2.1.0 --rust bin/backend-x86_64
+python3.14 tests/diff/run.py tests/diff/build/rpc/rpc.json --diff ../DeckyKit-RS/tools/compare/diff.py --python ~/sd-2.1.0 --rust bin/backend-x86_64 --masked
 ```
 
 `run.py` is diff.py with each side in a network namespace of its own (see its docstring): Spotify's three hosts are

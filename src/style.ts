@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 export const styles = `
 .sp-media-row{display:flex;align-items:center;gap:2px;min-width:0}.sp-media-row>.sp-row{flex:1;min-width:0}.sp-media-row>.sp-icon-button{width:34px;min-width:34px}.sp-collection-controls{display:flex;gap:8px;margin-bottom:12px}.sp-collection-controls>.sp-action{flex:1;width:auto;margin:0;gap:6px}.sp-qr{width:240px;height:240px;max-width:100%;display:block;margin:12px auto;background:#fff;border-radius:4px}.sp-settings h4{margin:16px 0 6px;font-size:12px}.sp-podcast-skip{display:flex;gap:8px;margin:0 0 12px}.sp-podcast-skip .sp-action{flex:1;margin:0;font-size:12px}.sp-badge{color:var(--sp-green);font-size:10px}
 .sp-root{--sp-green:#1ed760;--sp-muted:#abb3bc;--sp-surface:#242b34;box-sizing:border-box;color:#f1f3f5;font-family:inherit;font-size:14px;line-height:1.4;position:relative;width:100%;text-align:left;isolation:isolate}

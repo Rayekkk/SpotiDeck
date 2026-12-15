@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 import { useEffect, useRef, useState } from 'react';
 import type { Page, PageOffset } from '../types';
 import { useListMemory } from './navigation';

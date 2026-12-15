@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 # Copyright (c) 2026 Rayek
 
 """The world around SpotiDeck in a diff case, all fake and silent: one file, its role chosen by the name it runs as.

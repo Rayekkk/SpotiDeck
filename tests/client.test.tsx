@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 import { afterEach, expect, it, vi } from 'vitest';
 
 const { dispatch } = vi.hoisted(() => ({ dispatch: vi.fn() }));

@@ -1,13 +1,14 @@
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 # Copyright (c) 2026 Rayek
 
-"""DeckyReloaded's diff.py for SpotiDeck: each side runs in a network namespace of its own, where api.spotify.com,
+"""DeckyKit-RS's diff.py for SpotiDeck: each side runs in a network namespace of its own, where api.spotify.com,
 accounts.spotify.com and soloist-builds.spotifycdn.com are the fake Spotify on 127.0.0.1:443 (fakeworld.py server,
 its CA in SSL_CERT_FILE, which Python's ssl and the Rust backend both read), the handheld has a private LAN address
 for the phone page (192.168.77.2) and /run/user/<uid> is an empty folder of the sandbox (no Flatpak app, no session
 bus). Nothing leaves the namespace; no sound can play.
 
-    python3.14 tests/diff/run.py <case.json> --diff <DeckyReloaded>/tests/compat/diff.py --python <dir> --rust <bin>
+    python3.14 tests/diff/run.py <case.json> --diff <DeckyKit-RS>/tools/compare/diff.py --python <dir> --rust <bin>
         [--masked]
 
 With --masked, the files of both sandboxes are compared again whole with the case's `ignore` patterns (masked.py).

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
+//
 // Stand-in for @decky/ui in the browser preview and the tests (Steam provides the real one): only what the shared
 // About page (src/about.tsx, src/ui.tsx) uses. The panel's own controls go through src/platform.tsx.
 import { cloneElement } from 'react';

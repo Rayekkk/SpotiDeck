@@ -1,7 +1,8 @@
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 # Copyright (c) 2026 Rayek
 
-"""DeckyReloaded's diff_side.py with one more step: `{"exec": [program, args...], "input": n}` runs a program of the
+"""DeckyKit-RS's diff_side.py with one more step: `{"exec": [program, args...], "input": n}` runs a program of the
 fake world (fakeworld.py: the browser, the phone, a scenario change) with the answer of step n (1-based) on stdin and
 answers its exit code and output. Everything else is diff_side's.
 

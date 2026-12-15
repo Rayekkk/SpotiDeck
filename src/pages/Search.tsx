@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 import { memo } from 'react';
 import { Action, Group, Input } from '../platform';
 import { Empty, IconButton, MediaRow, MenuRow, PageStatus, isPlayable } from '../components/media';

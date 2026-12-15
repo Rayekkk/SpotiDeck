@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Action, Group } from '../platform';

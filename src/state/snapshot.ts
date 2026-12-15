@@ -1,6 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 import { useEffect, useRef, useState } from 'react';
 import { balanceVolumes } from '../audio';
-import { errorText } from '../result';
+import { errorText } from '@rayek/deckykit/frontend/result';
 import { common } from '../texts';
 import type { AudioState, Client, Snapshot } from '../types';
 import { useStable } from './hooks';

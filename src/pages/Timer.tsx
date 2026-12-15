@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 import { useState } from 'react';
 import { Action, Input } from '../platform';
 import { MenuRow, formatTime } from '../components/media';

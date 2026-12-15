@@ -1,6 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 import { useEffect, useState } from 'react';
-import { AboutPage, UpdateSection, UpdateBanner } from './about';
-import type { UpdateController } from './about';
+import { AboutPage, UpdateSection, UpdateBanner } from '@rayek/deckykit/frontend/about';
+import type { UpdateController } from '@rayek/deckykit/frontend/about';
 import { ClientError } from './client';
 import { Action, Group } from './platform';
 import { Icon } from './icons';

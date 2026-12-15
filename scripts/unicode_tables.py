@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 """Write backend/src/unicode_tables.rs from this Python's own unicodedata, so the backend checks preset and game names
 exactly as DeckyEQ 1.x did (str.isspace, str.casefold, unicodedata.category). Run with the Python the 1.x releases
 ran on (3.14, Unicode 16.0): python3.14 scripts/unicode_tables.py"""

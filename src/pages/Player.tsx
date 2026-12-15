@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 import { Action, Group } from '../platform';
 import { Icon } from '../icons';
 import { Cover, MenuRow } from '../components/media';

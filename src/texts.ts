@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
+//
 // Every text the panel shows or announces (UI.md §9), in one place to review and keep consistent.
 import type { LibraryKind, MediaKind } from './types';
 
@@ -316,7 +319,7 @@ export const settings = {
 export const about = {
   name: 'SpotiDeck',
   description: 'Your Spotify library and game audio balance in the Quick Access menu.',
-  license: 'BSD-3-Clause',
+  license: 'GPL-3.0-or-later',
   source: 'github.com/Rayekkk/SpotiDeck',
   notes: 'Copyright (c) 2026 Rayek. Independent plugin, not affiliated with Spotify. Dependency notices are included in the plugin package.',
   credits: [['Spotify Soloist', 'The optional local player, downloaded from Spotify on this handheld. Not included in SpotiDeck.']] as Array<[string, string]>,
