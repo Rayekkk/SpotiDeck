@@ -854,6 +854,9 @@ impl FlatpakPlayer {
                 for (k, v) in &display {
                     env.insert(k.into(), v.into());
                 }
+                if self.closed.get() {
+                    return Ok(());
+                }
                 // Flathub's wrapper (flags, preload) stays, but its forked client is waited for: otherwise the shell
                 // may exit before Gamescope has set up the app's session.
                 let mut command = tokio::process::Command::new("flatpak");
@@ -878,12 +881,18 @@ impl FlatpakPlayer {
                 // The wrapper forks: its end is not the app's.
                 let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
             } else if show {
+                if self.closed.get() {
+                    return Ok(());
+                }
                 let owner = self.owner.borrow().clone();
                 if let Some(owner) = owner {
                     self.bus(&owner, OBJECT, "org.mpris.MediaPlayer2", "Raise", &[])
                         .await?;
                 }
             }
+        }
+        if self.closed.get() {
+            return Ok(());
         }
         if self
             .monitor

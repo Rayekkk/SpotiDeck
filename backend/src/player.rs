@@ -972,7 +972,9 @@ impl Soloist {
                     "The local player could not recover. Start it again from Settings.".into(),
                 );
             }
-            Err(_) => {}
+            Err(_) => {
+                self.recovering.set(false);
+            }
         }
     }
 

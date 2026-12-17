@@ -1028,6 +1028,11 @@ impl AudioMixer {
             ));
         }
         let lock = self.lock.lock().await;
+        if self.closed.get() {
+            return Err(audio(
+                "Other audio volume requires the handheld desktop audio session.",
+            ));
+        }
         let previous = self.volume.get();
         let result = async {
             self.apply(volume, true, false, true).await?;
@@ -1278,6 +1283,25 @@ mod tests {
             assert!(!restore.is_finished());
             drop(held);
             restore.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_volume_waiting_for_the_lock_is_refused_after_the_unload() {
+        let dir = crate::py::Scratch::new();
+        let mut mixer = mixer(&dir);
+        Rc::get_mut(&mut mixer).unwrap().supported = true;
+        crate::py::block_local(async {
+            let held = mixer.lock.lock().await;
+            let change = tokio::task::spawn_local({
+                let mixer = mixer.clone();
+                async move { mixer.set_volume(&json!(40)).await }
+            });
+            tokio::task::yield_now().await;
+            mixer.closed.set(true);
+            drop(held);
+            assert!(change.await.unwrap().is_err());
+            assert!(mixer.error.borrow().is_none()); // refused before the graph was read
         });
     }
 
