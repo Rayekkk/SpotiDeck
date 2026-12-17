@@ -15,6 +15,7 @@
 - **Plugin:** SpotiDeck starts on a full disk too, also when the player was on before.
 - **Plugin:** after Decky crashed, SpotiDeck works again without restarting the device. If its backend stops, the panel
   says at once to restart Decky.
+- **Player:** installing or updating the player on a full disk says to check free space instead of your connection.
 
 ## [2.1.0] - 2026-12-08
 

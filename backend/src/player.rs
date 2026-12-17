@@ -104,6 +104,13 @@ pub fn build_date(text: &str) -> Option<i64> {
     None
 }
 
+fn not_saved() -> Error {
+    sp(
+        "Could not save the player on this handheld. Check free space and retry.",
+        "player",
+    )
+}
+
 /// Write only a regular ELF executable named `soloist` from the archive into `output`; never archive paths or links.
 pub fn extract_binary(
     archive: &mut std::fs::File,
@@ -165,7 +172,11 @@ pub fn extract_binary(
         ));
     }
     output.write_all(&magic)?;
-    std::io::copy(&mut source, output).map_err(|_| failed())?;
+    // only the system's own errors (a full disk) have a number; a damaged archive has none
+    std::io::copy(&mut source, output).map_err(|e| match e.raw_os_error() {
+        Some(_) => e.into(),
+        None => failed(),
+    })?;
     Ok(())
 }
 
@@ -555,12 +566,7 @@ impl Soloist {
             match installed {
                 Ok(_) => {}
                 Err(e) if crate::sp::is_sp(&e) => return Err(e),
-                Err(_) => {
-                    return Err(sp(
-                        "Could not download the player from Spotify. Check your connection and retry.",
-                        "player",
-                    ));
-                }
+                Err(_) => return Err(not_saved()),
             }
         }
         *self.error.borrow_mut() = None;
@@ -592,6 +598,7 @@ impl Soloist {
             Err(e) if e.kind == "TooLarge" => {
                 Err(sp("The player download exceeded the size limit.", "player"))
             }
+            Err(e) if e.message.starts_with("the file could not be saved") => Err(not_saved()),
             Err(e) if dk::net::is_certificate_error(&e) => Err(sp(
                 "Could not verify Spotify's secure download. Check your handheld's date and system certificates.",
                 "player",
@@ -1164,6 +1171,47 @@ mod tests {
             assert_eq!(error.message(), "The local player was closed.");
             assert!(player.process.borrow().is_none());
         });
+    }
+
+    /// A player archive with a 64 KB ELF program.
+    #[cfg(target_os = "linux")]
+    fn archive() -> Vec<u8> {
+        let mut program = b"\x7fELF".to_vec();
+        program.resize(65536, 7);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(program.len() as u64);
+        header.set_mode(0o755);
+        let gz = flate2::write::GzEncoder::new(vec![], flate2::Compression::none());
+        let mut bundle = tar::Builder::new(gz);
+        bundle
+            .append_data(&mut header, "soloist", program.as_slice())
+            .unwrap();
+        bundle.into_inner().unwrap().finish().unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_disk_is_not_called_a_connection_problem() {
+        if nix::unistd::geteuid().is_root() {
+            return; // root writes into the read-only folder below
+        }
+        let dir = crate::py::Scratch::new();
+        let path = dir.path().join("a.tgz");
+        std::fs::write(&path, archive()).unwrap();
+        let mut full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let e = extract_binary(&mut std::fs::File::open(&path).unwrap(), &mut full).unwrap_err();
+        let store = Rc::new(Store::new(&dir.path().join("settings")).unwrap());
+        // no file can be made in its folder: the download ends before it asks the network
+        std::fs::create_dir_all(dir.path().join("p/player")).unwrap();
+        let locked = std::os::unix::fs::PermissionsExt::from_mode(0o500);
+        std::fs::set_permissions(dir.path().join("p/player"), locked).unwrap();
+        let player = Soloist::new(store, &dir.path().join("p"));
+        let d = crate::py::block_local(player.download()).unwrap_err();
+        assert_eq!(e.errno(), Some(28)); // install() words every error of the system as not_saved()
+        assert_eq!(d.message(), not_saved().message());
     }
 
     #[test]
