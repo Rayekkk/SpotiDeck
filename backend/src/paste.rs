@@ -188,10 +188,23 @@ impl PhonePaste {
             deadline: mono() + LIFETIME as f64,
             expires_at: crate::sp::now_ms() + LIFETIME as i64 * 1000,
         });
+        // Cancel any session started concurrently while we awaited lan_address / bind.
+        self.cancel();
         let this = Rc::downgrade(self);
         *self.server.borrow_mut() = Some(tokio::task::spawn_local(async move {
-            while let Ok((stream, _)) = listener.accept().await {
+            loop {
+                let stream = match listener.accept().await {
+                    Ok((stream, _)) => stream,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
                 let Some(paste) = this.upgrade() else { return };
+                if paste.tasks.borrow().len() >= 16 {
+                    drop(stream);
+                    continue;
+                }
                 let id = paste.next.get();
                 paste.next.set(id + 1);
                 let handler = paste.clone();
@@ -510,5 +523,26 @@ mod tests {
     fn the_page_has_its_placeholders() {
         assert_eq!(PAGE.matches("{nonce}").count(), 2);
         assert!(PAGE.contains("{redirect}") && PAGE.contains("{used}"));
+    }
+
+    #[test]
+    fn two_starts_at_once_leave_one_server() {
+        if lan_address().is_err() {
+            return; // no private network on this computer: nothing can be started
+        }
+        crate::py::block_local(async {
+            let paste = PhonePaste::new(Rc::new(|_, _| Box::pin(async { Ok(()) })));
+            let (a, b) = tokio::join!(paste.start(), paste.start());
+            tokio::time::sleep(Duration::from_millis(50)).await; // the cancelled server drops its socket
+            let mut open = 0;
+            for started in [a.unwrap(), b.unwrap()] {
+                let url = started["url"].as_str().unwrap().to_owned();
+                let host = url["http://".len()..].split('/').next().unwrap();
+                let tried = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(host));
+                open += usize::from(matches!(tried.await, Ok(Ok(_))));
+            }
+            assert_eq!(open, 1);
+            paste.abandon();
+        });
     }
 }

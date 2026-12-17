@@ -330,8 +330,11 @@ impl Spotify {
         };
         let this = self.clone();
         *self.server.borrow_mut() = Some(tokio::task::spawn_local(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                this.serve(stream);
+            loop {
+                match listener.accept().await {
+                    Ok((stream, _)) => this.serve(stream),
+                    Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                }
             }
         }));
         let this = self.clone();
