@@ -987,6 +987,8 @@ impl Service {
                 "Choose a sleep timer from 1 to 240 minutes, or 0 to cancel.",
             ));
         };
+        // its own lock: catalog_lock is held across Spotify requests
+        let _lock = self.timer_lock.lock().await;
         let previous = self.timer_task.borrow_mut().take();
         self.cancel_timer();
         if let Some((_, task)) = previous {
@@ -1074,5 +1076,48 @@ mod tests {
         );
         assert_eq!(entry_item(&json!(5)), Value::Null);
         assert!(merged(&json!([1]), &[]).is_err());
+    }
+
+    fn service(dir: &crate::py::Scratch) -> Rc<Service> {
+        let store = Rc::new(crate::store::Store::new(&dir.path().join("settings")).unwrap());
+        let player = crate::router::Player::new(store.clone(), &dir.path().join("player"));
+        Service::new(
+            crate::spotify::Spotify::new(store),
+            player,
+            None,
+            String::new(),
+        )
+    }
+
+    #[test]
+    fn the_sleep_timer_does_not_wait_for_a_playlist_change() {
+        let dir = crate::py::Scratch::new();
+        let service = service(&dir);
+        crate::py::block_local(async {
+            let _playlist_change = service.catalog_lock.lock().await;
+            for (minutes, active) in [(5, true), (0, false)] {
+                let minutes = json!(minutes);
+                let set = tokio::time::timeout(Duration::from_secs(2), service.timer(&minutes));
+                let status = set.await.expect("the timer waited").unwrap();
+                assert_eq!(status["active"], json!(active));
+            }
+        });
+    }
+
+    #[test]
+    fn two_timers_set_at_once_leave_one_running() {
+        let dir = crate::py::Scratch::new();
+        let service = service(&dir);
+        crate::py::block_local(async {
+            service.timer(&json!(1)).await.unwrap();
+            // a running timer holds the service
+            let one = Rc::strong_count(&service);
+            let (five, ten) = (json!(5), json!(10));
+            let (a, b) = tokio::join!(service.timer(&five), service.timer(&ten));
+            a.unwrap();
+            b.unwrap();
+            assert_eq!(Rc::strong_count(&service), one);
+            service.timer(&json!(0)).await.unwrap();
+        });
     }
 }
