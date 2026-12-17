@@ -1120,4 +1120,193 @@ mod tests {
             service.timer(&json!(0)).await.unwrap();
         });
     }
+
+    use crate::spotify::tests::{Fake, online};
+
+    const LIST: &str = "0123456789abcdefABCDEF";
+    const SONG: &str = "spotify:track:0123456789abcdefABCDEF";
+    const OTHER: &str = "spotify:track:ABCDEF0123456789abcdef";
+
+    fn signed_in(dir: &crate::py::Scratch, answers: &[(u16, Value)]) -> (Rc<Service>, Rc<Fake>) {
+        let (spotify, fake) = online(dir.path(), answers);
+        let player = crate::router::Player::new(spotify.store.clone(), &dir.path().join("player"));
+        (Service::new(spotify, player, None, String::new()), fake)
+    }
+
+    fn me() -> (u16, Value) {
+        (200, json!({"id": "me", "display_name": "Me"}))
+    }
+
+    fn list(owner: &str, snapshot: &str) -> (u16, Value) {
+        (
+            200,
+            json!({"id": LIST, "owner": {"id": owner}, "snapshot_id": snapshot, "items": {"total": 2}}),
+        )
+    }
+
+    /// A page of tracks, each under `key` as Spotify lists them.
+    fn songs(key: &str, uris: &[&str]) -> (u16, Value) {
+        let items: Vec<Value> = uris
+            .iter()
+            .map(|uri| json!({key: {"type": "track", "uri": uri, "is_playable": true}}))
+            .collect();
+        (
+            200,
+            json!({"items": items, "next": null, "total": uris.len()}),
+        )
+    }
+
+    #[test]
+    fn a_playlist_of_someone_else_is_shown_closed_without_asking_for_its_items() {
+        let dir = crate::py::Scratch::new();
+        let (service, fake) = signed_in(&dir, &[list("other", "v1"), me(), (403, json!({}))]);
+        let kind = json!("playlist");
+        crate::py::block_local(async {
+            let page = service.tracks(&kind, &json!(LIST), &json!(0)).await;
+            let page = page.unwrap();
+            assert_eq!(page["restricted"], json!(true));
+            assert_eq!(
+                page["contextUri"],
+                json!(format!("spotify:playlist:{LIST}"))
+            );
+            assert_eq!(fake.sent.borrow().len(), 2);
+            // Spotify hides some playlists even in metadata: the same page
+            let hidden = json!("ABCDEF0123456789abcdef");
+            let page = service.tracks(&kind, &hidden, &json!(0)).await.unwrap();
+            assert_eq!(page["restricted"], json!(true));
+            assert_eq!(fake.sent.borrow().len(), 3);
+        });
+    }
+
+    #[test]
+    fn a_track_is_removed_once_and_only_from_the_version_shown() {
+        let remove = |answers: &[(u16, Value)]| {
+            let dir = crate::py::Scratch::new();
+            let (service, fake) = signed_in(&dir, answers);
+            let value = json!({"id": LIST, "uri": SONG, "position": 0, "snapshotId": "v1"});
+            let result = crate::py::block_local(service.playlist(&json!("remove"), &value));
+            (result.map_err(|e| code(&e).to_owned()), fake.writes())
+        };
+        let mine = |snapshot| list("me", snapshot);
+        let both = || songs("item", &[SONG, OTHER]);
+        let removed = || (200, json!({"snapshot_id": "v2"}));
+        let sent = || {
+            vec![format!(
+                r#"DELETE /playlists/{LIST}/items {{"items": [{{"uri": "{SONG}"}}], "snapshot_id": "v1"}}"#
+            )]
+        };
+        let gone = songs("item", &[OTHER]);
+        assert_eq!(
+            remove(&[mine("v1"), me(), both(), mine("v1"), removed(), gone]),
+            (Ok(json!({"snapshotId": "v2"})), sent())
+        );
+        // Spotify still lists it: reported, and not removed a second time
+        let lagging = [
+            mine("v1"),
+            me(),
+            both(),
+            mine("v1"),
+            removed(),
+            both(),
+            both(),
+            both(),
+        ];
+        assert_eq!(remove(&lagging), (Err("unconfirmed".into()), sent()));
+
+        let nothing = |error: &str| (Err(error.to_owned()), vec![]);
+        assert_eq!(remove(&[mine("v9"), me()]), nothing("conflict"));
+        let changed = [mine("v1"), me(), both(), mine("v9")];
+        assert_eq!(remove(&changed), nothing("conflict"));
+        let twice = [mine("v1"), me(), songs("item", &[SONG, SONG])];
+        assert_eq!(remove(&twice), nothing("unsupported"));
+        assert_eq!(remove(&[list("other", "v1"), me()]), nothing("restricted"));
+    }
+
+    #[test]
+    fn a_changed_liked_list_does_not_play_another_track() {
+        let dir = crate::py::Scratch::new();
+        let pages = [
+            songs("track", &[SONG, OTHER]),
+            songs("track", &[OTHER, SONG]),
+        ];
+        let (service, fake) = signed_in(&dir, &pages);
+        let chosen = json!({"uri": SONG, "source": "liked", "position": 4});
+        crate::py::block_local(async {
+            let body = service.play_body(&chosen).await.unwrap();
+            assert_eq!(body, json!({"uris": [SONG, OTHER]}));
+            let e = service.play_body(&chosen).await.unwrap_err();
+            assert_eq!(code(&e), "conflict");
+        });
+        assert!(fake.sent.borrow()[0].contains("offset=4"));
+    }
+
+    #[test]
+    fn another_account_does_not_get_the_last_ones_pins_and_searches() {
+        let dir = crate::py::Scratch::new();
+        let (service, _) = signed_in(&dir, &[me()]);
+        let store = service.spotify.store.clone();
+        let pin = json!({"uri": format!("spotify:playlist:{LIST}"), "title": "Mine", "extra": "x"});
+        crate::py::block_local(async {
+            service.pin(&json!("add"), &pin).await.unwrap();
+            assert!(store.get("pinned_collections")[0].get("extra").is_none());
+            store
+                .update(&[
+                    ("catalog_account_id", json!("someone else")),
+                    ("search_history", json!(["jazz"])),
+                ])
+                .unwrap();
+            service.clone().profile_load().await.unwrap();
+        });
+        assert_eq!(store.get("pinned_collections"), json!([]));
+        assert_eq!(store.get("search_history"), json!([]));
+        assert_eq!(store.get("catalog_account_id"), json!("me"));
+    }
+
+    #[test]
+    fn a_page_read_before_a_change_is_not_kept_after_it() {
+        for account_changes in [true, false] {
+            let dir = crate::py::Scratch::new();
+            let (service, fake) = signed_in(&dir, &[songs("track", &[SONG])]);
+            crate::py::block_local(async {
+                fake.gate.forget_permits(usize::MAX);
+                let reader = service.clone();
+                let read = tokio::task::spawn_local(async move {
+                    let (album, id, first) = (json!("album"), json!(LIST), json!(0));
+                    let page = reader.tracks(&album, &id, &first).await;
+                    page.map(|_| ()).map_err(|e| code(&e).to_owned())
+                });
+                fake.asked.notified().await;
+                if account_changes {
+                    service.spotify.close().await;
+                } else {
+                    service.invalidate_after_command("library", &Value::Null);
+                }
+                fake.gate.add_permits(1);
+                let shown = read.await.unwrap();
+                assert_eq!(shown.is_err(), account_changes, "{shown:?}");
+                let key = format!("tracks:album:{LIST}:0");
+                assert!(service.cache_get(&key).is_none());
+            });
+        }
+    }
+
+    #[test]
+    fn the_sleep_timer_pauses_the_device_that_plays() {
+        let dir = crate::py::Scratch::new();
+        let playing = json!({"is_playing": true, "device": {"id": "phone", "is_active": true}});
+        let (service, fake) = signed_in(&dir, &[(200, playing), (204, Value::Null)]);
+        crate::py::block_local(async {
+            service.timer(&json!(1)).await.unwrap();
+            service.timer_deadline.set(Some(crate::sp::mono()));
+            let pause = async {
+                while service.timer_task.borrow().is_some() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let ended = tokio::time::timeout(Duration::from_secs(5), pause).await;
+            ended.expect("the timer did not end");
+        });
+        assert_eq!(fake.writes(), ["PUT /me/player/pause?device_id=phone"]);
+        assert!(service.timer_error.borrow().is_none());
+    }
 }

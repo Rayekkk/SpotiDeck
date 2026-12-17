@@ -2172,3 +2172,302 @@ impl Service {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::tests::{PipeWire, over, stream};
+    use crate::soloist::tests::{Server, TRACK};
+    use crate::spotify::tests::{Fake, online};
+
+    fn service(dir: &crate::py::Scratch, answers: &[(u16, Value)]) -> (Rc<Service>, Rc<Fake>) {
+        let (spotify, fake) = online(dir.path(), answers);
+        let player = Player::new(spotify.store.clone(), &dir.path().join("player"));
+        (Service::new(spotify, player, None, String::new()), fake)
+    }
+
+    /// In Balance mode, with a mixer over one game at full volume; Spotify is not asked anything.
+    fn balancing(dir: &crate::py::Scratch) -> (Rc<Service>, Rc<Fake>, Rc<PipeWire>) {
+        let (spotify, fake) = online(dir.path(), &[]);
+        let store = spotify.store.clone();
+        store.update(&[("audio_mode", json!("balance"))]).unwrap();
+        let player = Player::new(store.clone(), &dir.path().join("player"));
+        let (mixer, pipewire) = over(store, vec![stream(10, 100, "Game", 1.0)]);
+        let service = Service::new(spotify, player, Some(mixer), String::new());
+        (service, fake, pipewire)
+    }
+
+    /// `GET /me/player` with music on a phone.
+    fn on_phone() -> Value {
+        json!({"is_playing": true, "progress_ms": 1000, "timestamp": 1,
+               "item": {"type": "track", "uri": TRACK, "duration_ms": 90000},
+               "device": {"id": "phone", "name": "Phone", "is_active": true, "volume_percent": 80}})
+    }
+
+    fn show(service: &Service, data: &Value) {
+        service.cache_set("playback", (mono() + 10.0, playback(data).unwrap()));
+    }
+
+    async fn play_here(service: &Service, server: &Server) {
+        let local = crate::soloist::tests::client(server).await;
+        crate::player::tests::runs(&service.player.soloist, local);
+    }
+
+    async fn pause(service: &Rc<Service>) -> Result<(), Error> {
+        service.command(&json!("pause"), &Value::Null).await
+    }
+
+    fn shown_playing(service: &Service) -> Value {
+        service.state().unwrap()["playback"]["playing"].clone()
+    }
+
+    #[test]
+    fn the_panel_never_gets_a_secret() {
+        let dir = crate::py::Scratch::new();
+        let (service, _) = service(&dir, &[]);
+        let store = &service.spotify.store;
+        for key in ["access_token", "refresh_token", "soloist_key"] {
+            store.update(&[(key, json!("SECRET"))]).unwrap();
+        }
+        let state = service.state().unwrap();
+        assert_eq!(state["connected"], json!(true));
+        assert_eq!(state["player"]["hasKey"], json!(true));
+        assert!(!state.to_string().contains("SECRET"));
+    }
+
+    #[test]
+    fn a_pause_goes_to_the_device_shown_and_survives_a_late_answer() {
+        let dir = crate::py::Scratch::new();
+        let (service, fake) = service(&dir, &[(204, Value::Null), (200, on_phone())]);
+        crate::py::block_local(async {
+            show(&service, &on_phone());
+            pause(&service).await.unwrap();
+            assert_eq!(fake.writes(), ["PUT /me/player/pause?device_id=phone"]);
+            assert_eq!(shown_playing(&service), json!(false));
+            // Spotify still reports the moment before the pause
+            let read = service.clone().playback_load().await.unwrap();
+            assert_eq!(read["playing"], json!(false));
+            // after the grace Spotify is believed again
+            let accepted = || service.accepted_playback.borrow_mut();
+            accepted().as_mut().unwrap().until = 0.0;
+            let state = playback(&on_phone()).unwrap();
+            let read = service.reconcile_playback(&state, service.generation.get());
+            assert_eq!(read["playing"], json!(true));
+        });
+    }
+
+    #[test]
+    fn a_command_that_cannot_work_sends_nothing() {
+        let dir = crate::py::Scratch::new();
+        let (service, fake) = service(&dir, &[(404, json!({}))]);
+        crate::py::block_local(async {
+            let mut locked = on_phone();
+            locked["device"]["is_restricted"] = json!(true);
+            show(&service, &locked);
+            assert_eq!(code(&pause(&service).await.unwrap_err()), "no_device");
+
+            let mut fixed = on_phone();
+            fixed["device"]["volume_percent"] = Value::Null;
+            show(&service, &fixed);
+            for (command, value) in [
+                ("volume", json!(50)),
+                ("seek", json!(90001)),
+                ("seek", json!(-1)),
+                ("shuffle", json!("yes")),
+                ("repeat", json!("all")),
+                ("queue", json!("spotify:album:0123456789abcdefABCDEF")),
+                ("eject", Value::Null),
+            ] {
+                let refused = service.command(&json!(command), &value).await;
+                assert!(refused.is_err(), "{command} {value}");
+            }
+            assert!(fake.sent.borrow().is_empty());
+
+            // refused by Spotify: the panel keeps showing what plays
+            pause(&service).await.unwrap_err();
+            assert_eq!(shown_playing(&service), json!(true));
+        });
+    }
+
+    #[test]
+    fn a_waiting_command_does_not_reach_another_account() {
+        let dir = crate::py::Scratch::new();
+        let (service, fake) = service(&dir, &[]);
+        crate::py::block_local(async {
+            show(&service, &on_phone());
+            let held = service.command_lock.lock().await;
+            let this = service.clone();
+            let command = tokio::task::spawn_local(async move { pause(&this).await });
+            tokio::task::yield_now().await;
+            service.spotify.close().await; // the account changes
+            drop(held);
+            assert_eq!(code(&command.await.unwrap().unwrap_err()), "auth");
+        });
+        assert!(fake.sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn an_open_panel_does_not_hammer_a_spotify_that_fails() {
+        let dir = crate::py::Scratch::new();
+        let (service, fake) = service(&dir, &[(500, json!({})), (500, json!({}))]);
+        crate::py::block_local(async {
+            for _ in 0..50 {
+                service.quick_snapshot().unwrap();
+                tokio::task::yield_now().await;
+            }
+            let state = service.quick_snapshot().unwrap();
+            assert!(state["playbackError"].is_string());
+            assert!(state["retryAfter"].as_i64().unwrap() > 0);
+        });
+        assert_eq!(fake.sent.borrow().len(), 2); // the profile and the playback, once each
+    }
+
+    #[test]
+    fn a_wrong_pasted_client_id_saves_nothing() {
+        let dir = crate::py::Scratch::new();
+        let (service, _) = service(&dir, &[]);
+        let store = service.spotify.store.clone();
+        let id = "fedcba9876543210fedcba9876543210".to_owned();
+        crate::py::block_local(async {
+            let key = Some("a-soloist-key".to_owned());
+            let wrong = service.save_pasted(Some("short".into()), key).await;
+            assert_eq!(code(&wrong.unwrap_err()), "setup");
+            assert_eq!(store.get("soloist_key"), Value::Null);
+            // the signed-in account goes on refreshing with its own
+            let own = store.get("client_id");
+            service.save_pasted(Some(id.clone()), None).await.unwrap();
+            assert_eq!(store.get("client_id"), own);
+            assert_eq!(service.state().unwrap()["clientId"], json!(id));
+        });
+    }
+
+    #[test]
+    fn signing_out_forgets_the_account_and_keeps_the_settings() {
+        let dir = crate::py::Scratch::new();
+        let (service, _, pipewire) = balancing(&dir);
+        let store = service.spotify.store.clone();
+        store
+            .update(&[
+                ("audio_balance", json!(80)),
+                ("soloist_key", json!("key")),
+                ("search_history", json!(["jazz"])),
+            ])
+            .unwrap();
+        crate::py::block_local(async {
+            let mixer = service.mixer.clone().unwrap();
+            mixer.set_volume(&json!(40)).await.unwrap();
+            assert_eq!(pipewire.gain(10), 0.4);
+            service.disconnect().await.unwrap();
+        });
+        for key in ["access_token", "refresh_token", "soloist_key"] {
+            assert_eq!(store.get(key), Value::Null, "{key}");
+        }
+        assert_eq!(store.get("search_history"), json!([]));
+        assert_eq!(store.get("audio_balance"), json!(80));
+        assert_eq!(pipewire.gain(10), 1.0); // nothing plays here any more
+    }
+
+    #[test]
+    fn an_unconfirmed_local_command_is_not_repeated_through_spotify() {
+        let dir = crate::py::Scratch::new();
+        let (service, fake) = service(&dir, &[]);
+        crate::py::block_local(async {
+            let server = Server::start(true).await;
+            play_here(&service, &server).await;
+            pause(&service).await.unwrap();
+            assert_eq!(shown_playing(&service), json!(false));
+            server.hang_up.set(true);
+            let next = service.command(&json!("next"), &Value::Null).await;
+            assert_eq!(code(&next.unwrap_err()), "local_uncertain");
+            assert_eq!(server.commands.borrow().len(), 2);
+        });
+        assert!(fake.sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_balance_lowers_one_side_and_undoes_a_half_made_change() {
+        let dir = crate::py::Scratch::new();
+        let (service, fake, pipewire) = balancing(&dir);
+        let store = service.spotify.store.clone();
+        crate::py::block_local(async {
+            let server = Server::start(true).await;
+            play_here(&service, &server).await;
+            let music = || -> Vec<Value> {
+                let commands = server.commands.borrow();
+                commands.iter().map(|c| c["volume"].clone()).collect()
+            };
+            let balance = async |value: i64| service.audio(&json!("balance"), &json!(value)).await;
+            balance(80).await.unwrap();
+            assert_eq!((music(), pipewire.gain(10)), (vec![json!(100)], 0.4));
+            assert_eq!(store.get("audio_balance"), json!(80));
+
+            // the game's volume cannot be changed: Spotify's goes back, and nothing is saved
+            pipewire.fail.borrow_mut().push(pipewire.writes.get() + 1);
+            balance(20).await.unwrap_err();
+            assert_eq!(music(), [json!(100), json!(40), json!(55)]);
+            assert_eq!(pipewire.gain(10), 0.4);
+            assert_eq!(store.get("audio_balance"), json!(80));
+
+            balance(20).await.unwrap();
+            assert_eq!(music().last(), Some(&json!(40)));
+            assert_eq!(pipewire.gain(10), 1.0);
+        });
+        assert!(fake.sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn music_on_another_device_gives_the_game_its_volume_back() {
+        let dir = crate::py::Scratch::new();
+        let (service, fake, pipewire) = balancing(&dir);
+        crate::py::block_local(async {
+            let mixer = service.mixer.clone().unwrap();
+            mixer.set_volume(&json!(40)).await.unwrap();
+            let refused = service.audio(&json!("balance"), &json!(80)).await;
+            assert_eq!(refused.unwrap_err().message(), BALANCE_HERE_ONLY);
+            let phone = playback(&on_phone()).unwrap();
+            let identity = service.identity();
+            service.sync_balance(&phone, identity).await.unwrap();
+            assert_eq!(pipewire.gain(10), 1.0);
+            // once per change: what the user sets afterwards is left alone
+            mixer.set_volume(&json!(70)).await.unwrap();
+            service.sync_balance(&phone, identity).await.unwrap();
+            assert_eq!(pipewire.gain(10), 0.7);
+        });
+        assert!(fake.sent.borrow().is_empty()); // never the other device's volume
+    }
+
+    #[test]
+    fn a_chosen_device_is_asked_for_once_and_confirmed_by_spotify() {
+        let dir = crate::py::Scratch::new();
+        let mut on_tv = on_phone();
+        on_tv["device"]["id"] = json!("tv");
+        let devices = json!({"devices": [{"id": "phone", "name": "Phone"}, {"id": "tv", "name": "TV"},
+                                         {"id": "car", "name": "Car", "is_restricted": true}]});
+        // Spotify names the old device once more after it accepted the change
+        let answers = [
+            (200, devices),
+            (204, Value::Null),
+            (200, on_phone()),
+            (200, on_tv),
+        ];
+        let (service, fake) = service(&dir, &answers);
+        crate::py::block_local(async {
+            show(&service, &on_phone());
+            let transfer = json!("transfer");
+            let car = service.command(&transfer, &json!("car")).await;
+            assert!(car.is_err() && fake.writes().is_empty());
+
+            service.command(&transfer, &json!("tv")).await.unwrap();
+            assert_eq!(code(&pause(&service).await.unwrap_err()), "pending");
+            let task = service.device_selection_task.borrow_mut().take().unwrap();
+            let ended = tokio::time::timeout(secs(10.0), task).await;
+            ended.expect("the device was not confirmed").unwrap();
+            let state = service.state().unwrap();
+            assert_eq!(state["playback"]["device"]["id"], json!("tv"));
+            assert_eq!(state["deviceSelection"]["pending"], json!(false));
+            assert_eq!(state["deviceSelection"]["error"], Value::Null);
+        });
+        let sent = r#"PUT /me/player {"device_ids": ["tv"], "play": false}"#;
+        assert_eq!(fake.writes(), [sent]);
+    }
+}

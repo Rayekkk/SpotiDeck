@@ -55,6 +55,20 @@ describe('Expanded native music library', () => {
     expect((await client.queue())[0].uri).toBe(tracks[2].uri);
   });
 
+  it('repeats a recent search and clears the history', async () => {
+    const client = previewClient(); const find = vi.spyOn(client, 'search');
+    await client.search('Silver', 'track'); find.mockClear();
+    render(<App client={client}/>);
+    await userEvent.click(await screen.findByRole('button', { name: 'Search' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Silver' }));
+    expect(await screen.findByRole('button', { name: 'Play Silver Horizon' })).toBeTruthy();
+    expect(find).toHaveBeenCalledWith('Silver', 'track', 0);
+    cleanup(); render(<App client={client}/>);
+    await userEvent.click(await screen.findByRole('button', { name: 'Search' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Clear search history' }));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Silver' })).toBeNull());
+  });
+
   it('uses the liked-song source instead of inventing a playlist URI', async () => {
     const client = previewClient(); const command = vi.spyOn(client, 'command');
     render(<App client={client}/>);

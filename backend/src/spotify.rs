@@ -137,7 +137,7 @@ pub async fn http(
 ) -> Result<Answer, Error> {
     #[cfg(test)]
     if let Some(fake) = tests::FAKE.with_borrow(Clone::clone) {
-        return fake.answer(url, payload).await;
+        return fake.answer(method, url, payload).await;
     }
     let options = Options {
         redirects: Redirects::Never,
@@ -944,10 +944,11 @@ async fn read_head(stream: &mut tokio::net::TcpStream, limit: usize) -> Option<V
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    /// Spotify for a test: answers of the token endpoint in order, each given once `gate` lets it through.
+    /// Spotify for a test: its answers in order, each given once `gate` lets it through. `sent` holds what it was
+    /// asked: the form of a token request, "METHOD /path?query body" of the Web API.
     pub struct Fake {
         pub answers: RefCell<std::collections::VecDeque<(u16, Value)>>,
         pub gate: tokio::sync::Semaphore,
@@ -960,10 +961,20 @@ mod tests {
     }
 
     impl Fake {
-        pub async fn answer(&self, url: &str, payload: Option<&[u8]>) -> Result<Answer, Error> {
-            assert_eq!(url, TOKEN_URL);
-            let body = String::from_utf8(payload.unwrap().to_vec()).unwrap();
-            self.sent.borrow_mut().push(body);
+        pub async fn answer(
+            &self,
+            method: &str,
+            url: &str,
+            payload: Option<&[u8]>,
+        ) -> Result<Answer, Error> {
+            let body = String::from_utf8(payload.unwrap_or_default().to_vec()).unwrap();
+            self.sent.borrow_mut().push(match url.strip_prefix(API) {
+                Some(path) => format!("{method} {path} {body}").trim_end().to_owned(),
+                None => {
+                    assert_eq!(url, TOKEN_URL);
+                    body
+                }
+            });
             self.asked.notify_one();
             self.gate.acquire().await.unwrap().forget();
             let (status, data) = self
@@ -973,9 +984,23 @@ mod tests {
                 .expect("an answer left");
             Ok(Answer {
                 status,
-                headers: vec![],
+                headers: match status {
+                    429 => vec![("Retry-After".into(), "7".into())],
+                    _ => vec![],
+                },
                 data,
             })
+        }
+
+        /// The Web API requests that change something.
+        pub fn writes(&self) -> Vec<String> {
+            let sent = self.sent.borrow();
+            let changes = sent.iter().filter(|s| {
+                ["PUT ", "POST ", "DELETE "]
+                    .iter()
+                    .any(|m| s.starts_with(m))
+            });
+            changes.cloned().collect()
         }
     }
 
@@ -1004,6 +1029,20 @@ mod tests {
         });
         FAKE.set(Some(fake.clone()));
         (Spotify::new(store), fake)
+    }
+
+    /// Signed in with an access token that still works and every permission granted.
+    pub fn online(dir: &std::path::Path, answers: &[(u16, Value)]) -> (Rc<Spotify>, Rc<Fake>) {
+        let (spotify, fake) = signed_in(dir, 99, answers);
+        spotify
+            .store
+            .update(&[
+                ("access_token", json!("access")),
+                ("expires_at", json!(wall() + 3600.0)),
+                ("granted_scopes", json!(SCOPES)),
+            ])
+            .unwrap();
+        (spotify, fake)
     }
 
     fn rotated() -> (u16, Value) {
@@ -1164,5 +1203,114 @@ mod tests {
             dumps_ascii(&json!({"n": "ć😀", "a": [1, 2.5]})),
             r#"{"n": "\u0107\ud83d\ude00", "a": [1, 2.5]}"#
         );
+    }
+
+    fn open_sign_in(spotify: &Spotify) {
+        *spotify.pending.borrow_mut() = Some(Pending {
+            state: "the-state".into(),
+            verifier: "the-verifier".into(),
+            client_id: ID.into(),
+            expires: mono() + 60.0,
+            epoch: spotify.epoch(),
+        });
+    }
+
+    #[test]
+    fn a_sign_in_takes_only_its_own_callback_and_only_once() {
+        let dir = crate::py::Scratch::new();
+        let (spotify, fake) = signed_in(dir.path(), 9, &[rotated()]);
+        let callback = |query: &str| format!("http://{REDIRECT_HOST}/callback?{query}");
+        crate::py::block_local(async {
+            open_sign_in(&spotify);
+            for wrong in [
+                callback("code=c&state=other"),
+                callback("code=c"),
+                callback("code=c&code=d&state=the-state"),
+                "http://evil.example/callback?code=c&state=the-state".into(),
+            ] {
+                assert!(spotify.finish_auth(&wrong).await.is_err(), "{wrong}");
+                assert!(spotify.pending(), "{wrong}");
+            }
+            let page = b"GET /callback?code=c&state=the-state HTTP/1.1\r\nHost: evil\r\n\r\n";
+            assert!(!spotify.answer_callback(page).await.unwrap());
+            assert!(fake.sent.borrow().is_empty());
+
+            let good = callback("code=the-code&state=the-state");
+            spotify.finish_auth(&good).await.unwrap();
+            assert!(spotify.finish_auth(&good).await.is_err());
+        });
+        let sent = fake.sent.borrow();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("code=the-code") && sent[0].contains("the-verifier"));
+        assert_eq!(on_disk(dir.path()), json!("new"));
+    }
+
+    #[test]
+    fn a_refused_sign_in_keeps_the_account_and_says_why() {
+        let dir = crate::py::Scratch::new();
+        let (spotify, fake) = signed_in(dir.path(), 9, &[]);
+        crate::py::block_local(async {
+            open_sign_in(&spotify);
+            let url =
+                format!("http://{REDIRECT_HOST}/callback?error=access_denied&state=the-state");
+            let e = spotify.finish_auth(&url).await.unwrap_err();
+            assert_eq!(e.message(), callback_error("access_denied"));
+        });
+        assert_eq!(
+            spotify.auth_error.borrow().as_deref(),
+            Some(callback_error("access_denied"))
+        );
+        assert!(!spotify.pending() && fake.sent.borrow().is_empty());
+        assert_eq!(on_disk(dir.path()), json!("old"));
+    }
+
+    #[test]
+    fn a_rate_limit_stops_every_request_until_it_ends() {
+        let dir = crate::py::Scratch::new();
+        let (spotify, fake) = online(dir.path(), &[(429, json!({}))]);
+        crate::py::block_local(async {
+            let e = spotify.request("GET", "/me", &[], None).await.unwrap_err();
+            assert_eq!(crate::sp::code(&e), "rate_limit");
+            assert_eq!(crate::sp::retry_after(&e), 7);
+            let e = spotify.request("GET", "/me", &[], None).await.unwrap_err();
+            assert_eq!(crate::sp::code(&e), "rate_limit");
+        });
+        assert_eq!(fake.sent.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_refused_access_token_is_renewed_once() {
+        let dir = crate::py::Scratch::new();
+        let no = || (401, json!({}));
+        let me = (200, json!({"id": "me"}));
+        let (spotify, fake) = online(dir.path(), &[no(), rotated(), me, no(), rotated(), no()]);
+        crate::py::block_local(async {
+            let me = spotify.request("GET", "/me", &[], None).await.unwrap();
+            assert_eq!(me, json!({"id": "me"}));
+            let e = spotify.request("GET", "/me", &[], None).await.unwrap_err();
+            assert_eq!(crate::sp::code(&e), "auth");
+        });
+        assert_eq!(fake.sent.borrow().len(), 6);
+    }
+
+    #[test]
+    fn a_revoked_sign_in_signs_out_and_an_outage_does_not() {
+        let dir = crate::py::Scratch::new();
+        let answers = [(500, json!({})), (400, json!({"error": "invalid_grant"}))];
+        let (spotify, fake) = signed_in(dir.path(), 9, &answers);
+        crate::py::block_local(async {
+            // reads that fail together share one attempt
+            let (a, b) = tokio::join!(spotify.token(), spotify.token());
+            assert_eq!(crate::sp::code(&a.unwrap_err()), "spotify_error");
+            assert_eq!(crate::sp::code(&b.unwrap_err()), "spotify_error");
+            assert_eq!(fake.sent.borrow().len(), 1);
+            assert!(spotify.connected());
+
+            *spotify.refresh_failure.borrow_mut() = None; // its pause is over
+            let e = spotify.token().await.unwrap_err();
+            assert!(e.message().contains("expired or was revoked"));
+        });
+        assert!(!spotify.connected());
+        assert_eq!(on_disk(dir.path()), Value::Null);
     }
 }

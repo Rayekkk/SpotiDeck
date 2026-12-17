@@ -646,6 +646,10 @@ impl AudioMixer {
             }
             None => 4.0,
         };
+        #[cfg(test)]
+        if let Some(fake) = tests::FAKE.with_borrow(Clone::clone) {
+            return fake.run(args);
+        }
         let env = dk::process::session_env(&[("LC_ALL", "C.UTF-8")]);
         let done = dk::process::run(
             args,
@@ -1217,8 +1221,88 @@ fn registry_miss(line: &[u8]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        pub static FAKE: RefCell<Option<Rc<PipeWire>>> = const { RefCell::new(None) };
+    }
+
+    /// PipeWire for a test: its streams, changed by `pw-cli` as PipeWire changes them.
+    pub struct PipeWire {
+        pub objects: RefCell<Vec<Value>>,
+        pub writes: Cell<usize>,
+        /// The numbers of the writes that fail.
+        pub fail: RefCell<Vec<usize>>,
+    }
+
+    pub fn stream(id: u64, serial: u64, name: &str, volume: f64) -> Value {
+        json!({"type": "PipeWire:Interface:Node", "id": id, "info": {
+            "props": {"media.class": "Stream/Output/Audio", "object.serial": serial, "application.name": name},
+            "params": {"Props": [{"channelVolumes": [volume, volume], "softVolumes": [volume, volume],
+                                  "channelMap": ["FL", "FR"], "mute": false, "softMute": false}]}}})
+    }
+
+    impl PipeWire {
+        pub fn run(&self, args: &[&str]) -> Result<Vec<u8>, Error> {
+            if args[0] == "pw-dump" {
+                return Ok(Value::Array(self.objects.borrow().clone())
+                    .to_string()
+                    .into());
+            }
+            assert_eq!(args[..2], ["pw-cli", "set-param"]);
+            self.writes.set(self.writes.get() + 1);
+            if self.fail.borrow().contains(&self.writes.get()) {
+                return Err(audio("PipeWire could not change an audio stream."));
+            }
+            let mut objects = self.objects.borrow_mut();
+            let id: u64 = args[2].parse().unwrap();
+            let node = objects.iter_mut().find(|o| o["id"] == json!(id));
+            let props = &mut node.expect("a stream with this id")["info"]["params"]["Props"][0];
+            let change: Value = serde_json::from_str(args[4]).unwrap();
+            for (key, value) in change.as_object().unwrap() {
+                props[key] = value.clone();
+                if key == "channelVolumes" {
+                    props["softVolumes"] = value.clone(); // ends the soft mode
+                }
+            }
+            Ok(vec![])
+        }
+
+        /// How loud a stream is heard.
+        pub fn gain(&self, id: u64) -> f64 {
+            let objects = self.objects.borrow();
+            let node = objects.iter().find(|o| o["id"] == json!(id)).unwrap();
+            let gain = &node["info"]["params"]["Props"][0]["softVolumes"][0];
+            (gain.as_f64().unwrap() * 100.0).round() / 100.0
+        }
+    }
+
+    /// A mixer over a fake PipeWire with these streams.
+    pub fn over(store: Rc<Store>, streams: Vec<Value>) -> (Rc<AudioMixer>, Rc<PipeWire>) {
+        let core = json!({"type": "PipeWire:Interface:Core", "id": 0, "info": {"cookie": 42}});
+        let pipewire = Rc::new(PipeWire {
+            objects: RefCell::new([vec![core], streams].concat()),
+            writes: Cell::new(0),
+            fail: RefCell::new(vec![]),
+        });
+        FAKE.set(Some(pipewire.clone()));
+        (supported(store), pipewire)
+    }
+
+    fn supported(store: Rc<Store>) -> Rc<AudioMixer> {
+        let mut mixer = AudioMixer::new(store, Box::new(|| None));
+        Rc::get_mut(&mut mixer).unwrap().supported = true;
+        mixer
+    }
+
+    fn store(dir: &crate::py::Scratch) -> Rc<Store> {
+        Rc::new(Store::new(&dir.path().join("settings")).unwrap())
+    }
+
+    fn two_games() -> Vec<Value> {
+        vec![stream(10, 100, "Game", 1.0), stream(11, 101, "Chat", 0.8)]
+    }
 
     #[test]
     fn integers_are_read_like_2x() {
@@ -1363,5 +1447,99 @@ mod tests {
             .collect();
         assert_eq!(ids, vec![json!(2), json!(3)]);
         assert!(graph.feed("{}").is_err());
+    }
+
+    #[test]
+    fn other_apps_are_lowered_and_get_their_own_volume_back() {
+        let dir = crate::py::Scratch::new();
+        let mut streams = two_games();
+        streams.push(stream(12, 102, "Spotify", 1.0));
+        let (mixer, pipewire) = over(store(&dir), streams);
+        let gains = || [10, 11, 12].map(|id| pipewire.gain(id));
+        crate::py::block_local(async {
+            mixer.set_volume(&json!(50)).await.unwrap();
+            assert_eq!(gains(), [0.5, 0.4, 1.0]);
+            mixer.set_volume(&json!(100)).await.unwrap();
+            assert_eq!(gains(), [1.0, 0.8, 1.0]);
+            assert_eq!(mixer.store.get("audio_restore"), json!([]));
+            mixer.set_volume(&json!(0)).await.unwrap();
+            mixer.abandon().await;
+            assert_eq!(gains(), [1.0, 0.8, 1.0]);
+        });
+    }
+
+    #[test]
+    fn a_killed_plugin_restores_the_volumes_at_its_next_start() {
+        let dir = crate::py::Scratch::new();
+        let (killed, pipewire) = over(store(&dir), two_games());
+        crate::py::block_local(async {
+            killed.set_volume(&json!(0)).await.unwrap();
+            let next = store(&dir);
+            // as the start in Balance mode does
+            next.update(&[("audio_other_volume", json!(100))]).unwrap();
+            let mixer = supported(next);
+            mixer.start().await.unwrap();
+            assert_eq!([pipewire.gain(10), pipewire.gain(11)], [1.0, 0.8]);
+            assert_eq!(mixer.store.get("audio_restore"), json!([]));
+        });
+    }
+
+    #[test]
+    fn a_failed_change_puts_the_first_streams_back() {
+        let dir = crate::py::Scratch::new();
+        let (mixer, pipewire) = over(store(&dir), two_games());
+        pipewire.fail.borrow_mut().push(2);
+        crate::py::block_local(async {
+            mixer.set_volume(&json!(0)).await.unwrap_err();
+        });
+        assert_eq!([pipewire.gain(10), pipewire.gain(11)], [1.0, 0.8]);
+        assert_eq!(mixer.volume.get(), 100);
+        assert!(mixer.error.borrow().is_some());
+    }
+
+    #[test]
+    fn one_stream_that_fails_does_not_keep_the_others_quiet() {
+        let dir = crate::py::Scratch::new();
+        let (mixer, pipewire) = over(store(&dir), two_games());
+        crate::py::block_local(async {
+            mixer.set_volume(&json!(0)).await.unwrap();
+            pipewire.fail.borrow_mut().push(3);
+            mixer.abandon().await;
+            assert_eq!([pipewire.gain(10), pipewire.gain(11)], [0.0, 0.8]);
+            // its record waits for the next start
+            let saved = mixer.store.get("audio_restore");
+            assert_eq!(saved.as_array().unwrap().len(), 1);
+            assert_eq!(saved[0]["id"], json!(10));
+        });
+    }
+
+    #[test]
+    fn nothing_is_lowered_when_the_way_back_cannot_be_saved() {
+        let dir = crate::py::Scratch::new();
+        let (mixer, pipewire) = over(store(&dir), two_games());
+        crate::py::block_local(async {
+            dk::fs::fault::fail_after_bytes(0, dk::fs::fault::ENOSPC);
+            let refused = mixer.set_volume(&json!(0)).await;
+            dk::fs::fault::clear();
+            refused.unwrap_err();
+        });
+        assert_eq!(pipewire.writes.get(), 0);
+    }
+
+    #[test]
+    fn another_programs_volume_is_never_restored_over() {
+        let dir = crate::py::Scratch::new();
+        let (mixer, pipewire) = over(store(&dir), two_games());
+        crate::py::block_local(async {
+            mixer.set_volume(&json!(50)).await.unwrap();
+            // another mixer takes one stream over, and a new program gets the id and the serial of the other
+            pipewire.objects.borrow_mut()[1]["info"]["params"]["Props"][0]["softVolumes"] =
+                json!([0.7, 0.7]);
+            pipewire.objects.borrow_mut()[2] = stream(11, 101, "Another app", 0.3);
+            let writes = pipewire.writes.get();
+            mixer.abandon().await;
+            assert_eq!(pipewire.writes.get(), writes);
+            assert_eq!([pipewire.gain(10), pipewire.gain(11)], [0.7, 0.3]);
+        });
     }
 }

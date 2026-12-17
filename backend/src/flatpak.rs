@@ -1201,4 +1201,53 @@ mod tests {
             Some("2")
         );
     }
+
+    #[test]
+    fn only_a_live_spotify_instance_counts_as_running() {
+        let dir = crate::py::Scratch::new();
+        let (run, proc) = (dir.path().join("run"), dir.path().join("proc"));
+        let instance = |name: &str, app: &str, pid: &str, comm: &str| {
+            let folder = run.join(".flatpak").join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("info"), format!("[Application]\nname={app}\n")).unwrap();
+            std::fs::write(folder.join("pid"), pid).unwrap();
+            std::fs::create_dir_all(proc.join(pid)).unwrap();
+            std::fs::write(proc.join(pid).join("comm"), format!("{comm}\n")).unwrap();
+        };
+        assert_eq!(running_instance(&run, &proc), None);
+        instance("1", "org.mozilla.firefox", "10", "bwrap");
+        instance("2", APP, "20", "bash"); // its pid belongs to another program now
+        std::fs::create_dir_all(run.join(".flatpak/3")).unwrap(); // just starting
+        assert_eq!(running_instance(&run, &proc), None);
+        instance("4", APP, "40", "bwrap");
+        assert_eq!(running_instance(&run, &proc).as_deref(), Some("4"));
+    }
+
+    #[test]
+    fn the_desktop_app_is_linked_only_to_the_device_that_plays_its_track() {
+        let dir = crate::py::Scratch::new();
+        let store = Rc::new(Store::new(&dir.path().join("settings")).unwrap());
+        let player = FlatpakPlayer::new(store.clone());
+        player.audio_running.set(true);
+        *player.props.borrow_mut() = json!({"PlaybackStatus": "Playing", "Position": 30_000_000,
+            "Metadata": {"xesam:url": "https://open.spotify.com/track/0123456789abcdefABCDEF"}});
+        let remote = |track: &str, progress: i64, kind: &str| {
+            json!({"playing": true, "progress": progress, "track": {"uri": format!("spotify:track:{track}")},
+                   "device": {"id": "desk", "name": "Desk", "type": kind, "active": true}})
+        };
+        let ours = "0123456789abcdefABCDEF";
+        for other in [
+            remote("ABCDEF0123456789abcdef", 30_000, "Computer"),
+            remote(ours, 90_000, "Computer"),
+            remote(ours, 30_000, "Smartphone"),
+        ] {
+            player.observe_remote(&other).unwrap();
+            assert_eq!(player.owned_device_id(), Value::Null, "{other}");
+        }
+        player
+            .observe_remote(&remote(ours, 31_000, "Computer"))
+            .unwrap();
+        assert_eq!(player.owned_device_id(), json!("desk"));
+        assert_eq!(store.get("flatpak_device_id"), json!("desk"));
+    }
 }

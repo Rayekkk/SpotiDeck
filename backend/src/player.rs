@@ -1157,8 +1157,18 @@ pub fn runtime_text(path: &Path) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// `player` as it is while Soloist runs, over a client connected to a test server.
+    pub fn runs(player: &Soloist, local: Rc<SoloistClient>) {
+        *player.local.borrow_mut() = Some(local);
+        *player.process.borrow_mut() = Some(Rc::new(Proc {
+            pid: i32::MAX as u32, // no such process: a signal reaches nobody
+            returncode: Cell::new(None),
+            exited: Event::default(),
+        }));
+    }
 
     #[test]
     fn a_start_in_progress_launches_nothing_after_the_unload() {
@@ -1226,5 +1236,25 @@ mod tests {
         assert_eq!(build_date("v12026-11-20"), None);
         assert_eq!(build_date("nothing 12345"), None);
         assert_eq!(crate::sp::iso_date(day(2027, 3, 3)), "2027-03-03");
+    }
+
+    #[test]
+    fn signing_out_forgets_the_key_and_the_players_session() {
+        let dir = crate::py::Scratch::new();
+        let store = Rc::new(Store::new(&dir.path().join("settings")).unwrap());
+        store
+            .update(&[
+                ("soloist_key", json!("key")),
+                ("soloist_paired", json!(true)),
+            ])
+            .unwrap();
+        let home = dir.path().join("p");
+        std::fs::create_dir_all(home.join("session/credentials")).unwrap();
+        std::fs::create_dir_all(home.join("player")).unwrap();
+        let player = Soloist::new(store.clone(), &home);
+        crate::py::block_local(player.forget_session()).unwrap();
+        assert!(!home.join("session").exists() && home.join("player").exists());
+        assert_eq!(store.get("soloist_key"), Value::Null);
+        assert_eq!(player.status()["paired"], json!(false));
     }
 }

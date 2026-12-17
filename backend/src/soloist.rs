@@ -1027,8 +1027,131 @@ pub fn command_messages(command: &str, value: &Value) -> Result<Vec<Message>, Er
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Soloist's local API for a test: signed in, playing at volume 55.
+    pub struct Server {
+        pub port: u16,
+        /// The commands it got (without the status queries).
+        pub commands: RefCell<Vec<Value>>,
+        /// Hang up on a command instead of confirming it.
+        pub hang_up: Cell<bool>,
+        pub connections: Cell<u32>,
+    }
+
+    pub const TRACK: &str = "spotify:track:0123456789abcdefABCDEF";
+
+    fn hello(active: bool) -> Vec<Value> {
+        vec![
+            json!({"type": "auth_state", "logged_in": true, "is_active": active, "device_name": "SpotiDeck"}),
+            json!({"type": "playback_state", "is_active": active, "status": "playing", "volume": 55,
+                   "item": {"uri": TRACK, "entity_type": "track",
+                            "decorations": {"playback": {"duration_ms": 90000}}},
+                   "position": {"position_ms": 20000, "timestamp_ms": now_ms(), "speed": 1}}),
+        ]
+    }
+
+    fn text_frame(value: &Value) -> Vec<u8> {
+        let text = value.to_string();
+        let size = (text.len() as u16).to_be_bytes();
+        [&[0x81, 126, size[0], size[1]], text.as_bytes()].concat()
+    }
+
+    /// Accept one connection and upgrade it; a `salt` spoils the proof that the server knows the client's key.
+    async fn upgraded(
+        listener: &tokio::net::TcpListener,
+        salt: &str,
+    ) -> BufReader<tokio::net::TcpStream> {
+        use sha1::Digest;
+        let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+        let mut request = vec![];
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(stream.read_u8().await.unwrap());
+        }
+        let request = String::from_utf8(request).unwrap();
+        let key = request.split("Sec-WebSocket-Key: ").nth(1).unwrap();
+        let key = key.split("\r\n").next().unwrap();
+        let hash = sha1::Sha1::digest(format!("{key}{WS_GUID}{salt}").as_bytes());
+        let answer = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+Sec-WebSocket-Accept: {}\r\n\r\n",
+            crate::sp::b64std(&hash)
+        );
+        stream.write_all(answer.as_bytes()).await.unwrap();
+        stream
+    }
+
+    impl Server {
+        pub async fn start(active: bool) -> Rc<Self> {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let server = Rc::new(Self {
+                port: listener.local_addr().unwrap().port(),
+                commands: RefCell::new(vec![]),
+                hang_up: Cell::new(false),
+                connections: Cell::new(0),
+            });
+            let this = server.clone();
+            tokio::task::spawn_local(async move {
+                loop {
+                    let stream = upgraded(&listener, "").await;
+                    this.connections.set(this.connections.get() + 1);
+                    let _ = this.talk(stream, active).await;
+                }
+            });
+            server
+        }
+
+        async fn talk(
+            &self,
+            mut stream: BufReader<tokio::net::TcpStream>,
+            active: bool,
+        ) -> std::io::Result<()> {
+            for event in hello(active) {
+                stream.write_all(&text_frame(&event)).await?;
+            }
+            loop {
+                let mut head = [0u8; 6]; // the client's messages are short here, and always masked
+                stream.read_exact(&mut head).await?;
+                assert!(head[0] == 0x81 && (129..254).contains(&head[1]));
+                let mut body = vec![0u8; usize::from(head[1] & 127)];
+                stream.read_exact(&mut body).await?;
+                for (i, byte) in body.iter_mut().enumerate() {
+                    *byte ^= head[2 + i % 4];
+                }
+                let message: Value = serde_json::from_slice(&body).unwrap();
+                let command = message["command"].clone();
+                if command.as_str().unwrap().starts_with("get_") {
+                    continue;
+                }
+                self.commands.borrow_mut().push(message);
+                if self.hang_up.get() {
+                    return Ok(());
+                }
+                let result = json!({"type": "command_result", "command": command});
+                stream.write_all(&text_frame(&result)).await?;
+            }
+        }
+    }
+
+    /// Connected to `server`, with its first state read.
+    pub async fn client(server: &Server) -> Rc<SoloistClient> {
+        let port = server.port;
+        let client = SoloistClient::new(Box::new(move || Some(port)), Box::new(|| true));
+        client.start();
+        ready(&client).await;
+        client
+    }
+
+    async fn ready(client: &SoloistClient) {
+        for _ in 0..500 {
+            if client.snapshot().is_some() {
+                return;
+            }
+            tokio::time::sleep(secs(0.01)).await;
+        }
+        panic!("no state from the local player");
+    }
 
     #[test]
     fn commands_are_checked_before_sending() {
@@ -1068,5 +1191,100 @@ mod tests {
             compact_ascii(&json!({"a": [1, "ć"]})),
             r#"{"a":[1,"\u0107"]}"#
         );
+    }
+
+    #[test]
+    fn a_confirmed_command_does_not_invent_a_state() {
+        crate::py::block_local(async {
+            let server = Server::start(true).await;
+            let client = client(&server).await;
+            let paused = client.request("pause", Map::new(), false, None).await;
+            paused.unwrap();
+            assert_eq!(client.snapshot().unwrap()["status"], json!("playing"));
+            client.event(&json!({"type": "playback_changed", "status": "paused"}));
+            let state = client.snapshot().unwrap();
+            assert_eq!(state["status"], json!("paused"));
+            assert!(state["position"]["position_ms"].as_i64().unwrap() >= 20000);
+            client.event(&json!({"type": "auth_state", "logged_in": false}));
+            assert!(client.snapshot().is_none());
+            client.close().await;
+        });
+    }
+
+    #[test]
+    fn an_unconfirmed_command_is_reported_and_never_sent_again() {
+        crate::py::block_local(async {
+            let server = Server::start(true).await;
+            let client = client(&server).await;
+            server.hang_up.set(true);
+            let e = client.request("skip_next", Map::new(), false, None).await;
+            assert_eq!(crate::sp::code(&e.unwrap_err()), "local_uncertain");
+            server.hang_up.set(false);
+            while server.connections.get() < 2 {
+                tokio::time::sleep(secs(0.01)).await;
+            }
+            ready(&client).await;
+            assert_eq!(server.commands.borrow().len(), 1);
+            client.close().await;
+        });
+    }
+
+    #[test]
+    fn a_player_that_is_not_the_active_device_gets_no_command() {
+        crate::py::block_local(async {
+            let server = Server::start(false).await;
+            let client = client(&server).await;
+            let e = client.request("pause", Map::new(), false, None).await;
+            assert_eq!(crate::sp::code(&e.unwrap_err()), "local_unavailable");
+            assert!(server.commands.borrow().is_empty());
+            client.close().await;
+        });
+    }
+
+    /// What the client reads from these bytes, sent after a good upgrade.
+    fn received(bytes: &[u8]) -> Option<Value> {
+        crate::py::block_local(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let serve = async {
+                let mut stream = upgraded(&listener, "").await;
+                stream.write_all(bytes).await.unwrap();
+                stream
+            };
+            let (_stream, connected) = tokio::join!(serve, LocalSocket::connect(port));
+            let (socket, mut reader) = connected.ok().unwrap();
+            let read = tokio::time::timeout(secs(2.0), socket.receive(&mut reader));
+            read.await.expect("still waits for more").ok()
+        })
+    }
+
+    #[test]
+    fn frames_are_read_whole_or_refused() {
+        let in_two = [b"\x01\x05{\"a\":".as_slice(), b"\x89\x01p", b"\x80\x021}"].concat();
+        assert_eq!(received(&in_two), Some(json!({"a": 1}))); // with a ping in between
+        for bad in [
+            b"\x81\x80\0\0\0\0".as_slice(), // masked by the server
+            b"\xc1\x02{}",                  // a reserved bit
+            b"\x82\x02{}",                  // binary
+            b"\x80\x02{}",                  // the end of a message that never began
+            b"\x81\x7f\0\0\0\0\x7f\0\0\0",  // 2 GB: refused before its body
+            b"\x81\x7f\xff\xff\xff\xff\xff\xff\xff\xff",
+            b"\x81\x02[]",       // not an object
+            b"\x81\x02\xff\xfe", // not UTF-8
+            b"\x88\x00",         // closed
+        ] {
+            assert_eq!(received(bad), None, "{bad:x?}");
+        }
+    }
+
+    #[test]
+    fn a_server_that_does_not_know_the_key_is_refused() {
+        crate::py::block_local(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (_stream, connected) =
+                tokio::join!(upgraded(&listener, "x"), LocalSocket::connect(port));
+            assert!(connected.is_err());
+        });
     }
 }

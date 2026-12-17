@@ -545,4 +545,108 @@ mod tests {
             paste.abandon();
         });
     }
+
+    type Saved = Rc<RefCell<Vec<(Option<String>, Option<String>)>>>;
+
+    /// An open page on this computer only, and what it saved ("refused" is refused, as a wrong Client ID is).
+    fn open_page() -> (Rc<PhonePaste>, Saved) {
+        let saved = Saved::default();
+        let log = saved.clone();
+        let paste = PhonePaste::new(Rc::new(move |id, key| {
+            let log = log.clone();
+            Box::pin(async move {
+                if id.as_deref() == Some("refused") {
+                    return Err(sp("Refused.", "setup"));
+                }
+                log.borrow_mut().push((id, key));
+                Ok(())
+            })
+        }));
+        *paste.session.borrow_mut() = Some(Rc::new(Session {
+            host: "here".into(),
+            path: "/secret".into(),
+            pad: (1..=PAD_BYTES as u8).collect(),
+            used: Cell::new(0),
+            attempts: Cell::new(0),
+            deadline: mono() + 60.0,
+            expires_at: 0,
+        }));
+        (paste, saved)
+    }
+
+    /// The whole answer to one request.
+    async fn ask(paste: &PhonePaste, request: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut phone = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        phone.write_all(request.as_bytes()).await.unwrap();
+        paste.handle(listener.accept().await.unwrap().0).await;
+        let mut answer = String::new();
+        phone.read_to_string(&mut answer).await.unwrap();
+        answer
+    }
+
+    /// What the page sends: the values sealed with the pad from `offset`.
+    fn sealed(offset: usize, id: &str, key: &str) -> String {
+        let mut pad = (1..=PAD_BYTES as u8).skip(offset);
+        let mut seal = |text: &str| -> String {
+            let bytes: Vec<u8> = text.bytes().map(|b| b ^ pad.next().unwrap()).collect();
+            crate::sp::b64url(&bytes)
+        };
+        let body = json!({"offset": offset, "clientId": seal(id), "key": seal(key)}).to_string();
+        let length = body.len();
+        format!("POST /secret HTTP/1.1\r\nHost: here\r\nContent-Length: {length}\r\n\r\n{body}")
+    }
+
+    #[test]
+    fn a_paste_is_saved_once_and_closes_the_page() {
+        crate::py::block_local(async {
+            let (paste, saved) = open_page();
+            let refused = ask(&paste, &sealed(0, "refused", "")).await;
+            assert!(refused.starts_with("HTTP/1.1 400") && refused.contains("Refused."));
+            // what crossed the network is spent: the same bytes of the pad are not taken again
+            let again = ask(&paste, &sealed(0, "my-id", "my-key")).await;
+            assert!(again.starts_with("HTTP/1.1 409"), "{again}");
+            let next = sealed("refused".len(), "my-id", "my-key");
+            assert!(ask(&paste, &next).await.starts_with("HTTP/1.1 200"));
+            assert!(ask(&paste, &next).await.starts_with("HTTP/1.1 404"));
+            let values = (Some("my-id".into()), Some("my-key".into()));
+            assert_eq!(*saved.borrow(), [values]);
+        });
+    }
+
+    #[test]
+    fn the_page_answers_only_its_own_address_and_a_few_tries() {
+        crate::py::block_local(async {
+            let (paste, saved) = open_page();
+            let good = sealed(0, "my-id", "");
+            for (request, status) in [
+                ("GET /secret HTTP/1.1\r\nHost: here\r\n\r\n".into(), 200),
+                ("GET / HTTP/1.1\r\nHost: here\r\n\r\n".into(), 404),
+                (good.replace("/secret", "/secreT"), 404),
+                (good.replace("Host: here", "Host: evil.example"), 404),
+                (good.replace("Host: here\r\n", ""), 404),
+                (good.replace("POST", "PUT"), 405),
+                (
+                    good.replace("Content-Length: ", "Content-Length: 9999"),
+                    413,
+                ),
+                (good.replace("Content-Length", "X-Length"), 413),
+                ("hello\r\n\r\n".into(), 400),
+            ] {
+                let answer = ask(&paste, &request).await;
+                let expected = format!("HTTP/1.1 {status}");
+                assert!(answer.starts_with(&expected), "{request} {answer}");
+            }
+            assert_eq!(paste.session.borrow().as_ref().unwrap().attempts.get(), 0);
+            let junk = "POST /secret HTTP/1.1\r\nHost: here\r\nContent-Length: 2\r\n\r\n{}";
+            for _ in 0..ATTEMPTS {
+                assert!(ask(&paste, junk).await.starts_with("HTTP/1.1 400"));
+            }
+            assert!(ask(&paste, &good).await.starts_with("HTTP/1.1 429"));
+            assert!(ask(&paste, &good).await.starts_with("HTTP/1.1 404"));
+            assert!(saved.borrow().is_empty());
+        });
+    }
 }
