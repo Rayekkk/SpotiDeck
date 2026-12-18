@@ -1,0 +1,7 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema-jsonc.json",
+  "ignoreDependencies": [
+    "react", // comes with @decky/ui
+    "@rollup/plugin-commonjs" // deliberate: DeckyKit-RS's rollup config loads it when installed; qrcode is CommonJS
+  ]
+}
