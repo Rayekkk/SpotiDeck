@@ -17,7 +17,7 @@ const retryMilliseconds = (seconds: unknown) =>
   typeof seconds === 'number' && Number.isFinite(seconds) ? Math.max(0, seconds * 1000) : 0;
 
 /** `next` with every part equal to `old` replaced by old's object: unchanged data keeps its identity. */
-export function reuse<T>(old: T, next: T): T {
+function reuse<T>(old: T, next: T): T {
   if (Object.is(old, next) || !old || !next || typeof old !== 'object' || typeof next !== 'object') return next;
   if (Array.isArray(old) !== Array.isArray(next)) return next;
   const before = old as Record<string, unknown>;

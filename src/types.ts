@@ -15,13 +15,13 @@ export interface Media {
 }
 /** restricted: Spotify does not list this playlist's items (not the user's own or a collaboration); it still plays. */
 export interface Page { items: Media[]; next: PageOffset | null; total: number | null; snapshotId?: string; editable?: boolean; contextUri?: string; restricted?: boolean }
-export interface SleepTimer { active: boolean; endsAt: number | null; remaining: number; error: string | null }
+interface SleepTimer { active: boolean; endsAt: number | null; remaining: number; error: string | null }
 export interface PlaylistMutation { name?: string; description?: string; public?: boolean; id?: string; uris?: string[]; uri?: string; position?: number; insertBefore?: number; snapshotId?: string }
 export interface Connection { url: string; redirect: string; expiresAt?: number }
 /** The phone page for the Client ID and the player key: its address (with the one-time pad after #) is the QR code. */
 export interface PasteSession { url: string; expiresAt: number }
 export interface Device { id: string; name: string; type: string; active: boolean; restricted: boolean; volume: number | null; supportsVolume: boolean }
-export interface DeviceSelection { device: Device; pending: boolean; error: string | null; waitingForTrack?: boolean }
+interface DeviceSelection { device: Device; pending: boolean; error: string | null; waitingForTrack?: boolean }
 export interface Playback {
   track: Media | null; playing: boolean; progress: number; shuffle: boolean;
   repeat: 'off' | 'context' | 'track'; device: Device | null;
