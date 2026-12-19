@@ -129,3 +129,269 @@ pub async fn retire_orphan(
         Ok(())
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::io::{BufRead, BufReader, Read};
+    use std::path::PathBuf;
+    use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+    use super::*;
+    use crate::testing::{Scratch, block_local};
+
+    /// Says its PID once it runs, then waits until the test lets go of its input, also when the test fails.
+    const WAIT: &str = "echo $$; read x; exit 0";
+
+    /// A program this test started: itself, or the one its starter left behind.
+    struct Program {
+        pid: u32,
+        child: Child,
+        input: Option<ChildStdin>,
+        output: BufReader<ChildStdout>,
+    }
+
+    impl Program {
+        fn start(command: &mut Command) -> Self {
+            let mut child = command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let input = child.stdin.take();
+            let mut output = BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            output.read_line(&mut line).unwrap();
+            let pid = line.trim().parse().expect("the program did not start");
+            Self {
+                pid,
+                child,
+                input,
+                output,
+            }
+        }
+
+        /// Started by a process that has already ended.
+        fn left_over(binary: &Path, args: &[String]) -> Self {
+            let mut starter = Command::new("sh");
+            starter.args(["-c", "exec 3<&0; \"$@\" <&3 3<&- &", "sh"]);
+            let mut program = Self::start(starter.arg(binary).args(args));
+            assert!(program.child.wait().unwrap().success());
+            program
+        }
+
+        fn parent(&self) -> u32 {
+            let status = std::fs::read_to_string(format!("/proc/{}/status", self.pid)).unwrap();
+            let parent = status.lines().find_map(|l| l.strip_prefix("PPid:"));
+            parent.unwrap().trim().parse().unwrap()
+        }
+
+        fn runs(&self) -> bool {
+            Path::new(&format!("/proc/{}", self.pid)).exists()
+        }
+
+        /// Lets it end; true when it did so by itself, so no signal reached it.
+        fn ended_by_itself(mut self) -> bool {
+            drop(self.input.take());
+            self.child.wait().unwrap().success()
+        }
+    }
+
+    impl Drop for Program {
+        fn drop(&mut self) {
+            drop(self.input.take());
+            let _ = self.output.read_to_end(&mut vec![]); // until it has ended
+            let _ = self.child.wait();
+        }
+    }
+
+    /// A shell under another name. `cp` writes it: a file this process writes could still be open in a program that
+    /// another test starts at that moment, and then it does not run ("Text file busy").
+    fn shell(dir: &Scratch, name: &str) -> PathBuf {
+        let path = dir.path().join(name);
+        let copied = Command::new("cp").arg("/bin/sh").arg(&path).status();
+        assert!(copied.unwrap().success());
+        path
+    }
+
+    fn args(script: &str, flags: &[&str]) -> Vec<String> {
+        let all = ["-c", script].into_iter().chain(flags.iter().copied());
+        all.map(str::to_owned).collect()
+    }
+
+    /// The flags SpotiDeck starts Soloist with.
+    fn own(session: &str) -> [&str; 6] {
+        [
+            "--data-dir",
+            session,
+            "--device-name",
+            "SpotiDeck",
+            "--ws",
+            "127.0.0.1:0",
+        ]
+    }
+
+    fn retire(binary: &Path, session: &str, pid_text: Option<&str>) -> Result<(), String> {
+        let limit = std::time::Duration::from_secs(30);
+        block_local(async {
+            tokio::time::timeout(limit, retire_orphan(binary, Path::new(session), pid_text))
+                .await
+                .expect("it never stopped waiting")
+        })
+        .map_err(|e| e.message().to_owned())
+    }
+
+    const STILL_OWNED: &str =
+        "Another SpotiDeck backend still owns the local player. Retry after it closes.";
+
+    #[test]
+    fn a_player_with_a_running_backend_is_refused_and_left_alone() {
+        let dir = Scratch::new();
+        let binary = shell(&dir, "soloist");
+        let start = || Program::start(Command::new(&binary).args(args(WAIT, &own("/session"))));
+        let refused = Err(STILL_OWNED.to_owned());
+
+        let player = start();
+        let pid = player.pid.to_string();
+        assert_eq!(retire(&binary, "/session", Some(&pid)), refused);
+        // an update replaces the file under a running player
+        std::fs::remove_file(&binary).unwrap();
+        assert_eq!(retire(&binary, "/session", Some(&pid)), refused);
+        assert!(player.ended_by_itself());
+    }
+
+    #[test]
+    fn a_process_that_is_not_this_sessions_player_is_left_alone() {
+        let dir = Scratch::new();
+        let binary = shell(&dir, "soloist");
+        let other = shell(&dir, "other");
+        let own = own("/session");
+        let with = |at: usize, value| {
+            let mut flags = own;
+            flags[at] = value;
+            flags.to_vec()
+        };
+        let mut cases = vec![(&other, own.to_vec())];
+        for at in [0, 2, 4] {
+            cases.push((&binary, with(at + 1, "else"))); // another value
+            cases.push((&binary, with(at, "--else"))); // no such flag
+            let mut twice = own.to_vec();
+            twice.extend([own[at], "else"]);
+            cases.push((&binary, twice));
+            let mut last = own.to_vec();
+            last.drain(at..at + 2);
+            last.push(own[at]); // the flag at the end, without its value
+            cases.push((&binary, last));
+        }
+        for (program, flags) in cases {
+            let process = Program::start(Command::new(program).args(args(WAIT, &flags)));
+            let done = retire(&binary, "/session", Some(&process.pid.to_string()));
+            assert_eq!(done, Ok(()), "{program:?} {flags:?}");
+            assert!(process.ended_by_itself(), "{program:?} {flags:?}");
+        }
+    }
+
+    #[test]
+    fn a_pid_file_without_a_usable_pid_changes_nothing() {
+        let dir = Scratch::new();
+        let binary = shell(&dir, "soloist");
+        let player = Program::start(Command::new(&binary).args(args(WAIT, &own("/session"))));
+        let pid = player.pid;
+        let texts = [
+            String::new(),
+            "0".into(),
+            "1".into(),
+            i32::MAX.to_string(), // above every PID Linux gives
+            "99999999999".into(),
+            format!("+{pid}"),
+            format!("-{pid}"),
+            format!("{pid} "),
+            format!("{pid}x"),
+        ];
+        for text in texts {
+            assert_eq!(retire(&binary, "/session", Some(&text)), Ok(()), "{text:?}");
+        }
+        assert_eq!(retire(&binary, "/session", None), Ok(()));
+        assert!(player.ended_by_itself());
+    }
+
+    #[test]
+    fn a_process_that_cannot_be_checked_is_refused_and_left_alone() {
+        if nix::unistd::geteuid().is_root() {
+            return; // root can read every process
+        }
+        let dir = Scratch::new();
+        let binary = shell(&dir, "soloist");
+        // Linux hides the details of a program its user may run but not read
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o111);
+        std::fs::set_permissions(&binary, mode).unwrap();
+        let player = Program::start(Command::new(&binary).args(args(WAIT, &own("/session"))));
+        assert_eq!(
+            retire(&binary, "/session", Some(&player.pid.to_string())),
+            Err("Cannot verify the previous local player safely. Restart Decky and retry.".into())
+        );
+        assert!(player.ended_by_itself());
+    }
+
+    #[test]
+    fn a_left_over_player_is_closed() {
+        const CHILD: &str = "SPOTIDECK_TEST_PID_NAMESPACE";
+        let dir = Scratch::new();
+        let binary = shell(&dir, "soloist");
+        let left_over = |script: &str| Program::left_over(&binary, &args(script, &own("/session")));
+
+        let adopted = left_over(WAIT).parent();
+        if adopted != 1 {
+            // WSL, for one, gives them to a process of its own: the test runs again where PID 1 gets them
+            assert!(
+                std::env::var_os(CHILD).is_none(),
+                "left-over processes go to PID {adopted}, not to PID 1, also in a PID namespace"
+            );
+            let mut again = Command::new("unshare");
+            again
+                .args(["-Urpf", "--kill-child", "--mount-proc", "sh", "-c"])
+                .args(["\"$@\"; exit $?", "sh"]) // this sh is PID 1 and cleans up what it gets
+                .arg(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .env("TMPDIR", dir.path()); // PIDs repeat in there, and Scratch names its folders by them
+            crate::testing::run_alone(again, "owner::tests::a_left_over_player_is_closed");
+            return;
+        }
+
+        // one that needs a moment to close gets it
+        let closed = dir.path().join("closed");
+        let script = format!(
+            "trap 'sleep 0.2; echo > \"{}\"; exit' TERM; {WAIT}",
+            closed.display()
+        );
+        let player = left_over(&script);
+        let pid = player.pid.to_string();
+        assert_eq!(retire(&binary, "/session", Some(&pid)), Ok(()));
+        assert!(!player.runs());
+        assert!(closed.exists(), "killed before it could close");
+
+        // one that ignores the request is killed
+        let player = left_over(&format!("trap '' TERM; {WAIT}"));
+        let pid = player.pid.to_string();
+        assert_eq!(retire(&binary, "/session", Some(&pid)), Ok(()));
+        assert!(!player.runs());
+    }
+
+    #[test]
+    #[ignore = "needs root"]
+    fn owners_as_root_a_player_another_user_started_is_left_alone() {
+        let user = std::env::var("UNPRIVILEGED_UID").unwrap();
+        let dir = Scratch::new();
+        let binary = shell(&dir, "soloist");
+        for (real, expected) in [("0", Err(STILL_OWNED.to_owned())), (user.as_str(), Ok(()))] {
+            let mut command = Command::new("setpriv");
+            command.args(["--ruid", real]).arg(&binary).arg("-p"); // -p: the shell keeps both users
+            let player = Program::start(command.args(args(WAIT, &own("/session"))));
+            let status = std::fs::read_to_string(format!("/proc/{}/status", player.pid)).unwrap();
+            assert!(status.contains(&format!("\nUid:\t{real}\t0\t")), "{status}");
+            let done = retire(&binary, "/session", Some(&player.pid.to_string()));
+            assert_eq!(done, expected, "real user {real}");
+            assert!(player.ended_by_itself());
+        }
+    }
+}

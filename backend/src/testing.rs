@@ -13,6 +13,19 @@ pub fn block_local<F: std::future::Future>(future: F) -> F::Output {
         .block_on(tokio::task::LocalSet::new().run_until(future))
 }
 
+/// Run one test again in a process that has only this test (`command` ends with this test program), and give its output.
+pub fn run_alone(mut command: std::process::Command, name: &str) -> String {
+    let done = command
+        .args(["--exact", name, "--nocapture"])
+        .output()
+        .unwrap();
+    let text = [done.stdout, done.stderr].concat();
+    let text = String::from_utf8_lossy(&text).into_owned();
+    assert!(done.status.success(), "{text}");
+    assert!(text.contains("1 passed"), "{text}");
+    text
+}
+
 /// A folder of its own for one test, removed afterwards.
 pub struct Scratch(std::path::PathBuf);
 
