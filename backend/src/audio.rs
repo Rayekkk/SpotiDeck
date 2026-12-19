@@ -84,7 +84,7 @@ pub fn same(left: &[f64], right: &[f64]) -> bool {
         && left
             .iter()
             .zip(right)
-            .all(|(a, b)| crate::py::isclose(*a, *b, 0.0001, 0.00001))
+            .all(|(a, b)| dk::py::isclose(*a, *b, 0.0001, 0.00001))
 }
 
 fn floats(values: &[f64]) -> Value {
@@ -93,8 +93,8 @@ fn floats(values: &[f64]) -> Value {
 
 fn text_of(source: &Map<String, Value>, key: &str) -> String {
     let value = source.get(key).unwrap_or(&Value::Null);
-    match crate::py::truthy(value) {
-        true => crate::py::str_of(value),
+    match dk::py::truthy(value) {
+        true => dk::py::str_of_marked(value),
         false => String::new(),
     }
 }
@@ -116,8 +116,8 @@ fn is_spotify(
         let binary = text_of(source, "application.process.binary").replace('\\', "/");
         let binary = binary.rsplit('/').next().unwrap_or("").to_lowercase();
         let app_id = text_of(source, "application.id").to_lowercase();
-        let name = crate::py::strip(&text_of(source, "application.name")).to_lowercase();
-        let node = crate::py::strip(&text_of(source, "node.name")).to_lowercase();
+        let name = dk::py::strip(&text_of(source, "application.name")).to_lowercase();
+        let node = dk::py::strip(&text_of(source, "node.name")).to_lowercase();
         if ["soloist", "spotify", "spotify.exe"].contains(&binary.as_str())
             || ["com.spotify.client", "com.spotify"].contains(&app_id.as_str())
         {
@@ -205,7 +205,7 @@ pub fn parse_snapshot(objects: &Value, owned_pid: Option<u64>) -> Result<(u64, N
             Some("PipeWire:Interface:Client") => {
                 let id = get(item, "id").clone();
                 let props = props_of(&info);
-                match clients.iter_mut().find(|(k, _)| crate::py::eq(k, &id)) {
+                match clients.iter_mut().find(|(k, _)| dk::py::eq(k, &id)) {
                     Some(entry) => entry.1 = props,
                     None => clients.push((id, props)),
                 }
@@ -230,9 +230,9 @@ pub fn parse_snapshot(objects: &Value, owned_pid: Option<u64>) -> Result<(u64, N
         // echo-cancel) carries Spotify too: infrastructure, not an app.
         let loopback = matches!(props.get("alsa.loopback"), Some(v) if *v == json!(true) || *v == json!("true"));
         if loopback
-            || crate::py::truthy(props.get("node.link-group").unwrap_or(&Value::Null))
+            || dk::py::truthy(props.get("node.link-group").unwrap_or(&Value::Null))
             || text_of(&props, "node.name").starts_with("alsa_loopback_stream.")
-                && crate::py::truthy(props.get("node.name").unwrap_or(&Value::Null))
+                && dk::py::truthy(props.get("node.name").unwrap_or(&Value::Null))
         {
             continue;
         }
@@ -281,24 +281,21 @@ pub fn parse_snapshot(objects: &Value, owned_pid: Option<u64>) -> Result<(u64, N
         .iter()
         .map(|k| {
             let own = props.get(*k).unwrap_or(&Value::Null);
-            let value = if crate::py::truthy(own) {
+            let value = if dk::py::truthy(own) {
                 own
             } else {
                 client.get(*k).unwrap_or(&Value::Null)
             };
-            let text = match crate::py::truthy(value) {
-                true => crate::py::str_of(value),
+            let text = match dk::py::truthy(value) {
+                true => dk::py::str_of_marked(value),
                 false => String::new(),
             };
-            Value::String(crate::py::head(&text, 256).to_owned())
+            Value::String(dk::py::head(&text, 256).to_owned())
         })
         .collect();
         identity.push(json!(channel.len()));
         identity.push(values.get("channelMap").cloned().unwrap_or(json!([])));
-        use sha2::Digest;
-        let fingerprint = dk::fs::hex(&sha2::Sha256::digest(
-            dumps_sorted(&Value::Array(identity)).as_bytes(),
-        ));
+        let fingerprint = dk::fs::sha256(dumps_sorted(&Value::Array(identity)).as_bytes());
         let node = Node {
             id,
             cookie,
@@ -306,8 +303,8 @@ pub fn parse_snapshot(objects: &Value, owned_pid: Option<u64>) -> Result<(u64, N
             fingerprint,
             volumes: channel,
             soft,
-            mute: crate::py::truthy(get(&values, "mute")),
-            soft_mute: crate::py::truthy(get(&values, "softMute")),
+            mute: dk::py::truthy(get(&values, "mute")),
+            soft_mute: dk::py::truthy(get(&values, "softMute")),
         };
         match nodes.iter_mut().find(|(k, _)| *k == node.key()) {
             Some(entry) => entry.1 = node,
@@ -395,12 +392,12 @@ impl GraphMonitor {
         }
         let mut updated = false;
         loop {
-            let rest = text.trim_start_matches(crate::py::is_space).to_owned();
+            let rest = text.trim_start_matches(dk::py::is_space).to_owned();
             if rest.is_empty() {
                 text.clear();
                 break;
             }
-            let (objects, end) = match crate::pyjson::raw_decode(&rest) {
+            let (objects, end) = match dk::py::json::raw_decode(&rest) {
                 Ok(found) => found,
                 Err(_) => {
                     *text = rest; // incomplete: wait for the rest
@@ -1298,7 +1295,7 @@ pub(crate) mod tests {
         mixer
     }
 
-    fn store(dir: &crate::py::Scratch) -> Rc<Store> {
+    fn store(dir: &crate::testing::Scratch) -> Rc<Store> {
         Rc::new(Store::new(&dir.path().join("settings")).unwrap())
     }
 
@@ -1361,16 +1358,16 @@ pub(crate) mod tests {
         }
     }
 
-    fn mixer(dir: &crate::py::Scratch) -> Rc<AudioMixer> {
+    fn mixer(dir: &crate::testing::Scratch) -> Rc<AudioMixer> {
         let store = Rc::new(Store::new(&dir.path().join("settings")).unwrap());
         AudioMixer::new(store, Box::new(|| None))
     }
 
     #[test]
     fn the_unload_restore_waits_for_an_apply_in_progress() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let mixer = mixer(&dir);
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             let held = mixer.lock.lock().await;
             let restore = tokio::task::spawn_local({
                 let mixer = mixer.clone();
@@ -1388,10 +1385,10 @@ pub(crate) mod tests {
 
     #[test]
     fn a_volume_waiting_for_the_lock_is_refused_after_the_unload() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let mut mixer = mixer(&dir);
         Rc::get_mut(&mut mixer).unwrap().supported = true;
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             let held = mixer.lock.lock().await;
             let change = tokio::task::spawn_local({
                 let mixer = mixer.clone();
@@ -1407,7 +1404,7 @@ pub(crate) mod tests {
 
     #[test]
     fn an_apply_in_progress_writes_nothing_after_the_unload() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let mixer = mixer(&dir);
         let objects = json!([
             {"type": "PipeWire:Interface:Core", "id": 0, "info": {"cookie": 42}},
@@ -1421,7 +1418,8 @@ pub(crate) mod tests {
         let node = &nodes[0].1;
         mixer.closed.set(true);
         // no pw-cli is reached (none exists here, so a call would fail)
-        let written = crate::py::block_local(mixer.write(node, &node.soft, &[0.5, 0.5], false));
+        let written =
+            crate::testing::block_local(mixer.write(node, &node.soft, &[0.5, 0.5], false));
         assert_eq!(written.unwrap(), Some(false));
     }
 
@@ -1449,12 +1447,12 @@ pub(crate) mod tests {
 
     #[test]
     fn other_apps_are_lowered_and_get_their_own_volume_back() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let mut streams = two_games();
         streams.push(stream(12, 102, "Spotify", 1.0));
         let (mixer, pipewire) = over(store(&dir), streams);
         let gains = || [10, 11, 12].map(|id| pipewire.gain(id));
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             mixer.set_volume(&json!(50)).await.unwrap();
             assert_eq!(gains(), [0.5, 0.4, 1.0]);
             mixer.set_volume(&json!(100)).await.unwrap();
@@ -1468,9 +1466,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_killed_plugin_restores_the_volumes_at_its_next_start() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let (killed, pipewire) = over(store(&dir), two_games());
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             killed.set_volume(&json!(0)).await.unwrap();
             let next = store(&dir);
             // as the start in Balance mode does
@@ -1484,10 +1482,10 @@ pub(crate) mod tests {
 
     #[test]
     fn a_failed_change_puts_the_first_streams_back() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let (mixer, pipewire) = over(store(&dir), two_games());
         pipewire.fail.borrow_mut().push(2);
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             mixer.set_volume(&json!(0)).await.unwrap_err();
         });
         assert_eq!([pipewire.gain(10), pipewire.gain(11)], [1.0, 0.8]);
@@ -1497,9 +1495,9 @@ pub(crate) mod tests {
 
     #[test]
     fn one_stream_that_fails_does_not_keep_the_others_quiet() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let (mixer, pipewire) = over(store(&dir), two_games());
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             mixer.set_volume(&json!(0)).await.unwrap();
             pipewire.fail.borrow_mut().push(3);
             mixer.abandon().await;
@@ -1513,9 +1511,9 @@ pub(crate) mod tests {
 
     #[test]
     fn nothing_is_lowered_when_the_way_back_cannot_be_saved() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let (mixer, pipewire) = over(store(&dir), two_games());
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             dk::fs::fault::fail_after_bytes(0, dk::fs::fault::ENOSPC);
             let refused = mixer.set_volume(&json!(0)).await;
             dk::fs::fault::clear();
@@ -1526,9 +1524,9 @@ pub(crate) mod tests {
 
     #[test]
     fn another_programs_volume_is_never_restored_over() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let (mixer, pipewire) = over(store(&dir), two_games());
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             mixer.set_volume(&json!(50)).await.unwrap();
             // another mixer takes one stream over, and a new program gets the id and the serial of the other
             pipewire.objects.borrow_mut()[1]["info"]["params"]["Props"][0]["softVolumes"] =
@@ -1666,7 +1664,7 @@ pub(crate) mod tests {
         fn only_plain_numbers_in_range_are_integers(any in any_json(), text in "[-+0-9 .]{0,21}", max in any::<u64>()) {
             for value in [any, json!(text)] {
                 if let Some(n) = integer(&value, max) {
-                    prop_assert!(n <= max && crate::py::str_of(&value) == n.to_string());
+                    prop_assert!(n <= max && dk::py::str_of_marked(&value) == n.to_string());
                 }
             }
             prop_assert_eq!(integer(&json!(max), max), Some(max));

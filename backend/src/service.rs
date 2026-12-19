@@ -11,6 +11,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use dk::Error;
+use dk::py::truthy;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -18,7 +19,6 @@ use tokio::task::JoinHandle;
 use crate::audio::AudioMixer;
 use crate::media::{device, local_media, media1, or, playback, uri_value};
 use crate::paste::PhonePaste;
-use crate::py::truthy;
 use crate::router::{Kind, Player};
 use crate::soloist::Event;
 use crate::sp::{code, get, int, is_sp, mono, now_ms, real, retry_after, sp, spe, trunc};
@@ -620,7 +620,7 @@ impl Service {
         let latest = self.cache_get("playback");
         if !remember
             || latest.is_some_and(|(_, l)| {
-                !crate::py::eq(field(field(&l, "device"), "id"), field(&active, "id"))
+                !dk::py::eq(field(field(&l, "device"), "id"), field(&active, "id"))
             })
         {
             return Ok(());
@@ -750,7 +750,7 @@ impl Service {
         let transfer = self.balance_transfer.borrow().clone();
         if let Some((epoch, id, _)) = transfer
             && epoch == self.spotify.epoch()
-            && crate::py::eq(&id, field(&active, "id"))
+            && dk::py::eq(&id, field(&active, "id"))
         {
             *self.balance_transfer.borrow_mut() = None;
         }
@@ -775,7 +775,7 @@ impl Service {
             && epoch == self.spotify.epoch()
             && mono() < until
         {
-            if !truthy(&active) || !crate::py::eq(field(&active, "id"), &id) {
+            if !truthy(&active) || !dk::py::eq(field(&active, "id"), &id) {
                 return Ok(state.clone()); // Spotify can briefly report the device we just left
             }
             *self.balance_transfer.borrow_mut() = None;
@@ -965,11 +965,11 @@ impl Service {
         }
         let accepted = &pending.state;
         if truthy(state) && generation == pending.generation {
-            let same_device = crate::py::eq(
+            let same_device = dk::py::eq(
                 field(field(state, "device"), "id"),
                 field(field(accepted, "device"), "id"),
             );
-            let same_track = crate::py::eq(
+            let same_track = dk::py::eq(
                 field(field(state, "track"), "uri"),
                 field(field(accepted, "track"), "uri"),
             );
@@ -983,7 +983,7 @@ impl Service {
             let timestamp = field(state, "sourceTimestamp");
             let fresh = timestamp.is_number()
                 && real(timestamp).is_some_and(|t| t >= pending.started_at as f64);
-            if crate::py::eq(field(state, "playing"), field(accepted, "playing")) && fresh {
+            if dk::py::eq(field(state, "playing"), field(accepted, "playing")) && fresh {
                 *self.accepted_playback.borrow_mut() = None;
                 return state.clone();
             }
@@ -1069,7 +1069,7 @@ impl Service {
         let active = field(state, "device");
         if !self.selection_current(selection)
             || !truthy(field(active, "active"))
-            || !crate::py::eq(field(active, "id"), &selection.device["id"])
+            || !dk::py::eq(field(active, "id"), &selection.device["id"])
         {
             return false;
         }
@@ -1149,7 +1149,7 @@ impl Service {
         let devices = self.devices().await?;
         let selected = devices
             .iter()
-            .find(|d| crate::py::eq(&d["id"], value))
+            .find(|d| dk::py::eq(&d["id"], value))
             .cloned();
         let Some(selected) = selected.filter(|s| !truthy(&s["restricted"])) else {
             return Err(spe("That device is unavailable. Refresh the device list."));
@@ -1170,7 +1170,7 @@ impl Service {
         self.cancel_device_selection().await;
         let epoch = self.spotify.epoch();
         let owned = self.player.owned_device_id();
-        let local = crate::py::eq(value, &owned) || value == self.local_device();
+        let local = dk::py::eq(value, &owned) || value == self.local_device();
         if local {
             let weak = Rc::downgrade(self);
             let allowed = move || {
@@ -1260,9 +1260,9 @@ impl Service {
         let matches = !id.is_null()
             && id != self.local_device()
             && field(active, "active") == &json!(true)
-            && crate::py::eq(field(active, "name"), field(&data, "device_name"))
+            && dk::py::eq(field(active, "name"), field(&data, "device_name"))
             && truthy(local_uri)
-            && crate::py::eq(field(field(&remote, "track"), "uri"), local_uri);
+            && dk::py::eq(field(field(&remote, "track"), "uri"), local_uri);
         if self.local_blocked.get() {
             // The first explicit transfer after startup has no local Connect ID yet: only an API read begun after
             // that transfer may establish it; a cached state or a late earlier read must not release this guard.
@@ -1272,7 +1272,7 @@ impl Service {
                 && target.is_some_and(|(epoch, generation, device)| {
                     epoch == self.spotify.epoch()
                         && generation <= self.generation.get()
-                        && crate::py::eq(&device, id)
+                        && dk::py::eq(&device, id)
                 });
             if !released {
                 return Ok(Value::Null);
@@ -1307,7 +1307,7 @@ impl Service {
         self.cloud_ready_at.set(Some(mono()));
         let saved = self.spotify.store.get("catalog_account_id");
         let id = crate::sp::oget(&data, "id")?.clone();
-        if truthy(&id) && !crate::py::eq(&id, &saved) {
+        if truthy(&id) && !dk::py::eq(&id, &saved) {
             if truthy(&saved) {
                 self.clear_personal_data().await?;
             }
@@ -1810,10 +1810,7 @@ impl Service {
         if local_ready {
             let local_id = or(&own, &json!(self.local_device())).clone();
             let active = self.player.local_active() && !self.local_blocked.get();
-            match values
-                .iter_mut()
-                .find(|i| crate::py::eq(&i["id"], &local_id))
-            {
+            match values.iter_mut().find(|i| dk::py::eq(&i["id"], &local_id)) {
                 Some(found) => found["active"] = json!(active),
                 None => {
                     let name = match self.local_device() == crate::flatpak::LOCAL {
@@ -1831,7 +1828,7 @@ impl Service {
         let selection = self.device_selection_status();
         if truthy(&selection) && !truthy(&selection["pending"]) && !truthy(&selection["error"]) {
             for item in values.iter_mut() {
-                item["active"] = json!(crate::py::eq(&item["id"], &selection["device"]["id"]));
+                item["active"] = json!(dk::py::eq(&item["id"], &selection["device"]["id"]));
             }
         }
         Ok(values)
@@ -2180,14 +2177,14 @@ mod tests {
     use crate::soloist::tests::{Server, TRACK};
     use crate::spotify::tests::{Fake, online};
 
-    fn service(dir: &crate::py::Scratch, answers: &[(u16, Value)]) -> (Rc<Service>, Rc<Fake>) {
+    fn service(dir: &crate::testing::Scratch, answers: &[(u16, Value)]) -> (Rc<Service>, Rc<Fake>) {
         let (spotify, fake) = online(dir.path(), answers);
         let player = Player::new(spotify.store.clone(), &dir.path().join("player"));
         (Service::new(spotify, player, None, String::new()), fake)
     }
 
     /// In Balance mode, with a mixer over one game at full volume; Spotify is not asked anything.
-    fn balancing(dir: &crate::py::Scratch) -> (Rc<Service>, Rc<Fake>, Rc<PipeWire>) {
+    fn balancing(dir: &crate::testing::Scratch) -> (Rc<Service>, Rc<Fake>, Rc<PipeWire>) {
         let (spotify, fake) = online(dir.path(), &[]);
         let store = spotify.store.clone();
         store.update(&[("audio_mode", json!("balance"))]).unwrap();
@@ -2223,7 +2220,7 @@ mod tests {
 
     #[test]
     fn the_panel_never_gets_a_secret() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let (service, _) = service(&dir, &[]);
         let store = &service.spotify.store;
         for key in ["access_token", "refresh_token", "soloist_key"] {
@@ -2237,9 +2234,9 @@ mod tests {
 
     #[test]
     fn a_pause_goes_to_the_device_shown_and_survives_a_late_answer() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let (service, fake) = service(&dir, &[(204, Value::Null), (200, on_phone())]);
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             show(&service, &on_phone());
             pause(&service).await.unwrap();
             assert_eq!(fake.writes(), ["PUT /me/player/pause?device_id=phone"]);
@@ -2258,9 +2255,9 @@ mod tests {
 
     #[test]
     fn a_command_that_cannot_work_sends_nothing() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let (service, fake) = service(&dir, &[(404, json!({}))]);
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             let mut locked = on_phone();
             locked["device"]["is_restricted"] = json!(true);
             show(&service, &locked);
@@ -2291,9 +2288,9 @@ mod tests {
 
     #[test]
     fn a_waiting_command_does_not_reach_another_account() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let (service, fake) = service(&dir, &[]);
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             show(&service, &on_phone());
             let held = service.command_lock.lock().await;
             let this = service.clone();
@@ -2308,9 +2305,9 @@ mod tests {
 
     #[test]
     fn an_open_panel_does_not_hammer_a_spotify_that_fails() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let (service, fake) = service(&dir, &[(500, json!({})), (500, json!({}))]);
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             for _ in 0..50 {
                 service.quick_snapshot().unwrap();
                 tokio::task::yield_now().await;
@@ -2324,11 +2321,11 @@ mod tests {
 
     #[test]
     fn a_wrong_pasted_client_id_saves_nothing() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let (service, _) = service(&dir, &[]);
         let store = service.spotify.store.clone();
         let id = "fedcba9876543210fedcba9876543210".to_owned();
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             let key = Some("a-soloist-key".to_owned());
             let wrong = service.save_pasted(Some("short".into()), key).await;
             assert_eq!(code(&wrong.unwrap_err()), "setup");
@@ -2343,7 +2340,7 @@ mod tests {
 
     #[test]
     fn signing_out_forgets_the_account_and_keeps_the_settings() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let (service, _, pipewire) = balancing(&dir);
         let store = service.spotify.store.clone();
         store
@@ -2353,7 +2350,7 @@ mod tests {
                 ("search_history", json!(["jazz"])),
             ])
             .unwrap();
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             let mixer = service.mixer.clone().unwrap();
             mixer.set_volume(&json!(40)).await.unwrap();
             assert_eq!(pipewire.gain(10), 0.4);
@@ -2369,9 +2366,9 @@ mod tests {
 
     #[test]
     fn an_unconfirmed_local_command_is_not_repeated_through_spotify() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let (service, fake) = service(&dir, &[]);
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             let server = Server::start(true).await;
             play_here(&service, &server).await;
             pause(&service).await.unwrap();
@@ -2386,10 +2383,10 @@ mod tests {
 
     #[test]
     fn the_balance_lowers_one_side_and_undoes_a_half_made_change() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let (service, fake, pipewire) = balancing(&dir);
         let store = service.spotify.store.clone();
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             let server = Server::start(true).await;
             play_here(&service, &server).await;
             let music = || -> Vec<Value> {
@@ -2417,9 +2414,9 @@ mod tests {
 
     #[test]
     fn music_on_another_device_gives_the_game_its_volume_back() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let (service, fake, pipewire) = balancing(&dir);
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             let mixer = service.mixer.clone().unwrap();
             mixer.set_volume(&json!(40)).await.unwrap();
             let refused = service.audio(&json!("balance"), &json!(80)).await;
@@ -2438,7 +2435,7 @@ mod tests {
 
     #[test]
     fn a_chosen_device_is_asked_for_once_and_confirmed_by_spotify() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let mut on_tv = on_phone();
         on_tv["device"]["id"] = json!("tv");
         let devices = json!({"devices": [{"id": "phone", "name": "Phone"}, {"id": "tv", "name": "TV"},
@@ -2451,7 +2448,7 @@ mod tests {
             (200, on_tv),
         ];
         let (service, fake) = service(&dir, &answers);
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             show(&service, &on_phone());
             let transfer = json!("transfer");
             let car = service.command(&transfer, &json!("car")).await;

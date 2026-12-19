@@ -12,12 +12,12 @@ use std::time::Duration;
 
 use dk::Error;
 use dk::net::{Options, Redirects};
+use dk::py::truthy;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-use crate::py::truthy;
 use crate::sp::{get, mono, now_ms, quote_plus, sp, sp_retry, spe, wall};
 use crate::store::Store;
 
@@ -77,7 +77,7 @@ pub fn denial(data: &Value) -> Option<&'static str> {
 
 /// `int(text)` as Python reads a header: surrounding whitespace, a sign, digits with single underscores.
 pub fn py_int(text: &str) -> Option<i64> {
-    let t = text.trim_matches(|c: char| c.is_ascii_whitespace() || crate::py::is_space(c));
+    let t = text.trim_matches(|c: char| c.is_ascii_whitespace() || dk::py::is_space(c));
     let (negative, digits) = match t.as_bytes().first() {
         Some(b'-') => (true, &t[1..]),
         Some(b'+') => (false, &t[1..]),
@@ -296,7 +296,7 @@ impl Spotify {
     }
 
     pub async fn begin_auth(self: &Rc<Self>, client_id: &Value) -> Result<Value, Error> {
-        let client_id = match client_id.as_str().map(crate::py::strip) {
+        let client_id = match client_id.as_str().map(dk::py::strip) {
             Some(id) if crate::sp::is_client_id(id) => id.to_owned(),
             _ => {
                 return Err(sp(
@@ -486,7 +486,7 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
         let hosts: Vec<&str> = lines
             .filter_map(|line| line.split_once(':'))
             .filter(|(name, _)| name.eq_ignore_ascii_case("host"))
-            .map(|(_, value)| crate::py::strip(value))
+            .map(|(_, value)| dk::py::strip(value))
             .collect();
         let valid = method == "GET"
             && matches!(protocol, "HTTP/1.0" | "HTTP/1.1")
@@ -1063,7 +1063,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_new_refresh_token_is_used_and_saved_later_when_the_disk_is_full() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let (spotify, fake) = signed_in(
             dir.path(),
             9,
@@ -1072,7 +1072,7 @@ pub(crate) mod tests {
                 (200, json!({"access_token": "a2", "expires_in": 3600})),
             ],
         );
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             dk::fs::fault::fail_after_bytes(0, dk::fs::fault::ENOSPC);
             assert_eq!(spotify.token().await.unwrap(), "a1");
             assert_eq!(spotify.token().await.unwrap(), "a1");
@@ -1093,9 +1093,9 @@ pub(crate) mod tests {
 
     #[test]
     fn what_could_not_be_saved_is_written_at_the_unload() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let (spotify, _) = signed_in(dir.path(), 9, &[rotated()]);
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             dk::fs::fault::fail_after_bytes(0, dk::fs::fault::ENOSPC);
             spotify.token().await.unwrap();
             dk::fs::fault::clear();
@@ -1108,9 +1108,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_sign_in_opened_during_a_refresh_keeps_the_new_token() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let (spotify, fake) = signed_in(dir.path(), 0, &[rotated()]);
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             let this = spotify.clone();
             let read = tokio::task::spawn_local(async move { this.token().await });
             fake.asked.notified().await;
@@ -1125,9 +1125,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_refresh_for_an_account_that_was_replaced_changes_nothing() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let (spotify, fake) = signed_in(dir.path(), 0, &[rotated()]);
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             let this = spotify.clone();
             let read = tokio::task::spawn_local(async move { this.token().await });
             fake.asked.notified().await;
@@ -1144,9 +1144,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_caller_that_gives_up_does_not_lose_the_new_token() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let (spotify, fake) = signed_in(dir.path(), 0, &[rotated()]);
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             let this = spotify.clone();
             let read = tokio::task::spawn_local(async move { this.token().await });
             fake.asked.notified().await;
@@ -1161,11 +1161,11 @@ pub(crate) mod tests {
 
     #[test]
     fn a_second_sign_in_replaces_the_open_one() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let store = Rc::new(crate::store::Store::new(&dir.path().join("settings")).unwrap());
         let spotify = Spotify::new(store);
         let id = json!("0123456789abcdef0123456789abcdef");
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             spotify.begin_auth(&id).await.unwrap();
             spotify.begin_auth(&id).await.unwrap();
             assert!(spotify.pending());
@@ -1219,10 +1219,10 @@ pub(crate) mod tests {
 
     #[test]
     fn a_sign_in_takes_only_its_own_callback_and_only_once() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let (spotify, fake) = signed_in(dir.path(), 9, &[rotated()]);
         let callback = |query: &str| format!("http://{REDIRECT_HOST}/callback?{query}");
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             open_sign_in(&spotify);
             for wrong in [
                 callback("code=c&state=other"),
@@ -1249,9 +1249,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_refused_sign_in_keeps_the_account_and_says_why() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let (spotify, fake) = signed_in(dir.path(), 9, &[]);
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             open_sign_in(&spotify);
             let url =
                 format!("http://{REDIRECT_HOST}/callback?error=access_denied&state=the-state");
@@ -1268,9 +1268,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_rate_limit_stops_every_request_until_it_ends() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let (spotify, fake) = online(dir.path(), &[(429, json!({}))]);
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             let e = spotify.request("GET", "/me", &[], None).await.unwrap_err();
             assert_eq!(crate::sp::code(&e), "rate_limit");
             assert_eq!(crate::sp::retry_after(&e), 7);
@@ -1282,11 +1282,11 @@ pub(crate) mod tests {
 
     #[test]
     fn a_refused_access_token_is_renewed_once() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let no = || (401, json!({}));
         let me = (200, json!({"id": "me"}));
         let (spotify, fake) = online(dir.path(), &[no(), rotated(), me, no(), rotated(), no()]);
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             let me = spotify.request("GET", "/me", &[], None).await.unwrap();
             assert_eq!(me, json!({"id": "me"}));
             let e = spotify.request("GET", "/me", &[], None).await.unwrap_err();
@@ -1297,10 +1297,10 @@ pub(crate) mod tests {
 
     #[test]
     fn a_revoked_sign_in_signs_out_and_an_outage_does_not() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let answers = [(500, json!({})), (400, json!({"error": "invalid_grant"}))];
         let (spotify, fake) = signed_in(dir.path(), 9, &answers);
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             // reads that fail together share one attempt
             let (a, b) = tokio::join!(spotify.token(), spotify.token());
             assert_eq!(crate::sp::code(&a.unwrap_err()), "spotify_error");
@@ -1350,7 +1350,7 @@ pub(crate) mod tests {
         ) {
             let head = head.join("\r\n");
             let whole = format!("{head}\r\n\r\n").into_bytes();
-            let read = |bytes: Vec<u8>, limit: usize| crate::py::block_local(async move {
+            let read = |bytes: Vec<u8>, limit: usize| crate::testing::block_local(async move {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let address = listener.local_addr().unwrap();
                 let mut browser = tokio::net::TcpStream::connect(address).await.unwrap();
@@ -1369,9 +1369,9 @@ pub(crate) mod tests {
             query in "(code=[a-z%&+]{0,3}&|state=[a-z%]{0,4}&|error=x&|[&=#%]){0,5}",
             url in any::<String>(),
         ) {
-            let dir = crate::py::Scratch::new();
+            let dir = crate::testing::Scratch::new();
             let (spotify, fake) = signed_in(dir.path(), 9, &[]);
-            crate::py::block_local(async {
+            crate::testing::block_local(async {
                 open_sign_in(&spotify);
                 prop_assert!(!spotify.answer_callback(&bytes).await.unwrap());
                 let page = format!("GET /callback?{query} HTTP/1.1\r\nHost: {REDIRECT_HOST}\r\n\r\n");
@@ -1387,10 +1387,10 @@ pub(crate) mod tests {
             code in "\\PC{1,12}",
             answer in prop_oneof![odd(rotated().1), any_json()],
         ) {
-            let dir = crate::py::Scratch::new();
+            let dir = crate::testing::Scratch::new();
             let (spotify, fake) = signed_in(dir.path(), 9, &[(200, answer.clone())]);
             let url = format!("http://{REDIRECT_HOST}/callback?state=the-state&code={}", quote_plus(&code));
-            let finished = crate::py::block_local(async {
+            let finished = crate::testing::block_local(async {
                 open_sign_in(&spotify);
                 spotify.finish_auth(&url).await
             });

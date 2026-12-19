@@ -11,12 +11,12 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use dk::Error;
+use dk::py::truthy;
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::audio::GraphMonitor;
-use crate::py::truthy;
 use crate::sp::{get, mono, sp, wall};
 use crate::spotify::Spotify;
 use crate::store::Store;
@@ -38,7 +38,7 @@ type Ini = Vec<(String, Vec<(String, String)>)>;
 fn ini(text: &str, strict: bool) -> Option<Ini> {
     let mut sections: Vec<(String, Vec<(String, String)>)> = vec![];
     for line in text.lines() {
-        let trimmed = crate::py::strip(line);
+        let trimmed = dk::py::strip(line);
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
             continue;
         }
@@ -65,8 +65,8 @@ fn ini(text: &str, strict: bool) -> Option<Ini> {
         }
         let (_, values) = sections.last_mut()?; // a line before any section header
         let at = trimmed.find(['=', ':'])?;
-        let key = crate::py::strip(&trimmed[..at]).to_lowercase();
-        let value = crate::py::strip(&trimmed[at + 1..]).to_owned();
+        let key = dk::py::strip(&trimmed[..at]).to_lowercase();
+        let value = dk::py::strip(&trimmed[at + 1..]).to_owned();
         match values.iter_mut().find(|(k, _)| *k == key) {
             Some(_) if strict => return None,
             Some(entry) => entry.1 = value,
@@ -121,7 +121,7 @@ pub fn running_instance(runtime_dir: &Path, proc_root: &Path) -> Option<String> 
         };
         if pid.is_ascii() && !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) {
             let comm = std::fs::read_to_string(proc_root.join(&pid).join("comm"));
-            if comm.is_ok_and(|c| crate::py::strip(&c) == "bwrap") {
+            if comm.is_ok_and(|c| dk::py::strip(&c) == "bwrap") {
                 return Some(name);
             }
         }
@@ -146,7 +146,7 @@ fn display_environment() -> Vec<(String, String)> {
             let path = proc.path();
             let owned = std::fs::metadata(&path).is_ok_and(|m| m.uid() == uid);
             let steam = std::fs::read_to_string(path.join("comm"))
-                .is_ok_and(|c| crate::py::strip(&c) == "steam");
+                .is_ok_and(|c| dk::py::strip(&c) == "steam");
             if !owned || !steam {
                 continue;
             }
@@ -329,13 +329,13 @@ pub fn desktop_audio(objects: &Value, running: bool) -> bool {
         let client = clients
             .iter()
             .rev()
-            .find(|(k, _)| crate::py::eq(k, &client_id))
+            .find(|(k, _)| dk::py::eq(k, &client_id))
             .map_or(&empty, |(_, c)| c);
         // Soloist calls its stream Spotify too: the desktop binary or app ID only.
         let desktop = [&props, client].iter().any(|p| {
             let binary =
-                crate::py::str_of(p.get("application.process.binary").unwrap_or(&json!("")));
-            let app = crate::py::str_of(p.get("application.id").unwrap_or(&json!("")));
+                dk::py::str_of_marked(p.get("application.process.binary").unwrap_or(&json!("")));
+            let app = dk::py::str_of_marked(p.get("application.id").unwrap_or(&json!("")));
             binary.rsplit('/').next().unwrap_or("").to_lowercase() == "spotify"
                 || app.to_lowercase() == APP.to_lowercase()
         });
@@ -666,7 +666,7 @@ impl FlatpakPlayer {
             let Some(name) = active.get("name").cloned() else {
                 return Err(Error::new("KeyError", "'name'"));
             };
-            if !crate::py::eq(&connect, &active_id) {
+            if !dk::py::eq(&connect, &active_id) {
                 self.store.update(&[
                     ("flatpak_device_id", active_id.clone()),
                     ("flatpak_device_name", name.clone()),
@@ -676,7 +676,7 @@ impl FlatpakPlayer {
             *self.device_name.borrow_mut() = name;
         }
         let connect = self.connect_id.borrow().clone();
-        let is_ours = crate::py::eq(&active_id, &connect);
+        let is_ours = dk::py::eq(&active_id, &connect);
         self.active_hint.set(truthy(&connect) && is_ours);
         self.remote_observed.set(mono());
         self.remote_other.set(truthy(&connect) && !is_ours);
@@ -830,7 +830,7 @@ impl FlatpakPlayer {
                         Error::new("UnicodeDecodeError", "'utf-8' codec can't decode")
                     })?;
                     let mut found: Vec<(String, String)> = vec![];
-                    for line in crate::py::splitlines(&data) {
+                    for line in dk::py::splitlines(&data) {
                         let (key, value) = line.split_once('=').unwrap_or((line, ""));
                         if ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"].contains(&key)
                             && !value.is_empty()
@@ -1206,7 +1206,7 @@ mod tests {
 
     #[test]
     fn only_a_live_spotify_instance_counts_as_running() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let (run, proc) = (dir.path().join("run"), dir.path().join("proc"));
         let instance = |name: &str, app: &str, pid: &str, comm: &str| {
             let folder = run.join(".flatpak").join(name);
@@ -1227,7 +1227,7 @@ mod tests {
 
     #[test]
     fn the_desktop_app_is_linked_only_to_the_device_that_plays_its_track() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let store = Rc::new(Store::new(&dir.path().join("settings")).unwrap());
         let player = FlatpakPlayer::new(store.clone());
         player.audio_running.set(true);
@@ -1370,7 +1370,7 @@ mod tests {
             at in any::<prop::sample::Index>(),
             name in "[a-zż0-9]{1,6}",
         ) {
-            let dir = crate::py::Scratch::new();
+            let dir = crate::testing::Scratch::new();
             let (run, proc) = (dir.path().join("run"), dir.path().join("proc"));
             let info = format!("[Application]\nname={APP}\n");
             let start = cut(info.trim_end(), &at).as_bytes().to_vec();

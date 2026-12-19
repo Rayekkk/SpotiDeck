@@ -333,9 +333,9 @@ impl PhonePaste {
         let mut lengths: Vec<&str> = vec![];
         for line in &lines[1..] {
             if let Some((name, value)) = line.split_once(':') {
-                match crate::py::strip(name).to_ascii_lowercase().as_str() {
-                    "host" => hosts.push(crate::py::strip(value)),
-                    "content-length" => lengths.push(crate::py::strip(value)),
+                match dk::py::strip(name).to_ascii_lowercase().as_str() {
+                    "host" => hosts.push(dk::py::strip(value)),
+                    "content-length" => lengths.push(dk::py::strip(value)),
                     _ => {}
                 }
             }
@@ -448,7 +448,7 @@ impl PhonePaste {
         let open = |sealed: &[u8], pad: &[u8]| -> Option<Option<String>> {
             let plain: Vec<u8> = sealed.iter().zip(pad).map(|(a, b)| a ^ b).collect();
             let text = String::from_utf8(plain).ok()?;
-            let text = crate::py::strip(&text);
+            let text = dk::py::strip(&text);
             Some((!text.is_empty()).then(|| text.to_owned()))
         };
         let (Some(client_id), Some(key)) = (
@@ -532,7 +532,7 @@ mod tests {
         if lan_address().is_err() {
             return; // no private network on this computer: nothing can be started
         }
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             let paste = PhonePaste::new(Rc::new(|_, _| Box::pin(async { Ok(()) })));
             let (a, b) = tokio::join!(paste.start(), paste.start());
             tokio::time::sleep(Duration::from_millis(50)).await; // the cancelled server drops its socket
@@ -603,7 +603,7 @@ mod tests {
 
     #[test]
     fn a_paste_is_saved_once_and_closes_the_page() {
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             let (paste, saved) = open_page();
             let refused = ask(&paste, &sealed(0, "refused", "")).await;
             assert!(refused.starts_with("HTTP/1.1 400") && refused.contains("Refused."));
@@ -620,7 +620,7 @@ mod tests {
 
     #[test]
     fn the_page_answers_only_its_own_address_and_a_few_tries() {
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             let (paste, saved) = open_page();
             let good = sealed(0, "my-id", "");
             for (request, status) in [
@@ -674,7 +674,7 @@ mod tests {
             let whole = json!({"offset": 0, "clientId": "aGk", "key": "aGk"}).to_string();
             let (paste, saved) = open_page();
             let session = paste.session.borrow().clone().unwrap();
-            crate::py::block_local(async {
+            crate::testing::block_local(async {
                 for raw in [&bytes, cut(&whole, &at).as_bytes()] {
                     let (status, _) = paste.submit(&session, raw).await.unwrap();
                     prop_assert!(status.starts_with("400"), "{status}");
@@ -699,9 +699,9 @@ mod tests {
 
         #[test]
         fn any_two_values_arrive_as_they_were_pasted(id in "\\PC{0,20}", key in "[ -~]{0,64}") {
-            let text = |t: &str| Some(crate::py::strip(t).to_owned()).filter(|t| !t.is_empty());
+            let text = |t: &str| Some(dk::py::strip(t).to_owned()).filter(|t| !t.is_empty());
             let (paste, saved) = open_page();
-            let answer = crate::py::block_local(ask(&paste, &sealed(0, &id, &key)));
+            let answer = crate::testing::block_local(ask(&paste, &sealed(0, &id, &key)));
             if id.is_empty() && key.is_empty() {
                 prop_assert!(answer.starts_with("HTTP/1.1 400") && saved.borrow().is_empty());
             } else {
@@ -716,7 +716,7 @@ mod tests {
             text in any::<String>(),
         ) {
             let (paste, saved) = open_page();
-            crate::py::block_local(async {
+            crate::testing::block_local(async {
                 for request in [head, text] {
                     // no body follows, so a POST to the page would wait for it
                     let request = request.replace("POST /secret", "POST /other") + "\r\n\r\n";

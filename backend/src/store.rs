@@ -153,7 +153,7 @@ impl Store {
 }
 
 /// `directory.mkdir(parents=True, exist_ok=True, mode=0o700)`.
-fn create_private(directory: &Path) -> Result<(), Error> {
+pub(crate) fn create_private(directory: &Path) -> Result<(), Error> {
     if let Some(parent) = directory.parent().filter(|p| !p.as_os_str().is_empty()) {
         let _ = std::fs::create_dir_all(parent); // Python's parents: the umask's mode
     }
@@ -171,8 +171,8 @@ fn create_private(directory: &Path) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::py::Scratch;
     use crate::sp::tests::{any_json, cut, few};
+    use crate::testing::Scratch;
     use proptest::prelude::*;
     use serde_json::json;
 

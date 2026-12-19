@@ -19,7 +19,7 @@ use tokio::task::JoinHandle;
 
 use crate::soloist::{Event, SoloistClient, command_messages};
 use crate::sp::{mono, sp, today};
-use crate::store::Store;
+use crate::store::{Store, create_private};
 
 const DOWNLOAD_HOSTS: &[&str] = &["soloist-builds.spotifycdn.com"];
 const DOWNLOAD_LIMIT: usize = 200 * 1024 * 1024;
@@ -89,7 +89,7 @@ pub fn build_date(text: &str) -> Option<i64> {
             if !(1..=12).contains(&m) || d < 1 || d > days[(m - 1) as usize] {
                 return None; // datetime.date refuses it: Python gives up here
             }
-            return Some(crate::sp::days_from_civil(y, m, d));
+            return Some(dk::time::days(y, m, d));
         }
     }
     for i in 0..b.len() {
@@ -305,7 +305,7 @@ impl Soloist {
         "buildExpired": expired,
         "buildExpiring": expired || until.is_some_and(|u| u - today <= WARN_DAYS),
         "running": self.running(),
-        "hasKey": crate::py::truthy(&self.store.get("soloist_key")),
+        "hasKey": dk::py::truthy(&self.store.get("soloist_key")),
         "error": *self.error.borrow(),
         "paired": self.store.get("soloist_paired") == json!(true),
         "supported": self.supported,
@@ -509,7 +509,7 @@ impl Soloist {
 
     /// Give Soloist its key on stdin (`setup-api-key`), so the key is never in its argv, which `ps` shows.
     async fn save_key_to(&self, state: &Path) -> bool {
-        let key = crate::py::str_of(&self.store.get("soloist_key"));
+        let key = dk::py::str_of_marked(&self.store.get("soloist_key"));
         let env = dk::process::session_env(&[]);
         let done = dk::process::run(
             &[
@@ -584,7 +584,7 @@ impl Soloist {
 
     async fn download(&self) -> Result<std::fs::File, Error> {
         let folder = self.binary.parent().expect("a file in a folder").to_owned();
-        create_dirs(&folder, 0o700);
+        let _ = create_private(&folder); // a failure surfaces on use
         let options = Options {
             redirects: Redirects::Never,
             deadline: Duration::from_secs(DOWNLOAD_SECONDS),
@@ -612,7 +612,7 @@ impl Soloist {
 
     pub async fn save_key(&self, key: &Value) -> Result<(), Error> {
         let valid = key.as_str().is_some_and(|k| {
-            (8..=4096).contains(&k.chars().count()) && !k.chars().any(crate::py::is_space)
+            (8..=4096).contains(&k.chars().count()) && !k.chars().any(dk::py::is_space)
         });
         if !valid {
             return Err(sp("Paste a valid personal Spotify Soloist key.", "player"));
@@ -649,7 +649,7 @@ impl Soloist {
             }
             return Ok(());
         }
-        if !self.installed() || !crate::py::truthy(&self.store.get("soloist_key")) {
+        if !self.installed() || !dk::py::truthy(&self.store.get("soloist_key")) {
             return Err(sp(
                 "Install the player and save your Soloist key first.",
                 "player",
@@ -669,7 +669,7 @@ impl Soloist {
 
     fn session_directory(&self, name: &str) -> Result<PathBuf, Error> {
         let path = self.directory.join(name);
-        create_dirs(&path, 0o700);
+        let _ = create_private(&path); // a failure surfaces on use
         let unsafe_dir = || sp("The player data directory is unsafe.", "player");
         if path.is_symlink()
             || dk::fs::realpath(&path).parent() != Some(&dk::fs::realpath(&self.directory))
@@ -774,7 +774,7 @@ impl Soloist {
             true => vec![],
             false => vec![
                 "--api-key".into(),
-                crate::py::str_of(&self.store.get("soloist_key")),
+                dk::py::str_of_marked(&self.store.get("soloist_key")),
             ],
         };
         let env = dk::process::session_env(&[]);
@@ -1106,23 +1106,6 @@ impl Drop for Flag {
     }
 }
 
-/// `path.mkdir(parents=True, mode=mode, exist_ok=True)`: the parents with the umask's mode. Failures surface on use.
-fn create_dirs(path: &Path, mode: u32) {
-    if path.is_dir() {
-        return;
-    }
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, mode);
-    #[cfg(not(unix))]
-    let _ = mode;
-    let _ = builder.create(path);
-}
-
 /// A small runtime file of this user (no link, a regular file of at most 64 bytes), stripped; None otherwise.
 pub fn runtime_text(path: &Path) -> Option<String> {
     if path.is_symlink() {
@@ -1153,7 +1136,7 @@ pub fn runtime_text(path: &Path) -> Option<String> {
         return None;
     }
     let text = String::from_utf8(data).ok()?;
-    Some(crate::py::strip(&text).to_owned())
+    Some(dk::py::strip(&text).to_owned())
 }
 
 #[cfg(test)]
@@ -1175,10 +1158,10 @@ pub(crate) mod tests {
 
     #[test]
     fn a_start_in_progress_launches_nothing_after_the_unload() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let store = Rc::new(Store::new(&dir.path().join("settings")).unwrap());
         let player = Soloist::new(store, &dir.path().join("player"));
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             player.abandon(None).await;
             let error = player.launch(player.generation.get()).await.unwrap_err();
             assert_eq!(error.message(), "The local player was closed.");
@@ -1208,7 +1191,7 @@ pub(crate) mod tests {
         if nix::unistd::geteuid().is_root() {
             return; // root writes into the read-only folder below
         }
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let path = dir.path().join("a.tgz");
         std::fs::write(&path, archive()).unwrap();
         let mut full = std::fs::OpenOptions::new()
@@ -1222,14 +1205,14 @@ pub(crate) mod tests {
         let locked = std::os::unix::fs::PermissionsExt::from_mode(0o500);
         std::fs::set_permissions(dir.path().join("p/player"), locked).unwrap();
         let player = Soloist::new(store, &dir.path().join("p"));
-        let d = crate::py::block_local(player.download()).unwrap_err();
+        let d = crate::testing::block_local(player.download()).unwrap_err();
         assert_eq!(e.errno(), Some(28)); // install() words every error of the system as not_saved()
         assert_eq!(d.message(), not_saved().message());
     }
 
     #[test]
     fn build_dates_are_read_like_2x() {
-        let day = |y, m, d| crate::sp::days_from_civil(y, m, d);
+        let day = |y, m, d| dk::time::days(y, m, d);
         assert_eq!(
             build_date("soloist 2.0.0.1 build 1796303251 (20261203) (g9ed23c064a) (linux/x86_64)"),
             Some(day(2026, 12, 3))
@@ -1243,7 +1226,7 @@ pub(crate) mod tests {
 
     #[test]
     fn signing_out_forgets_the_key_and_the_players_session() {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let store = Rc::new(Store::new(&dir.path().join("settings")).unwrap());
         store
             .update(&[
@@ -1255,7 +1238,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(home.join("session/credentials")).unwrap();
         std::fs::create_dir_all(home.join("player")).unwrap();
         let player = Soloist::new(store.clone(), &home);
-        crate::py::block_local(player.forget_session()).unwrap();
+        crate::testing::block_local(player.forget_session()).unwrap();
         assert!(!home.join("session").exists() && home.join("player").exists());
         assert_eq!(store.get("soloist_key"), Value::Null);
         assert_eq!(player.status()["paired"], json!(false));
@@ -1287,7 +1270,7 @@ pub(crate) mod tests {
 
     /// What `extract_binary` writes for this download.
     fn extracted(download: &[u8]) -> Result<Vec<u8>, Error> {
-        let dir = crate::py::Scratch::new();
+        let dir = crate::testing::Scratch::new();
         let (from, to) = (dir.path().join("a.tgz"), dir.path().join("soloist"));
         std::fs::write(&from, download).unwrap();
         let mut output = std::fs::File::create(&to).unwrap();
@@ -1328,7 +1311,7 @@ pub(crate) mod tests {
             bytes in any::<Vec<u8>>(),
             text in "[ \n]{0,2}[!-~]{0,62}[ \n]{0,2}",
         ) {
-            let dir = crate::py::Scratch::new();
+            let dir = crate::testing::Scratch::new();
             let path = dir.path().join("ws.port");
             prop_assert_eq!(runtime_text(&path), None);
             std::fs::write(&path, &bytes).unwrap();

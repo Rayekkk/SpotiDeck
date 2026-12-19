@@ -10,13 +10,13 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use dk::Error;
+use dk::py::truthy;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{Mutex, Notify, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::py::truthy;
 use crate::sp::{get, mono, now_ms, sp, wall};
 
 const MAX_MESSAGE: usize = 1024 * 1024;
@@ -109,11 +109,11 @@ Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n
                 continue;
             }
             let (name, value) = line.split_once(':').ok_or(Broken)?;
-            let name = crate::py::strip(name).to_lowercase();
+            let name = dk::py::strip(name).to_lowercase();
             if headers.iter().any(|(n, _)| *n == name) {
                 return Err(Broken); // a duplicate upgrade header
             }
-            headers.push((name, crate::py::strip(value).to_owned()));
+            headers.push((name, dk::py::strip(value).to_owned()));
         }
         let header = |name: &str| {
             headers
@@ -127,7 +127,7 @@ Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n
         let connection_upgrade = header("connection")
             .unwrap_or("")
             .split(',')
-            .any(|p| crate::py::strip(p).to_lowercase() == "upgrade");
+            .any(|p| dk::py::strip(p).to_lowercase() == "upgrade");
         if status != ["HTTP/1.1", "101"]
             || header("upgrade").unwrap_or("").to_lowercase() != "websocket"
             || !connection_upgrade
@@ -223,12 +223,12 @@ Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n
             if last {
                 let text = std::str::from_utf8(&fragments).map_err(|_| Broken)?;
                 let constant = |_: &str| Err(Error::new("ValueError", "constant"));
-                let options = crate::pyjson::Options {
+                let options = dk::py::json::Options {
                     constant: Some(&constant),
                     pairs: None,
-                    max_depth: crate::pyjson::SHALLOW_DEPTH,
+                    max_depth: dk::py::json::SHALLOW_DEPTH,
                 };
-                let value = crate::pyjson::loads_with(text, &options).map_err(|_| Broken)?;
+                let value = dk::py::json::loads_with(text, &options).map_err(|_| Broken)?;
                 if !value.is_object() {
                     return Err(Broken);
                 }
@@ -472,7 +472,7 @@ impl SoloistClient {
                     .set(self.logged_in.get() && get(event, "is_active") == &json!(true));
                 let name = get(event, "device_name");
                 *self.device_name.borrow_mut() = match truthy(name) {
-                    true => crate::py::str_of(name),
+                    true => dk::py::str_of_marked(name),
                     false => "SpotiDeck".into(),
                 };
                 if !self.logged_in.get() {
@@ -506,7 +506,7 @@ impl SoloistClient {
                     .set(self.logged_in.get() && get(event, "is_active") == &json!(true));
                 let name = get(event, "device_name");
                 if truthy(name) {
-                    *self.device_name.borrow_mut() = crate::py::str_of(name);
+                    *self.device_name.borrow_mut() = dk::py::str_of_marked(name);
                 }
             }
             "queue_changed" => {
@@ -1202,7 +1202,7 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
 
     #[test]
     fn a_confirmed_command_does_not_invent_a_state() {
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             let server = Server::start(true).await;
             let client = client(&server).await;
             let paused = client.request("pause", Map::new(), false, None).await;
@@ -1220,7 +1220,7 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
 
     #[test]
     fn an_unconfirmed_command_is_reported_and_never_sent_again() {
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             let server = Server::start(true).await;
             let client = client(&server).await;
             server.hang_up.set(true);
@@ -1238,7 +1238,7 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
 
     #[test]
     fn a_player_that_is_not_the_active_device_gets_no_command() {
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             let server = Server::start(false).await;
             let client = client(&server).await;
             let e = client.request("pause", Map::new(), false, None).await;
@@ -1255,7 +1255,7 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
 
     /// The same, with the connection closed after them when `ended`.
     fn received_until(bytes: &[u8], ended: bool) -> Option<Value> {
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let serve = async {
@@ -1294,7 +1294,7 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
 
     #[test]
     fn a_server_that_does_not_know_the_key_is_refused() {
-        crate::py::block_local(async {
+        crate::testing::block_local(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let (_stream, connected) =
@@ -1437,7 +1437,7 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
                 if blank {
                     answer.extend(b"\r\n\r\n");
                 }
-                let refused = crate::py::block_local(async {
+                let refused = crate::testing::block_local(async {
                     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                     let port = listener.local_addr().unwrap().port();
                     let serve = async {

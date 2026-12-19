@@ -7,9 +7,9 @@
 //! `.get` on a truthy non-object is an `AttributeError`.
 
 use dk::Error;
+use dk::py::{str_of_marked, truthy};
 use serde_json::{Map, Value, json};
 
-use crate::py::{str_of, truthy};
 use crate::sp::{attribute_error, get, int, now_ms, oget, or_empty, spe, type_error, type_name};
 
 pub const KINDS: &[&str] = &["track", "album", "playlist", "artist", "show", "episode"];
@@ -25,7 +25,7 @@ pub fn iterate(value: &Value) -> Result<Vec<Value>, Error> {
     match value {
         Value::Array(items) => Ok(items.clone()),
         Value::Object(map) => Ok(map.keys().map(|k| Value::String(k.clone())).collect()),
-        Value::String(s) if crate::pyjson::non_finite(s).is_none() => {
+        Value::String(s) if dk::py::json::non_finite(s).is_none() => {
             Ok(s.chars().map(|c| Value::String(c.into())).collect())
         }
         other => Err(type_error(format!(
@@ -62,7 +62,7 @@ pub fn media(data: &Value, album: &Value) -> Result<Value, Error> {
     let mut names = vec![];
     for artist in iterate(or(get(data, "artists"), &json!([])))? {
         if artist.is_object() {
-            names.push(str_of(artist.get("name").unwrap_or(&json!(""))));
+            names.push(str_of_marked(artist.get("name").unwrap_or(&json!(""))));
         }
     }
     let mut subtitle = names.join(", ");
@@ -71,14 +71,14 @@ pub fn media(data: &Value, album: &Value) -> Result<Value, Error> {
             let owner = or(get(data, "owner"), &empty);
             subtitle = format!(
                 "Playlist · {}",
-                str_of(or(oget(owner, "display_name")?, &json!("Spotify")))
+                str_of_marked(or(oget(owner, "display_name")?, &json!("Spotify")))
             );
         }
         "artist" => subtitle = "Artist".into(),
-        "show" => subtitle = str_of(or(get(data, "publisher"), &json!("Podcast"))),
+        "show" => subtitle = str_of_marked(or(get(data, "publisher"), &json!("Podcast"))),
         "episode" => {
             let show = or(or(get(data, "show"), album), &empty);
-            subtitle = str_of(or(oget(show, "name")?, &json!("Podcast episode")));
+            subtitle = str_of_marked(or(oget(show, "name")?, &json!("Podcast episode")));
         }
         _ => {}
     }
@@ -96,12 +96,15 @@ pub fn media(data: &Value, album: &Value) -> Result<Value, Error> {
         }
     };
     let mut result = Map::new();
-    result.insert("id".into(), str_of(or(get(data, "id"), &json!(""))).into());
-    result.insert("uri".into(), str_of(or(uri, &json!(""))).into());
+    result.insert(
+        "id".into(),
+        str_of_marked(or(get(data, "id"), &json!(""))).into(),
+    );
+    result.insert("uri".into(), str_of_marked(or(uri, &json!(""))).into());
     result.insert("kind".into(), kind.into());
     result.insert(
         "title".into(),
-        str_of(or(get(data, "name"), &json!("Unavailable item"))).into(),
+        str_of_marked(or(get(data, "name"), &json!("Unavailable item"))).into(),
     );
     result.insert("subtitle".into(), subtitle.into());
     result.insert(
