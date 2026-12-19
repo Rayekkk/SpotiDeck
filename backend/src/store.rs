@@ -102,7 +102,7 @@ impl Store {
         Ok(())
     }
 
-    /// `update` for what Spotify has already changed on its side, such as a new refresh token that ended the old one:
+    /// `update` for what has already happened, such as a new refresh token that ended the old one or a started player:
     /// used from now on even when it cannot be saved yet, and written again later (`save_kept`, or any `update`).
     pub fn keep(&self, values: &[(&str, Value)]) -> Result<(), Error> {
         *self.data.borrow_mut() = self.with(values)?;

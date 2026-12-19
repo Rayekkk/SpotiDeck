@@ -662,7 +662,7 @@ impl Soloist {
         *self.error.borrow_mut() = None;
         self.launch(self.generation.get()).await?;
         if persist {
-            self.store.update(&[("player_enabled", json!(true))])?;
+            self.store.keep(&[("player_enabled", json!(true))])?;
         }
         Ok(())
     }
@@ -1027,7 +1027,7 @@ impl Soloist {
             let _ = task.await;
         }
         if persist {
-            self.store.update(&[("player_enabled", json!(false))])?;
+            self.store.keep(&[("player_enabled", json!(false))])?;
         }
         *self.error.borrow_mut() = None;
         Ok(())

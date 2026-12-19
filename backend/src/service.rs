@@ -2467,4 +2467,89 @@ mod tests {
         let sent = r#"PUT /me/player {"device_ids": ["tv"], "play": false}"#;
         assert_eq!(fake.writes(), [sent]);
     }
+
+    /// Start and Stop of both players, with programs of the test's own in place of Soloist and Flatpak.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_player_starts_and_stops_on_a_full_disk() {
+        const CHILD: &str = "SPOTIDECK_TEST_PROGRAMS";
+        if nix::unistd::geteuid().is_root() {
+            return; // Soloist never starts as root
+        }
+        let dir = crate::testing::Scratch::new();
+        let program = |path: std::path::PathBuf, script: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+            std::fs::set_permissions(&path, mode).unwrap();
+        };
+        if std::env::var_os(CHILD).is_none() {
+            // PATH belongs to the whole process: the test runs again in one that has only this test.
+            program(dir.path().join("flatpak"), "exit 0");
+            program(dir.path().join("busctl"), "exit 1");
+            program(dir.path().join("systemctl"), "echo DISPLAY=:0");
+            let name = "service::tests::the_player_starts_and_stops_on_a_full_disk";
+            let done = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(CHILD, "1")
+                .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+                .output()
+                .unwrap();
+            let text = [done.stdout, done.stderr].concat();
+            let text = String::from_utf8_lossy(&text);
+            assert!(done.status.success(), "{text}");
+            assert!(text.contains("1 passed"), "{text}");
+            return;
+        }
+        for engine in ["soloist", "flatpak"] {
+            let home = crate::testing::Scratch::new();
+            let settings = home.path().join("settings");
+            let first = crate::store::Store::new(&settings).unwrap();
+            first
+                .update(&[
+                    ("player_engine", json!(engine)),
+                    ("soloist_key", json!("key")),
+                    ("flatpak_device_id", json!("desk")),
+                ])
+                .unwrap();
+            program(
+                home.path().join("player/player/soloist"),
+                "[ \"$1\" = setup-api-key ] || exec sleep 60",
+            );
+            let (service, _, pipewire) = balancing(&home);
+            let store = service.spotify.store.clone();
+            let saved = || {
+                let again = crate::store::Store::new(&settings).unwrap();
+                again.get("player_enabled")
+            };
+            crate::testing::block_local(async {
+                let act = async |action: &str| {
+                    dk::fs::fault::fail_after_bytes(0, dk::fs::fault::ENOSPC);
+                    let done = service.player_action(&json!(action), &Value::Null).await;
+                    dk::fs::fault::clear();
+                    done.unwrap_or_else(|e| panic!("{engine} {action}: {e:?}"));
+                };
+                act("start").await;
+                assert!(service.auto_select_task.borrow().is_some(), "{engine}");
+                assert_eq!(store.get("player_enabled"), json!(true), "{engine}");
+                assert_eq!(saved(), Value::Null, "{engine}");
+                store.save_kept(true);
+                assert_eq!(saved(), json!(true), "{engine}");
+
+                let mixer = service.mixer.clone().unwrap();
+                mixer.set_volume(&json!(40)).await.unwrap();
+                *service.player.soloist.error.borrow_mut() = Some("old".into());
+                act("stop").await;
+                assert_eq!(pipewire.gain(10), 1.0, "{engine}");
+                assert!(!service.player.soloist.running(), "{engine}");
+                if engine == "soloist" {
+                    assert_eq!(*service.player.soloist.error.borrow(), None);
+                }
+                assert_eq!(store.get("player_enabled"), json!(false), "{engine}");
+                assert_eq!(saved(), json!(true), "{engine}");
+                store.save_kept(true);
+                assert_eq!(saved(), json!(false), "{engine}");
+            });
+        }
+    }
 }
