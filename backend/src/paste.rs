@@ -498,6 +498,8 @@ impl PhonePaste {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sp::tests::{any_json, cut, few, generated, odd};
+    use proptest::prelude::*;
 
     #[test]
     fn values_are_decoded_like_binascii() {
@@ -648,5 +650,84 @@ mod tests {
             assert!(ask(&paste, &good).await.starts_with("HTTP/1.1 404"));
             assert!(saved.borrow().is_empty());
         });
+    }
+
+    proptest! {
+        #![proptest_config(generated())]
+
+        #[test]
+        fn sealed_bytes_are_decoded(bytes in any::<Vec<u8>>(), any in any_json(), text in "[ -~]{0,40}") {
+            prop_assert_eq!(unpad(&json!(crate::sp::b64url(&bytes))), Some(bytes));
+            let _ = unpad(&any);
+            if let Some(read) = unpad(&json!(text)) {
+                prop_assert!(read.len() <= text.len() * 3 / 4);
+            }
+            prop_assert_eq!(unpad(&json!("A".repeat(BODY_LIMIT + 4))), None);
+        }
+
+        #[test]
+        fn a_damaged_body_saves_nothing_and_the_next_is_read(
+            bytes in any::<Vec<u8>>(),
+            body in odd(json!({"offset": 0, "clientId": "aGk", "key": "aGk"})),
+            at in any::<prop::sample::Index>(),
+        ) {
+            let whole = json!({"offset": 0, "clientId": "aGk", "key": "aGk"}).to_string();
+            let (paste, saved) = open_page();
+            let session = paste.session.borrow().clone().unwrap();
+            crate::py::block_local(async {
+                for raw in [&bytes, cut(&whole, &at).as_bytes()] {
+                    let (status, _) = paste.submit(&session, raw).await.unwrap();
+                    prop_assert!(status.starts_with("400"), "{status}");
+                }
+                prop_assert!(saved.borrow().is_empty() && session.used.get() == 0);
+                let (status, _) = paste.submit(&session, body.to_string().as_bytes()).await.unwrap();
+                prop_assert!(session.used.get() <= PAD_BYTES);
+                prop_assert_eq!(saved.borrow().len(), usize::from(status.starts_with("200")));
+                if !status.starts_with("200") && session.used.get() + 5 <= PAD_BYTES {
+                    let request = sealed(session.used.get(), "my-id", "");
+                    let raw = request.split("\r\n\r\n").nth(1).unwrap();
+                    prop_assert_eq!(paste.submit(&session, raw.as_bytes()).await.unwrap().0, "200 OK");
+                    prop_assert_eq!(&*saved.borrow(), &[(Some("my-id".into()), None)]);
+                }
+                Ok(())
+            })?;
+        }
+    }
+
+    proptest! {
+        #![proptest_config(few())]
+
+        #[test]
+        fn any_two_values_arrive_as_they_were_pasted(id in "\\PC{0,20}", key in "[ -~]{0,64}") {
+            let text = |t: &str| Some(crate::py::strip(t).to_owned()).filter(|t| !t.is_empty());
+            let (paste, saved) = open_page();
+            let answer = crate::py::block_local(ask(&paste, &sealed(0, &id, &key)));
+            if id.is_empty() && key.is_empty() {
+                prop_assert!(answer.starts_with("HTTP/1.1 400") && saved.borrow().is_empty());
+            } else {
+                prop_assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+                prop_assert_eq!(&*saved.borrow(), &[(text(&id), text(&key))]);
+            }
+        }
+
+        #[test]
+        fn any_other_request_is_refused(
+            head in "((GET|POST|PUT) /(secret)?( HTTP/1.1)?\r\n)?((Host|Content-Length|ż)[: ]{0,2}(here|-?[0-9]{1,30})?\r\n){0,4}",
+            text in any::<String>(),
+        ) {
+            let (paste, saved) = open_page();
+            crate::py::block_local(async {
+                for request in [head, text] {
+                    // no body follows, so a POST to the page would wait for it
+                    let request = request.replace("POST /secret", "POST /other") + "\r\n\r\n";
+                    let answer = ask(&paste, &request).await;
+                    let page = request.starts_with("GET /secret HTTP/1.1\r\n") && answer.starts_with("HTTP/1.1 200");
+                    prop_assert!(page || answer.starts_with("HTTP/1.1 4"), "{request} {answer}");
+                }
+                Ok(())
+            })?;
+            prop_assert!(saved.borrow().is_empty());
+            prop_assert_eq!(paste.session.borrow().as_ref().unwrap().attempts.get(), 0);
+        }
     }
 }

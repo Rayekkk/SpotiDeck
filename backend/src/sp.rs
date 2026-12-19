@@ -414,8 +414,11 @@ pub fn is_client_id(text: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use proptest::prelude::*;
+    use proptest::sample::Index;
+    use proptest::test_runner::RngSeed;
     use serde_json::json;
 
     #[test]
@@ -472,5 +475,153 @@ mod tests {
         assert_eq!(oget(&json!(null), "a").unwrap(), &Value::Null);
         assert_eq!(strip_bytes(b" \n{}\t"), b"{}");
         assert_eq!(token_urlsafe(32).len(), 43);
+    }
+
+    /// Generated tests give the same inputs on every run, so a failure comes back without a saved seed file;
+    /// PROPTEST_CASES=100000 looks further.
+    pub fn generated() -> ProptestConfig {
+        ProptestConfig {
+            rng_seed: RngSeed::Fixed(0),
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        }
+    }
+
+    /// For tests that open files or sockets in every case. PROPTEST_CASES counts here too: above about 1000 the socket
+    /// tests can run out of free ports (AddrInUse), which is no bug in the plugin.
+    pub fn few() -> ProptestConfig {
+        ProptestConfig {
+            cases: 32,
+            ..generated()
+        }
+    }
+
+    /// The start of a text whose end is missing, never all of it.
+    pub fn cut<'a>(text: &'a str, at: &Index) -> &'a str {
+        &text[..text.floor_char_boundary(at.index(text.len()))]
+    }
+
+    /// Any JSON value a damaged or foreign answer could hold.
+    pub fn any_json() -> impl Strategy<Value = Value> {
+        let leaf = prop_oneof![
+            Just(Value::Null),
+            any::<bool>().prop_map(Value::Bool),
+            (-3i64..200).prop_map(|n| json!(n)),
+            any::<i64>().prop_map(|n| json!(n)),
+            any::<u64>().prop_map(|n| json!(n)),
+            any::<f64>()
+                .prop_filter("finite", |f| f.is_finite())
+                .prop_map(|f| json!(f)),
+            any::<String>().prop_map(Value::String),
+            "[\\x00-\\x1f\"\\\\]{0,4}".prop_map(Value::String),
+        ];
+        leaf.prop_recursive(3, 16, 4, |inner| {
+            prop_oneof![
+                prop::collection::vec(inner.clone(), 0..4).prop_map(Value::Array),
+                prop::collection::vec(("\\PC{0,4}", inner), 0..4)
+                    .prop_map(|pairs| Value::Object(pairs.into_iter().collect())),
+            ]
+        })
+    }
+
+    /// `good` with one to three of its values, at any depth, replaced by any JSON.
+    pub fn odd(good: Value) -> impl Strategy<Value = Value> {
+        fn paths(value: &Value, at: &str, found: &mut Vec<String>) {
+            let mut inside = |key: &str, v: &Value| {
+                let path = format!("{at}/{}", key.replace('~', "~0").replace('/', "~1"));
+                paths(v, &path, found);
+                found.push(path);
+            };
+            match value {
+                Value::Object(map) => map.iter().for_each(|(k, v)| inside(k, v)),
+                Value::Array(list) => {
+                    let items = list.iter().enumerate();
+                    items.for_each(|(i, v)| inside(&i.to_string(), v));
+                }
+                _ => {}
+            }
+        }
+        let mut found = vec![];
+        paths(&good, "", &mut found);
+        let changes = prop::collection::vec((prop::sample::select(found), any_json()), 1..4);
+        changes.prop_map(move |changes| {
+            let mut value = good.clone();
+            for (path, new) in changes {
+                if let Some(old) = value.pointer_mut(&path) {
+                    *old = new;
+                }
+            }
+            value
+        })
+    }
+
+    proptest! {
+        #![proptest_config(generated())]
+
+        #[test]
+        fn a_query_reads_back_next_to_damaged_parts(
+            params in prop::collection::vec(("[a-c&=+% ż]{0,2}", "\\PC{1,6}|[&=+%# ]{1,4}"), 0..6),
+        ) {
+            let mut expected: Vec<(String, Vec<String>)> = vec![];
+            for (name, value) in &params {
+                match expected.iter_mut().find(|(n, _)| n == name) {
+                    Some((_, values)) => values.push(value.clone()),
+                    None => expected.push((name.clone(), vec![value.clone()])),
+                }
+            }
+            let params: Vec<_> = params.into_iter().map(|(n, v)| (n, json!(v))).collect();
+            let query = format!("flag&&{}&blank=&%zz", urlencode(&params));
+            prop_assert_eq!(parse_qs(&query), expected);
+        }
+
+        #[test]
+        fn escapes_are_read_and_broken_ones_stay(text in any::<String>()) {
+            let quoted = quote_plus(&text).replace('+', "%20");
+            prop_assert_eq!(unquote(&format!("%zz{quoted}%4")), format!("%zz{text}%4"));
+        }
+
+        #[test]
+        fn any_address_is_split(
+            text in any::<String>(),
+            near in "([a-z%:/?#&=+ \t\n]|%[0-9a-fA-F]{2}|ż|http://){0,16}",
+        ) {
+            for text in [text, near] {
+                let (_, netloc, path, query, _) = urlsplit(&text);
+                prop_assert!(!netloc.contains(['/', '?', '#']));
+                prop_assert!(!path.contains(['?', '#']) && !query.contains('#'));
+                for (_, values) in parse_qs(&text) {
+                    prop_assert!(!values.is_empty());
+                }
+            }
+        }
+
+        #[test]
+        fn a_whole_address_is_split_into_its_parts(
+            scheme in "[a-z][a-z0-9+.-]{0,5}",
+            netloc in "[a-z0-9.:@ż]{0,9}",
+            path in "(/[a-z0-9%:@ż]{0,5}){0,3}",
+            query in "[a-z0-9%=&?/:ż]{0,9}",
+            fragment in "[a-z0-9%=&?/:#ż]{0,9}",
+        ) {
+            let url = format!("{}://{netloc}{path}?{query}#{fragment}", scheme.to_uppercase());
+            prop_assert_eq!(urlsplit(&url), (scheme, netloc, path, query, fragment));
+        }
+
+        #[test]
+        fn json_is_read_whole_or_refused(
+            value in any_json(),
+            at in any::<Index>(),
+            bytes in any::<Vec<u8>>(),
+        ) {
+            let _ = loads_bytes(&bytes);
+            let text = json!([value]).to_string();
+            prop_assert_eq!(&loads_bytes(text.as_bytes()).unwrap()[0], &value);
+            let marked = [b"\xef\xbb\xbf", text.as_bytes()].concat();
+            prop_assert_eq!(&loads_bytes(&marked).unwrap()[0], &value);
+            prop_assert!(loads_bytes(cut(&text, &at).as_bytes()).is_err());
+            let mut broken = text.into_bytes();
+            broken.insert(at.index(broken.len()), 0xff);
+            prop_assert!(loads_bytes(&broken).is_err());
+        }
     }
 }

@@ -264,7 +264,7 @@ I tested SpotiDeck in Gaming Mode:
 - the balance during a game, by ear, also with DeckyEQ on;
 - sleep and wake, longer listening, Decky restarts and plugin updates.
 
-About 190 automated tests use simulated Spotify, player and audio backends. The backend's tests run on Linux and
+About 230 automated tests use simulated Spotify, player and audio backends. The backend's tests run on Linux and
 Windows for every change.
 
 Account tokens and keys stay in private files and never reach the logs or the panel, and the player never starts or

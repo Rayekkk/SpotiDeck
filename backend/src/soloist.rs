@@ -1029,6 +1029,9 @@ pub fn command_messages(command: &str, value: &Value) -> Result<Vec<Message>, Er
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::sp::tests::{any_json, few, generated, odd};
+    use proptest::prelude::*;
+    use proptest::sample::Index;
 
     /// Soloist's local API for a test: signed in, playing at volume 55.
     pub struct Server {
@@ -1058,6 +1061,14 @@ pub(crate) mod tests {
         [&[0x81, 126, size[0], size[1]], text.as_bytes()].concat()
     }
 
+    async fn read_request(stream: &mut BufReader<tokio::net::TcpStream>) -> String {
+        let mut request = vec![];
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(stream.read_u8().await.unwrap());
+        }
+        String::from_utf8(request).unwrap()
+    }
+
     /// Accept one connection and upgrade it; a `salt` spoils the proof that the server knows the client's key.
     async fn upgraded(
         listener: &tokio::net::TcpListener,
@@ -1065,11 +1076,7 @@ pub(crate) mod tests {
     ) -> BufReader<tokio::net::TcpStream> {
         use sha1::Digest;
         let mut stream = BufReader::new(listener.accept().await.unwrap().0);
-        let mut request = vec![];
-        while !request.ends_with(b"\r\n\r\n") {
-            request.push(stream.read_u8().await.unwrap());
-        }
-        let request = String::from_utf8(request).unwrap();
+        let request = read_request(&mut stream).await;
         let key = request.split("Sec-WebSocket-Key: ").nth(1).unwrap();
         let key = key.split("\r\n").next().unwrap();
         let hash = sha1::Sha1::digest(format!("{key}{WS_GUID}{salt}").as_bytes());
@@ -1243,12 +1250,20 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
 
     /// What the client reads from these bytes, sent after a good upgrade.
     fn received(bytes: &[u8]) -> Option<Value> {
+        received_until(bytes, false)
+    }
+
+    /// The same, with the connection closed after them when `ended`.
+    fn received_until(bytes: &[u8], ended: bool) -> Option<Value> {
         crate::py::block_local(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let serve = async {
                 let mut stream = upgraded(&listener, "").await;
                 stream.write_all(bytes).await.unwrap();
+                if ended {
+                    stream.shutdown().await.unwrap();
+                }
                 stream
             };
             let (_stream, connected) = tokio::join!(serve, LocalSocket::connect(port));
@@ -1286,5 +1301,157 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
                 tokio::join!(upgraded(&listener, "x"), LocalSocket::connect(port));
             assert!(connected.is_err());
         });
+    }
+
+    /// One frame of the server; `wide` writes its length in more bytes than it needs.
+    fn server_frame(first: u8, payload: &[u8], wide: bool) -> Vec<u8> {
+        let size = payload.len();
+        let mut frame = vec![first];
+        if wide {
+            frame.push(127);
+            frame.extend((size as u64).to_be_bytes());
+        } else if size < 126 {
+            frame.push(size as u8);
+        } else {
+            frame.push(126);
+            frame.extend((size as u16).to_be_bytes());
+        }
+        [frame, payload.to_vec()].concat()
+    }
+
+    fn events() -> impl Strategy<Value = Value> {
+        let state = hello(true).remove(1);
+        let item = state["item"].clone();
+        prop_oneof![
+            odd(hello(true).remove(0)),
+            odd(state),
+            odd(json!({"type": "device_changed", "is_active": true, "device_name": "D"})),
+            odd(json!({"type": "queue_changed", "previous": [], "upcoming": [item]})),
+            odd(json!({"type": "playback_changed", "status": "playing"})),
+            odd(json!({"type": "track_changed", "item": item})),
+            odd(json!({"type": "volume_changed", "volume": 5})),
+            odd(json!({"type": "options_changed", "options": {"shuffle": true, "repeat": "off"}})),
+            odd(
+                json!({"type": "position_sync", "position": {"position_ms": 5, "timestamp_ms": 1, "speed": 1}})
+            ),
+            odd(json!({"type": "command_result", "command": "pause"})),
+            any_json(),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(generated())]
+
+        #[test]
+        fn the_state_is_read_after_any_damaged_event(
+            events in prop::collection::vec(events(), 1..8),
+            seek in any::<i64>(),
+        ) {
+            let client = SoloistClient::new(Box::new(|| None), Box::new(|| true));
+            client.connected.set(true);
+            for event in &events {
+                client.event(event);
+                if let Some(state) = client.snapshot() {
+                    prop_assert!(state["position"]["position_ms"].as_i64().is_some_and(|p| p >= 0));
+                    prop_assert!(state["is_active"].is_boolean() && state["device_name"].is_string());
+                }
+                client.accept_seek(seek);
+                client.snapshot();
+            }
+            for event in hello(true) {
+                client.event(&event);
+            }
+            let state = client.snapshot().unwrap();
+            prop_assert_eq!(&state["item"]["uri"], TRACK);
+            prop_assert_eq!((&state["volume"], &state["is_active"]), (&json!(55), &json!(true)));
+        }
+
+        #[test]
+        fn commands_carry_only_values_in_range(value in any_json(), n in -10.0..120.0) {
+            for command in ["pause", "play", "queue", "seek", "volume", "shuffle", "repeat", "x"] {
+                for value in [&value, &json!(n)] {
+                    let Ok(messages) = command_messages(command, value) else { continue };
+                    for (name, fields) in messages {
+                        let sent = match name {
+                            "set_volume" => fields["volume"].as_i64().is_some_and(|v| (0..=100).contains(&v)),
+                            "seek" => fields["position_ms"].as_i64().is_some_and(|v| v >= 0),
+                            "set_shuffle" => fields["enabled"].is_boolean(),
+                            "pause" | "play" => command == name && fields.is_empty(),
+                            _ => false,
+                        };
+                        prop_assert!(sent, "{} {:?}", name, fields);
+                    }
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(few())]
+
+        #[test]
+        fn a_message_in_any_frames_is_read_whole(
+            value in any_json(),
+            cuts in prop::collection::vec(any::<Index>(), 0..4),
+            control in prop::collection::vec(any::<u8>(), 0..126),
+            wide in any::<bool>(),
+            end in any::<Index>(),
+        ) {
+            let value = json!({"value": value});
+            let text = value.to_string().into_bytes();
+            let mut at: Vec<usize> = cuts.iter().map(|c| c.index(text.len())).collect();
+            at.extend([0, text.len()]);
+            at.sort();
+            let mut bytes = vec![];
+            for (i, part) in at.windows(2).enumerate() {
+                let last = if i + 2 == at.len() { 0x80 } else { 0 };
+                bytes.extend(server_frame(if i % 2 == 0 { 0x89 } else { 0x8a }, &control, false)); // a ping or a pong
+                bytes.extend(server_frame(last | u8::from(i == 0), &text[part[0]..part[1]], wide));
+            }
+            prop_assert_eq!(received(&bytes), Some(value));
+            prop_assert_eq!(received_until(&bytes[..end.index(bytes.len())], true), None);
+        }
+
+        #[test]
+        fn any_bytes_are_refused(bytes in any::<Vec<u8>>(), payload in any::<Vec<u8>>()) {
+            prop_assert_eq!(received_until(&bytes, true), None);
+            prop_assert_eq!(received_until(&server_frame(0x81, &payload, false), true), None);
+        }
+
+        #[test]
+        fn a_length_over_the_limit_is_refused_before_its_body(size in MAX_MESSAGE as u64 + 1.., first in any::<u8>()) {
+            let head = [[first, 127].as_slice(), &size.to_be_bytes()].concat();
+            prop_assert_eq!(received(&head), None);
+            let full = (MAX_MESSAGE as u64).to_be_bytes();
+            let later = [b"\x01\x01{\x80\x7f".as_slice(), &full].concat(); // only together too long
+            prop_assert_eq!(received(&later), None);
+        }
+
+        #[test]
+        fn any_other_upgrade_answer_is_refused(
+            bytes in any::<Vec<u8>>(),
+            near in "HTTP/1.1 101 x\r\n((Upgrade|Connection|Sec-WebSocket-Accept|ż)[: ](upgrade|websocket|x)?\r\n){0,5}",
+            blank in any::<bool>(),
+        ) {
+            for mut answer in [bytes, near.into_bytes()] {
+                if blank {
+                    answer.extend(b"\r\n\r\n");
+                }
+                let refused = crate::py::block_local(async {
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let port = listener.local_addr().unwrap().port();
+                    let serve = async {
+                        let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+                        read_request(&mut stream).await;
+                        stream.write_all(&answer).await.unwrap();
+                        stream.shutdown().await.unwrap();
+                        stream
+                    };
+                    let (_stream, connected) = tokio::join!(serve, LocalSocket::connect(port));
+                    connected.is_err()
+                });
+                prop_assert!(refused);
+            }
+        }
     }
 }

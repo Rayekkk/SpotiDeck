@@ -357,6 +357,8 @@ pub fn local_playback(data: &Value, device_id: &Value) -> Result<Value, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sp::tests::{any_json, generated, odd};
+    use proptest::prelude::*;
 
     #[test]
     fn media_reads_like_pythons() {
@@ -409,5 +411,133 @@ mod tests {
             cursor_value(&json!("17"), false).unwrap(),
             Some("17".into())
         );
+    }
+
+    fn items() -> impl Strategy<Value = Value> {
+        let image = json!([{"url": "https://image"}]);
+        let artists = json!([{"name": "A"}, {"name": "B"}]);
+        prop_oneof![
+            odd(
+                json!({"type": "track", "id": "a", "uri": "spotify:track:a", "name": "T", "artists": artists,
+                       "album": {"images": image}, "duration_ms": 1000, "is_playable": true, "is_local": false})
+            ),
+            odd(
+                json!({"type": "episode", "id": "a", "uri": "spotify:episode:a", "name": "E", "images": image,
+                       "show": {"name": "S"}, "resume_point": {"fully_played": false, "resume_position_ms": 5}})
+            ),
+            odd(
+                json!({"type": "playlist", "id": "a", "uri": "spotify:playlist:a", "name": "P", "images": image,
+                       "owner": {"id": "me", "display_name": "Me"}, "items": {"total": 3}, "snapshot_id": "v"})
+            ),
+            odd(
+                json!({"type": "show", "id": "a", "uri": "spotify:show:a", "name": "S", "images": image,
+                       "publisher": "P", "total_episodes": 4})
+            ),
+        ]
+    }
+
+    /// What the panel relies on in every item, or the error the caller turns into a sentence.
+    fn shown(item: Result<Value, Error>) -> Result<(), TestCaseError> {
+        match item {
+            Ok(Value::Null) => {}
+            Ok(item) => {
+                for key in ["id", "uri", "title", "subtitle"] {
+                    prop_assert!(item[key].is_string(), "{key} {item}");
+                }
+                prop_assert!(crate::sp::one_of(&item["kind"], KINDS));
+                let image = &item["image"];
+                prop_assert!(
+                    image.is_null() || image.as_str().is_some_and(|i| i.starts_with("https://"))
+                );
+            }
+            Err(e) => prop_assert!(["AttributeError", "TypeError"].contains(&e.name()), "{e:?}"),
+        }
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(generated())]
+
+        #[test]
+        fn odd_items_are_shown_or_refused(item in items(), any in any_json()) {
+            shown(media1(&item))?;
+            shown(media(&item, &any))?;
+            prop_assert_eq!(media1(&any).unwrap(), Value::Null); // no known type
+        }
+
+        #[test]
+        fn images_after_a_damaged_one_are_found(
+            before in prop::collection::vec(any_json(), 0..4),
+            after in prop::collection::vec(any_json(), 0..4),
+        ) {
+            let images = [before, vec![json!({"url": "https://image"})], after].concat();
+            prop_assert_eq!(image(&json!({"images": images})).unwrap(), json!("https://image"));
+        }
+
+        #[test]
+        fn an_odd_playback_is_shown_or_refused(
+            state in odd(json!({
+                "item": {"type": "track", "id": "a", "uri": "spotify:track:a", "name": "T", "artists": [{"name": "A"}]},
+                "is_playing": true, "progress_ms": 5, "shuffle_state": false, "repeat_state": "off",
+                "device": {"id": "d", "name": "D", "type": "Computer", "is_active": true, "volume_percent": 40},
+                "context": {"uri": "spotify:album:a"}, "actions": {"disallows": {"seeking": true}}, "timestamp": 1})),
+            any in any_json(),
+        ) {
+            let _ = playback(&any);
+            match playback(&state) {
+                Ok(state) => {
+                    prop_assert!(state["playing"].is_boolean() && state["shuffle"].is_boolean());
+                    shown(Ok(state["track"].clone()))?;
+                    let device = &state["device"];
+                    prop_assert!(device.is_null() || truthy(&device["id"]) && device["active"].is_boolean());
+                }
+                Err(e) => shown(Err(e))?,
+            }
+        }
+
+        #[test]
+        fn an_odd_local_playback_is_shown_or_refused(
+            state in odd(json!({
+                "status": "playing", "volume": 55, "position": {"position_ms": 5}, "device_name": "D",
+                "options": {"shuffle": true, "repeat": "off"}, "available_actions": {"pause": true},
+                "context": {"uri": "spotify:album:a"}, "received_at": 1, "revision": 2,
+                "item": {"uri": "spotify:track:a", "entity_type": "track", "decorations": {
+                    "identity": {"name": "T"}, "playback": {"duration_ms": 9, "content_ratings": ["explicit"]},
+                    "visual_identity": {"cover": [{"url": "https://image"}]},
+                    "creators": [{"entity": {"decorations": {"identity": {"name": "A"}}}}],
+                    "parent": {"entity": {"decorations": {"identity": {"name": "P"}}}}}}})),
+            any in any_json(),
+        ) {
+            let _ = local_playback(&any, &any);
+            match local_playback(&state, &json!(LOCAL_DEVICE)) {
+                Ok(state) => {
+                    prop_assert!(state["playing"].is_boolean() && state["shuffle"].is_boolean());
+                    prop_assert_eq!(&state["device"]["id"], LOCAL_DEVICE);
+                    shown(Ok(state["track"].clone()))?;
+                }
+                Err(e) => shown(Err(e))?,
+            }
+        }
+
+        #[test]
+        fn only_whole_values_from_the_panel_are_taken(
+            any in any_json(),
+            n in -2i64..200_000,
+            kind in "track|album|show|user|",
+            id in "[a-zA-Z0-9]{21,23}|[a-zA-Z0-9:/?ż]{20,22}",
+        ) {
+            for value in [any, json!(n), json!(n.to_string()), json!(id)] {
+                let page = int(&value).is_some_and(|n| (0..=100_000).contains(&n));
+                prop_assert_eq!(offset_value(&value).is_ok(), page);
+                if let Ok(Some(cursor)) = cursor_value(&value, false) {
+                    prop_assert!(value == json!(cursor) && cursor.bytes().all(|b| b.is_ascii_digit()));
+                }
+                prop_assert!(uri_value(&value, KINDS).is_err());
+            }
+            let whole = id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric());
+            prop_assert_eq!(item_id(&json!(id)).is_ok(), whole);
+            let uri = json!(format!("spotify:{kind}:{id}"));
+            prop_assert_eq!(uri_value(&uri, KINDS).is_ok(), whole && KINDS.contains(&kind.as_str()));
+        }
     }
 }

@@ -946,6 +946,8 @@ async fn read_head(stream: &mut tokio::net::TcpStream, limit: usize) -> Option<V
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::sp::tests::{any_json, few, generated, odd};
+    use proptest::prelude::*;
 
     /// Spotify for a test: its answers in order, each given once `gate` lets it through. `sent` holds what it was
     /// asked: the form of a token request, "METHOD /path?query body" of the Web API.
@@ -1312,5 +1314,95 @@ pub(crate) mod tests {
         });
         assert!(!spotify.connected());
         assert_eq!(on_disk(dir.path()), Value::Null);
+    }
+
+    proptest! {
+        #![proptest_config(generated())]
+
+        #[test]
+        fn header_numbers_are_read_in_any_form(n in any::<i64>(), text in any::<String>(), near in "[-+_0-9 ]{0,8}") {
+            prop_assert_eq!(py_int(&format!(" {n}\t")), Some(n));
+            for text in [text, near] {
+                if let Some(n) = py_int(&text) {
+                    prop_assert_eq!(py_int(&n.to_string()), Some(n));
+                    prop_assert!(text.bytes().any(|b| b.is_ascii_digit()));
+                }
+            }
+        }
+
+        #[test]
+        fn a_refusal_is_explained_whatever_else_it_holds(any in any_json()) {
+            let _ = (denial(&any), denial(&json!({"error": any})), token_error(&any));
+            let premium = json!({"error": {"reason": "PREMIUM_REQUIRED", "message": any}});
+            let unlisted = json!({"error": {"reason": any, "message": "User not registered"}});
+            prop_assert!(denial(&premium).is_some() && denial(&unlisted).is_some());
+        }
+    }
+
+    proptest! {
+        #![proptest_config(few())]
+
+        #[test]
+        fn a_request_head_is_read_to_its_blank_line(
+            head in prop::collection::vec("[ -~ż]{1,40}", 1..5),
+            rest in any::<Vec<u8>>(),
+            limit in 0usize..200,
+        ) {
+            let head = head.join("\r\n");
+            let whole = format!("{head}\r\n\r\n").into_bytes();
+            let read = |bytes: Vec<u8>, limit: usize| crate::py::block_local(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                let mut browser = tokio::net::TcpStream::connect(address).await.unwrap();
+                browser.write_all(&bytes).await.unwrap();
+                browser.shutdown().await.unwrap();
+                read_head(&mut listener.accept().await.unwrap().0, limit).await
+            });
+            let sent = [whole.clone(), rest].concat();
+            prop_assert_eq!(read(sent, limit), (head.len() <= limit).then_some(whole));
+            prop_assert_eq!(read(head.into_bytes(), 16384), None); // ended early
+        }
+
+        #[test]
+        fn any_other_callback_leaves_the_sign_in_open(
+            bytes in any::<Vec<u8>>(),
+            query in "(code=[a-z%&+]{0,3}&|state=[a-z%]{0,4}&|error=x&|[&=#%]){0,5}",
+            url in any::<String>(),
+        ) {
+            let dir = crate::py::Scratch::new();
+            let (spotify, fake) = signed_in(dir.path(), 9, &[]);
+            crate::py::block_local(async {
+                open_sign_in(&spotify);
+                prop_assert!(!spotify.answer_callback(&bytes).await.unwrap());
+                let page = format!("GET /callback?{query} HTTP/1.1\r\nHost: {REDIRECT_HOST}\r\n\r\n");
+                prop_assert!(spotify.answer_callback(page.as_bytes()).await.is_err());
+                prop_assert!(spotify.finish_auth(&url).await.is_err());
+                Ok(())
+            })?;
+            prop_assert!(spotify.pending() && fake.sent.borrow().is_empty());
+        }
+
+        #[test]
+        fn any_code_is_passed_on_and_an_odd_answer_keeps_the_account(
+            code in "\\PC{1,12}",
+            answer in prop_oneof![odd(rotated().1), any_json()],
+        ) {
+            let dir = crate::py::Scratch::new();
+            let (spotify, fake) = signed_in(dir.path(), 9, &[(200, answer.clone())]);
+            let url = format!("http://{REDIRECT_HOST}/callback?state=the-state&code={}", quote_plus(&code));
+            let finished = crate::py::block_local(async {
+                open_sign_in(&spotify);
+                spotify.finish_auth(&url).await
+            });
+            let sent = crate::sp::parse_qs(&fake.sent.borrow()[0]);
+            prop_assert!(sent.contains(&("code".into(), vec![code])));
+            match finished {
+                Ok(()) => {
+                    prop_assert!(answer["access_token"].is_string());
+                    prop_assert_eq!(&on_disk(dir.path()), &answer["refresh_token"]);
+                }
+                Err(_) => prop_assert_eq!(on_disk(dir.path()), json!("old")),
+            }
+        }
     }
 }

@@ -1149,6 +1149,8 @@ fn uid() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sp::tests::{any_json, cut, few, generated, odd};
+    use proptest::prelude::*;
 
     #[test]
     fn mpris_reads_like_2x() {
@@ -1249,5 +1251,146 @@ mod tests {
             .unwrap();
         assert_eq!(player.owned_device_id(), json!("desk"));
         assert_eq!(store.get("flatpak_device_id"), json!("desk"));
+    }
+
+    /// A value as busctl writes it.
+    fn wrapped(value: &Value) -> Value {
+        let data = match value {
+            Value::Array(list) => list.iter().map(wrapped).collect(),
+            Value::Object(map) => {
+                Value::Object(map.iter().map(|(k, v)| (k.clone(), wrapped(v))).collect())
+            }
+            other => other.clone(),
+        };
+        json!({"type": "v", "data": data})
+    }
+
+    fn output(binary: &str) -> Value {
+        json!({"type": "PipeWire:Interface:Node", "id": 5, "info": {"state": "running", "props": {
+            "media.class": "Stream/Output/Audio", "application.process.binary": binary, "client.id": 3}}})
+    }
+
+    proptest! {
+        #![proptest_config(generated())]
+
+        #[test]
+        fn an_ini_file_is_read_whole(
+            sections in prop::collection::btree_map(
+                "[A-Z][a-zż ]{0,5}[a-z]",
+                prop::collection::btree_map("[a-z][a-z-]{0,5}", "([!-~ż]([ -~ż]{0,8}[!-~ż])?)?", 0..4),
+                0..4,
+            ),
+            noise in "\n|# c\n|; [x]\n|  \n",
+        ) {
+            let mut text = noise.clone();
+            for (name, values) in &sections {
+                text += &format!("[{name}]\n{noise}");
+                for (key, value) in values {
+                    text += &format!("{} = {value}\n{noise}", key.to_uppercase());
+                }
+            }
+            let expected: Ini = sections.into_iter().map(|(n, v)| (n, v.into_iter().collect())).collect();
+            prop_assert_eq!(ini(&text, true), Some(expected.clone()));
+            prop_assert_eq!(ini(&text, false), Some(expected));
+        }
+
+        #[test]
+        fn any_text_is_read_as_ini_or_refused(text in any::<String>(), near in "([\\[\\]=:;# \t\r\nab]|\u{3000}){0,24}") {
+            for text in [text, near] {
+                let loose = ini(&text, false);
+                if let Some(strict) = ini(&text, true) {
+                    prop_assert_eq!(Some(strict), loose); // strict only refuses more
+                }
+            }
+        }
+
+        #[test]
+        fn bus_answers_are_unwrapped_at_every_depth(value in any_json()) {
+            prop_assert_eq!(unpack(wrapped(&value)), value);
+        }
+
+        #[test]
+        fn odd_player_properties_give_a_state_in_range(
+            props in odd(json!({
+                "PlaybackStatus": "Playing", "Volume": 0.5, "Position": 5_000_000, "Shuffle": true,
+                "LoopStatus": "Track", "CanPause": true, "CanSeek": true,
+                "Metadata": {"xesam:url": "https://open.spotify.com/track/0123456789abcdefABCDEF",
+                             "mpris:length": 90_000_000, "xesam:artist": ["A", "B"], "xesam:title": "T",
+                             "mpris:artUrl": "https://image"}})),
+            any in any_json(),
+        ) {
+            for props in [props, any] {
+                let state = convert_state(&props, &json!("D"), 1, mono());
+                prop_assert!((0..=100).contains(&state["volume"].as_i64().unwrap()));
+                let position = state["position"]["position_ms"].as_i64().unwrap();
+                prop_assert!(position >= 0);
+                let item = &state["item"];
+                if !item.is_null() {
+                    prop_assert_eq!(track_uri(&item["uri"]), item["uri"].as_str().map(str::to_owned));
+                    let duration = item["decorations"]["playback"]["duration_ms"].as_f64().unwrap();
+                    prop_assert!(duration == 0.0 || position as f64 <= duration);
+                }
+                let shown = crate::media::local_playback(&state, &json!(LOCAL)).unwrap();
+                prop_assert_eq!(shown["track"].is_null(), item.is_null());
+            }
+        }
+
+        #[test]
+        fn only_whole_track_addresses_are_taken(
+            any in any_json(),
+            before in "spotify:|https://open\\.spotify\\.com/|http://open\\.spotify\\.com/",
+            kind in "track|episode|album|",
+            id in "[a-zA-Z0-9]{21,23}",
+        ) {
+            prop_assert_eq!(track_uri(&any), None);
+            let good = !before.starts_with("http:") && ["track", "episode"].contains(&kind.as_str()) && id.len() == 22;
+            let expected = good.then(|| format!("spotify:{kind}:{id}"));
+            prop_assert_eq!(track_uri(&json!(format!("{before}{kind}/{id}"))), expected);
+            prop_assert_eq!(track_uri(&json!(format!("{before}{kind}/{id}?si=x"))), None);
+        }
+
+        #[test]
+        fn the_desktop_stream_is_found_next_to_damaged_objects(
+            mut objects in prop::collection::vec(prop_oneof![any_json(), odd(output("/usr/bin/game"))], 0..6),
+            at in any::<prop::sample::Index>(),
+        ) {
+            prop_assert!(!desktop_audio(&json!(objects), false));
+            objects.insert(at.index(objects.len() + 1), output("/app/bin/spotify"));
+            prop_assert!(desktop_audio(&json!(objects), true));
+        }
+    }
+
+    proptest! {
+        #![proptest_config(few())]
+
+        #[test]
+        fn the_instance_after_damaged_ones_is_found(
+            bytes in any::<Vec<u8>>(),
+            pid in any::<Vec<u8>>(),
+            at in any::<prop::sample::Index>(),
+            name in "[a-zż0-9]{1,6}",
+        ) {
+            let dir = crate::py::Scratch::new();
+            let (run, proc) = (dir.path().join("run"), dir.path().join("proc"));
+            let info = format!("[Application]\nname={APP}\n");
+            let start = cut(info.trim_end(), &at).as_bytes().to_vec();
+            let good = info.into_bytes();
+            let live = b"4000001".to_vec();
+            for (folder, info, pid) in [
+                ("1", bytes, live.clone()),
+                ("2", start, live.clone()),
+                ("3", good.clone(), pid),
+                (&format!("3{name}x"), good.clone(), live.clone()), // not an instance's name
+                ("4", good, live),
+            ] {
+                let folder = run.join(".flatpak").join(folder);
+                std::fs::create_dir_all(&folder).unwrap();
+                std::fs::write(folder.join("info"), info).unwrap();
+                std::fs::write(folder.join("pid"), pid).unwrap();
+            }
+            std::fs::create_dir_all(proc.join("4000001")).unwrap();
+            std::fs::write(proc.join("4000001/comm"), "bwrap\n").unwrap();
+            prop_assert_eq!(running_instance(&run, &proc), Some("4".into()));
+        }
     }
 }

@@ -1223,6 +1223,8 @@ fn registry_miss(line: &[u8]) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::sp::tests::{any_json, generated, odd};
+    use proptest::prelude::*;
 
     thread_local! {
         pub static FAKE: RefCell<Option<Rc<PipeWire>>> = const { RefCell::new(None) };
@@ -1345,6 +1347,20 @@ pub(crate) mod tests {
         assert_eq!(nodes[0].1.fingerprint.len(), 64);
     }
 
+    /// A monitor without its process.
+    fn unfed() -> GraphMonitor {
+        GraphMonitor {
+            objects: RefCell::new(Map::new()),
+            ready: Cell::new(false),
+            alive: Cell::new(true),
+            generation: Cell::new(0),
+            changed: Notify::new(),
+            pid: Cell::new(None),
+            reader: RefCell::new(None),
+            text: RefCell::new(String::new()),
+        }
+    }
+
     fn mixer(dir: &crate::py::Scratch) -> Rc<AudioMixer> {
         let store = Rc::new(Store::new(&dir.path().join("settings")).unwrap());
         AudioMixer::new(store, Box::new(|| None))
@@ -1398,16 +1414,7 @@ pub(crate) mod tests {
             {"type": "PipeWire:Interface:Node", "id": 30, "info": {"props": {"media.class": "Stream/Output/Audio", "object.serial": 300, "application.name": "Game"},
              "params": {"Props": [{"channelVolumes": [1, 1], "softVolumes": [1.0, 1.0], "channelMap": ["FL", "FR"]}]}}}
         ]);
-        let graph = Rc::new(GraphMonitor {
-            objects: RefCell::new(Map::new()),
-            ready: Cell::new(false),
-            alive: Cell::new(true),
-            generation: Cell::new(0),
-            changed: Notify::new(),
-            pid: Cell::new(None),
-            reader: RefCell::new(None),
-            text: RefCell::new(String::new()),
-        });
+        let graph = Rc::new(unfed());
         graph.feed(&objects.to_string()).unwrap();
         *mixer.graph.borrow_mut() = Some(graph);
         let (_, nodes) = parse_snapshot(&objects, None).unwrap();
@@ -1420,16 +1427,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_monitor_keeps_whole_updates_in_order() {
-        let graph = GraphMonitor {
-            objects: RefCell::new(Map::new()),
-            ready: Cell::new(false),
-            alive: Cell::new(true),
-            generation: Cell::new(0),
-            changed: Notify::new(),
-            pid: Cell::new(None),
-            reader: RefCell::new(None),
-            text: RefCell::new(String::new()),
-        };
+        let graph = unfed();
         graph
             .feed("[{\"id\": 1, \"type\": \"a\"}, {\"id\": 2, \"type\": \"b\"}]\n[{\"id\": 1, \"in")
             .unwrap();
@@ -1541,5 +1539,153 @@ pub(crate) mod tests {
             assert_eq!(pipewire.writes.get(), writes);
             assert_eq!([pipewire.gain(10), pipewire.gain(11)], [0.7, 0.3]);
         });
+    }
+
+    fn record() -> impl Strategy<Value = Value> {
+        let gains = prop::collection::vec((0.0..=10.0, 0.0..=10.0), 1..5);
+        let ids = any::<(u64, u64, u64)>();
+        (ids, "[0-9a-f]{64}", gains, any::<(bool, bool)>()).prop_map(
+            |((cookie, serial, id), fingerprint, gains, (mute, last_mute))| {
+                let (channels, last): (Vec<f64>, Vec<f64>) = gains.into_iter().unzip();
+                json!({"cookie": cookie, "serial": serial, "id": id, "kind": "soft", "fingerprint": fingerprint,
+                       "channels": channels, "last": last, "mute": mute, "lastMute": last_mute})
+            },
+        )
+    }
+
+    fn loaded(ledger: &[Value]) -> Vec<Value> {
+        let records = AudioMixer::load_records(&json!(ledger));
+        records.into_iter().map(Value::Object).collect()
+    }
+
+    proptest! {
+        #![proptest_config(generated())]
+
+        #[test]
+        fn streams_next_to_damaged_objects_are_read(
+            objects in prop::collection::vec(
+                prop_oneof![
+                    (0.0..=10.0, "\\PC{0,8}").prop_map(|(v, name)| (Some(v), stream(0, 0, &format!("Game {name}"), v))),
+                    odd(stream(5000, 5000, "Odd", 1.0)).prop_map(|o| (None, o)),
+                    any_json().prop_map(|o| (None, o)),
+                ],
+                0..8,
+            ),
+            pid in any::<Option<u64>>(),
+        ) {
+            let mut graph = vec![];
+            let mut expected = vec![];
+            for (i, (good, mut object)) in objects.into_iter().enumerate() {
+                if let Some(volume) = good {
+                    let (id, serial) = (1000 + i as u64, 2000 + i as u64);
+                    object["id"] = json!(id);
+                    object["info"]["props"]["object.serial"] = json!(serial.to_string());
+                    expected.push((id, (42, serial), vec![volume; 2]));
+                }
+                graph.push(object);
+            }
+            prop_assert!(parse_snapshot(&json!(graph), pid).is_err()); // no session to tell the streams apart by
+            graph.push(json!({"type": "PipeWire:Interface:Core", "id": 0, "info": {"cookie": 42}}));
+            let (cookie, nodes) = parse_snapshot(&json!(graph), pid).unwrap();
+            let read: Vec<_> = nodes
+                .into_iter()
+                .filter(|(_, n)| expected.iter().any(|e| e.1 == n.key()))
+                .map(|(key, n)| (n.id, key, n.volumes))
+                .collect();
+            prop_assert_eq!((cookie, read), (42, expected));
+        }
+
+        #[test]
+        fn the_monitor_reads_updates_cut_anywhere(
+            updates in prop::collection::vec(
+                prop::collection::vec(
+                    (0u64..5, prop::option::of(any_json()), prop::option::of(any_json())),
+                    0..4,
+                ),
+                0..5,
+            ),
+            cuts in prop::collection::vec(any::<prop::sample::Index>(), 0..6),
+        ) {
+            let mut expected: Vec<(u64, Value)> = vec![];
+            let mut text = String::new();
+            for update in &updates {
+                let mut items = vec![];
+                for (id, info, junk) in update {
+                    items.extend(junk.clone()); // without an id: skipped
+                    let object = match info {
+                        Some(info) => json!({"id": id, "type": "x", "info": info}),
+                        None => json!({"id": id, "info": null}),
+                    };
+                    match (info, expected.iter_mut().find(|(k, _)| k == id)) {
+                        (Some(_), Some(known)) => known.1 = object.clone(),
+                        (Some(_), None) => expected.push((*id, object.clone())),
+                        (None, _) => expected.retain(|(k, _)| k != id),
+                    }
+                    items.push(object);
+                }
+                text.push_str(&format!("{}\n", json!(items)));
+            }
+            let mut at: Vec<usize> = cuts.iter().map(|c| text.floor_char_boundary(c.index(text.len() + 1))).collect();
+            at.extend([0, text.len()]);
+            at.sort();
+            let graph = unfed();
+            for part in at.windows(2) {
+                prop_assert_eq!(graph.feed(&text[part[0]..part[1]]), Ok(()));
+            }
+            let objects: Vec<Value> = expected.into_iter().map(|(_, o)| o).collect();
+            prop_assert_eq!(graph.snapshot(), (!updates.is_empty()).then(|| json!(objects)));
+        }
+
+        #[test]
+        fn the_monitor_refuses_what_is_no_update(text in any::<String>(), value in any_json()) {
+            let _ = unfed().feed(&text);
+            prop_assert_eq!(unfed().feed(&value.to_string()).is_ok(), value.is_array());
+        }
+
+        #[test]
+        fn saved_restores_read_back_next_to_damaged_ones(
+            entries in prop::collection::vec(
+                prop_oneof![
+                    record().prop_map(|r| (true, r)),
+                    record().prop_flat_map(odd).prop_map(|r| (false, r)),
+                    any_json().prop_map(|r| (false, r)),
+                ],
+                0..8,
+            ),
+        ) {
+            let good: Vec<Value> = entries.iter().filter(|(good, _)| *good).map(|(_, r)| r.clone()).collect();
+            prop_assert_eq!(&loaded(&good), &good);
+            let all: Vec<Value> = entries.into_iter().map(|(_, r)| r).collect();
+            let read = loaded(&all);
+            let mut rest = read.iter();
+            prop_assert!(good.iter().all(|g| rest.any(|r| r == g)), "{:?}", read);
+            prop_assert_eq!(&loaded(&read), &read);
+        }
+
+        #[test]
+        fn only_plain_numbers_in_range_are_integers(any in any_json(), text in "[-+0-9 .]{0,21}", max in any::<u64>()) {
+            for value in [any, json!(text)] {
+                if let Some(n) = integer(&value, max) {
+                    prop_assert!(n <= max && crate::py::str_of(&value) == n.to_string());
+                }
+            }
+            prop_assert_eq!(integer(&json!(max), max), Some(max));
+            prop_assert_eq!(integer(&json!(max.to_string()), max), Some(max));
+        }
+    }
+
+    #[test]
+    fn graphs_and_ledgers_over_their_limits_are_refused() {
+        let core = json!({"type": "PipeWire:Interface:Core", "id": 0, "info": {"cookie": 42}});
+        assert!(parse_snapshot(&json!(vec![core.clone(); 8192]), None).is_ok());
+        assert!(parse_snapshot(&json!(vec![core; 8193]), None).is_err());
+        assert!(unfed().feed(&" ".repeat(MAX_PENDING + 1)).is_err());
+        let record = json!({"cookie": 1, "serial": 2, "id": 3, "kind": "soft", "fingerprint": "a".repeat(64),
+                            "channels": [1.0], "last": [0.5], "mute": false, "lastMute": false});
+        assert_eq!(
+            loaded(&vec![record.clone(); MAX_RECORDS]).len(),
+            MAX_RECORDS
+        );
+        assert!(loaded(&vec![record; MAX_RECORDS + 1]).is_empty());
     }
 }

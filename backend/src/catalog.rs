@@ -1063,6 +1063,8 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sp::tests::{any_json, few};
+    use proptest::prelude::*;
 
     #[test]
     fn playlist_entries_read_item_then_track() {
@@ -1308,5 +1310,36 @@ mod tests {
         });
         assert_eq!(fake.writes(), ["PUT /me/player/pause?device_id=phone"]);
         assert!(service.timer_error.borrow().is_none());
+    }
+
+    proptest! {
+        #![proptest_config(few())]
+
+        #[test]
+        fn songs_next_to_damaged_entries_are_listed(
+            entries in prop::collection::vec(
+                prop_oneof![
+                    Just((true, json!({"track": {"type": "track", "uri": SONG}}))),
+                    any_json().prop_map(|v| (false, v)),
+                    any_json().prop_map(|v| (false, json!({"track": v}))),
+                ],
+                0..8,
+            ),
+            next in any_json(),
+            any in any_json(),
+        ) {
+            let items: Vec<&Value> = entries.iter().map(|(_, e)| e).collect();
+            let page = json!({"items": items, "next": next, "total": 9});
+            let dir = crate::py::Scratch::new();
+            let (service, _) = signed_in(&dir, &[(200, page), (200, any)]);
+            crate::py::block_local(async {
+                let page = service.library(&json!("liked"), &json!(0)).await.unwrap();
+                let shown: Vec<&Value> = page["items"].as_array().unwrap().iter().map(|i| &i["position"]).collect();
+                let good: Vec<Value> = (0..entries.len()).filter(|i| entries[*i].0).map(|i| json!(i)).collect();
+                prop_assert_eq!(shown, good.iter().collect::<Vec<_>>());
+                let _ = service.library(&json!("albums"), &json!(0)).await;
+                Ok(())
+            })?;
+        }
     }
 }

@@ -172,6 +172,8 @@ fn create_private(directory: &Path) -> Result<(), Error> {
 mod tests {
     use super::*;
     use crate::py::Scratch;
+    use crate::sp::tests::{any_json, cut, few};
+    use proptest::prelude::*;
     use serde_json::json;
 
     #[test]
@@ -193,5 +195,55 @@ mod tests {
             "Cannot save account settings."
         );
         assert_eq!(store.get("k"), Value::Null);
+    }
+
+    /// Without the floats serde_json reads back one bit off, far below what any setting here needs.
+    fn exact() -> impl Strategy<Value = Value> {
+        any_json().prop_filter("read back one bit off", |v| {
+            serde_json::from_str::<Value>(&v.to_string()).is_ok_and(|read| read == *v)
+        })
+    }
+
+    proptest! {
+        #![proptest_config(few())]
+
+        #[test]
+        fn any_saved_value_reads_back(value in exact(), other in exact()) {
+            let dir = Scratch::new();
+            let folder = dir.path().join("settings");
+            let store = Store::new(&folder).unwrap();
+            store.update(&[("value", value.clone()), ("client_id", json!("a"))]).unwrap();
+            let again = Store::new(&folder).unwrap();
+            prop_assert_eq!(again.get("value"), value);
+            again.update(&[("other", other.clone())]).unwrap();
+            let last = Store::new(&folder).unwrap();
+            prop_assert_eq!((last.get("other"), last.get("client_id")), (other, json!("a")));
+        }
+
+        #[test]
+        fn a_damaged_file_comes_back_from_its_copy_or_starts_signed_out(
+            bytes in any::<Vec<u8>>(),
+            foreign in any_json().prop_filter("not settings", |v| !v.is_object()),
+            at in any::<prop::sample::Index>(),
+        ) {
+            let dir = Scratch::new();
+            let folder = dir.path().join("settings");
+            let saved = [("refresh_token", json!("token")), ("client_id", json!("ż"))];
+            Store::new(&folder).unwrap().update(&saved).unwrap();
+            let path = folder.join("account.json");
+            let copy = folder.join("account.json.last-good");
+            let good = std::fs::read_to_string(&path).unwrap();
+            let start = cut(good.trim_end(), &at).as_bytes().to_vec();
+            for damaged in [bytes, foreign.to_string().into_bytes(), start] {
+                std::fs::write(&path, &damaged).unwrap();
+                std::fs::write(&copy, &good).unwrap();
+                prop_assert_eq!(Store::new(&folder).unwrap().get("refresh_token"), json!("token"));
+                std::fs::write(&path, &damaged).unwrap();
+                std::fs::write(&copy, &damaged).unwrap();
+                let store = Store::new(&folder).unwrap();
+                prop_assert_eq!(store.get("refresh_token"), Value::Null);
+                store.update(&saved).unwrap(); // and it can sign in again
+            }
+        }
     }
 }

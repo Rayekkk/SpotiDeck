@@ -1159,6 +1159,9 @@ pub fn runtime_text(path: &Path) -> Option<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::sp::tests::{few, generated};
+    use proptest::prelude::*;
+    use proptest::sample::Index;
 
     /// `player` as it is while Soloist runs, over a client connected to a test server.
     pub fn runs(player: &Soloist, local: Rc<SoloistClient>) {
@@ -1256,5 +1259,82 @@ pub(crate) mod tests {
         assert!(!home.join("session").exists() && home.join("player").exists());
         assert_eq!(store.get("soloist_key"), Value::Null);
         assert_eq!(player.status()["paired"], json!(false));
+    }
+
+    proptest! {
+        #![proptest_config(generated())]
+
+        #[test]
+        fn a_build_date_is_found_in_any_text(
+            day in 10957i64..47482, // 2000 to 2099
+            seconds in 1_600_000_000i64..2_000_000_000,
+            before in "([a-zż (]|12 ){0,8}",
+            after in "([a-zż )]| 34){0,8}",
+        ) {
+            let date = crate::sp::iso_date(day);
+            prop_assert_eq!(build_date(&format!("{before}{date}{after}")), Some(day));
+            prop_assert_eq!(build_date(&format!("{before}{seconds}{after}")), Some(seconds / 86400));
+            prop_assert_eq!(build_date(&format!("{seconds} {date}")), Some(day));
+        }
+
+        #[test]
+        fn any_version_text_gives_a_plausible_day_or_none(text in any::<String>(), near in "([0-9-]|20|-|ż){0,24}") {
+            for text in [text, near] {
+                prop_assert!(build_date(&text).is_none_or(|day| (10957..47482).contains(&day)));
+            }
+        }
+    }
+
+    /// What `extract_binary` writes for this download.
+    fn extracted(download: &[u8]) -> Result<Vec<u8>, Error> {
+        let dir = crate::py::Scratch::new();
+        let (from, to) = (dir.path().join("a.tgz"), dir.path().join("soloist"));
+        std::fs::write(&from, download).unwrap();
+        let mut output = std::fs::File::create(&to).unwrap();
+        extract_binary(&mut std::fs::File::open(&from).unwrap(), &mut output)?;
+        Ok(std::fs::read(&to).unwrap())
+    }
+
+    proptest! {
+        #![proptest_config(few())]
+
+        #[test]
+        fn the_program_is_taken_whole_from_the_download_or_not_at_all(
+            body in prop::collection::vec(any::<u8>(), 12..3000),
+            others in prop::collection::vec(("[a-z]{1,6}", any::<Vec<u8>>()), 0..4),
+            place in any::<Index>(),
+            at in any::<Index>(),
+            bytes in any::<Vec<u8>>(),
+        ) {
+            let program = [b"\x7fELF".as_slice(), &body].concat();
+            let mut files: Vec<_> = others.into_iter().map(|(n, d)| (format!("docs/{n}"), d)).collect();
+            files.insert(place.index(files.len() + 1), ("build/soloist".into(), program.clone()));
+            let mut bundle = tar::Builder::new(flate2::write::GzEncoder::new(vec![], flate2::Compression::fast()));
+            for (name, data) in &files {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                bundle.append_data(&mut header, name, data.as_slice()).unwrap();
+            }
+            let download = bundle.into_inner().unwrap().finish().unwrap();
+            prop_assert_eq!(&extracted(&download).unwrap(), &program);
+            if let Ok(read) = extracted(&download[..at.index(download.len())]) {
+                prop_assert_eq!(&read, &program); // only the end of the archive is missing
+            }
+            prop_assert!(extracted(&bytes).is_err());
+        }
+
+        #[test]
+        fn runtime_files_give_short_plain_text_or_nothing(
+            bytes in any::<Vec<u8>>(),
+            text in "[ \n]{0,2}[!-~]{0,62}[ \n]{0,2}",
+        ) {
+            let dir = crate::py::Scratch::new();
+            let path = dir.path().join("ws.port");
+            prop_assert_eq!(runtime_text(&path), None);
+            std::fs::write(&path, &bytes).unwrap();
+            prop_assert!(runtime_text(&path).is_none_or(|t| t.is_ascii() && t.len() <= 64));
+            std::fs::write(&path, &text).unwrap();
+            prop_assert_eq!(runtime_text(&path), (text.len() <= 64).then(|| text.trim().to_owned()));
+        }
     }
 }
