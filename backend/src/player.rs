@@ -1814,3 +1814,661 @@ pub(crate) mod tests {
         });
     }
 }
+
+/// The player with a program of the test's own in place of Soloist.
+#[cfg(all(test, target_os = "linux"))]
+mod program_tests {
+    use super::tests::{player, process, soon, until};
+    use super::*;
+    use crate::soloist::tests::Server;
+    use crate::sp::code;
+    use crate::testing::{Scratch, block_local};
+
+    /// A player whose program is a script. It runs `version`, `setup` or `play` from the test's folder; a `play` that
+    /// ends with STAY runs until that folder is gone, so none outlives its test.
+    struct Fake {
+        player: Rc<Soloist>,
+        dir: Scratch,
+    }
+
+    const STAY: &str = "echo > ready; while [ -e calls ]; do sleep 0.05; done";
+    const KEY: &str = "the-secret-key";
+    const STOPPED: &str =
+        "The local player stopped. Check your key and update the player in Settings.";
+    const EXPIRED: &str = "This Spotify player build has expired. Install an update in Settings.";
+
+    impl Fake {
+        fn new() -> Self {
+            let dir = Scratch::new();
+            let player = player(&dir);
+            player.store.update(&[("soloist_key", json!(KEY))]).unwrap();
+            let fake = Self { player, dir };
+            let program = "case $1 in --version) . ./version ;; setup-api-key) . ./setup ;; \
+                           *) printf '%s\\n' \"$@\" > args; echo >> calls; . ./play ;; esac";
+            let path = fake.dir.path().display();
+            fake.write(
+                "program",
+                &format!("#!/bin/sh\ncd '{path}' || exit 1\n{program}\n"),
+            );
+            fake.write("version", "echo soloist 2.0 build 2026-11-20");
+            fake.write("setup", "echo \"$*\" > setup-args; cat > key");
+            fake.write("play", STAY);
+            std::fs::create_dir_all(fake.dir.path().join("p/player")).unwrap();
+            // `install` writes it: a file this process writes could still be open in a program that another test starts
+            // at that moment, and then it does not run ("Text file busy")
+            let mut copy = std::process::Command::new("install");
+            copy.args(["-m", "700"])
+                .arg(fake.dir.path().join("program"));
+            assert!(copy.arg(&fake.player.binary).status().unwrap().success());
+            fake
+        }
+
+        fn write(&self, name: &str, text: &str) {
+            std::fs::write(self.dir.path().join(name), text).unwrap();
+        }
+
+        fn read(&self, name: &str) -> String {
+            std::fs::read_to_string(self.dir.path().join(name)).unwrap_or_default()
+        }
+
+        fn has(&self, name: &str) -> bool {
+            self.dir.path().join(name).exists()
+        }
+
+        /// How many times the player was started.
+        fn starts(&self) -> usize {
+            self.read("calls").len()
+        }
+
+        /// Its arguments, read once it runs.
+        async fn args(&self) -> Vec<String> {
+            until("ready", || self.has("ready")).await;
+            std::fs::remove_file(self.dir.path().join("ready")).unwrap();
+            self.read("args").lines().map(str::to_owned).collect()
+        }
+
+        fn process(&self) -> Rc<Proc> {
+            self.player.process.borrow().clone().unwrap()
+        }
+
+        fn local(&self) -> Rc<SoloistClient> {
+            self.player.local.borrow().clone().unwrap()
+        }
+
+        async fn start(&self) {
+            soon(self.player.start(false)).await.unwrap();
+        }
+
+        async fn stop(&self) {
+            soon(self.player.stop(false)).await.unwrap();
+        }
+
+        /// The players started from now on name `server` as their local API.
+        fn serves(&self, server: &Server) {
+            let port = server.port;
+            let files = "echo 127.0.0.1 > p/session/ws.addr; echo $$ > p/session/soloist.pid";
+            self.write(
+                "play",
+                &format!("{files}; echo {port} > p/session/ws.port; {STAY}"),
+            );
+        }
+
+        /// Until the player's state was read over its local API.
+        async fn connected(&self) {
+            until("a connection", || {
+                let local = self.player.local.borrow().clone();
+                local.is_some_and(|l| l.snapshot().is_some())
+            })
+            .await;
+        }
+
+        /// Until the end of the player is dealt with.
+        async fn watched(&self) {
+            until("the end of the player", || {
+                let monitor = self.player.monitor.borrow();
+                monitor.as_ref().is_some_and(JoinHandle::is_finished)
+            })
+            .await;
+        }
+    }
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            if let Some(process) = self.player.process.borrow().as_ref() {
+                process.signal(true);
+            }
+        }
+    }
+
+    fn plays(test: impl AsyncFnOnce(&Fake)) {
+        if nix::unistd::geteuid().is_root() {
+            return; // Soloist never starts as root
+        }
+        block_local(async { test(&Fake::new()).await });
+    }
+
+    /// Moves the clock of the waits (not `mono`).
+    async fn skip(seconds: f64) {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs_f64(seconds)).await;
+        tokio::time::resume();
+    }
+
+    #[test]
+    fn the_key_goes_to_the_player_on_stdin_only() {
+        plays(async |fake| {
+            let path = |name: &str| fake.dir.path().join(name).display().to_string();
+            let expected = [
+                "--device-name",
+                "SpotiDeck",
+                "--data-dir",
+                &path("p/session"),
+                "--cache-dir",
+                &path("p/cache"),
+                "--cache-size",
+                "256",
+                "--initial-volume",
+                "50",
+                "--ws",
+                "127.0.0.1:0",
+            ];
+            fake.start().await;
+            assert_eq!(fake.args().await, expected);
+            assert_eq!(fake.read("key"), KEY);
+            let setup = format!("setup-api-key --data-dir {}\n", path("p/session"));
+            assert_eq!(fake.read("setup-args"), setup);
+            assert!(fake.player.running());
+            assert!(!fake.player.status().to_string().contains(KEY));
+            fake.stop().await;
+
+            // a build without setup-api-key
+            fake.write("setup", "exit 2");
+            fake.start().await;
+            let args = fake.args().await;
+            assert_eq!(args[2..4], ["--api-key", KEY]);
+            assert_eq!([&args[..2], &args[4..]].concat(), expected);
+            fake.stop().await;
+        });
+    }
+
+    #[test]
+    fn the_player_starts_at_the_volume_of_the_balance() {
+        plays(async |fake| {
+            for (mode, balance, volume) in [
+                ("balance", json!(0), "0"),
+                ("balance", json!(30), "60"),
+                ("balance", json!(80), "100"),
+                ("balance", json!(101), "50"),
+                ("balance", json!(-1), "50"),
+                ("volume", json!(30), "50"),
+            ] {
+                let settings = [("audio_mode", json!(mode)), ("audio_balance", balance)];
+                fake.player.store.update(&settings).unwrap();
+                fake.start().await;
+                let args = fake.args().await;
+                let at = args.iter().position(|a| a == "--initial-volume").unwrap();
+                assert_eq!(args[at + 1], volume, "{settings:?}");
+                fake.stop().await;
+            }
+        });
+    }
+
+    #[test]
+    fn the_players_programs_run_in_the_users_session() {
+        const CHILD: &str = "SPOTIDECK_TEST_HOME";
+        if std::env::var_os(CHILD).is_none() {
+            // HOME belongs to the whole process: the test runs again in one that has only this test.
+            let mut again = std::process::Command::new(std::env::current_exe().unwrap());
+            again.env(CHILD, "1").env("HOME", "/nowhere");
+            let name = "player::program_tests::the_players_programs_run_in_the_users_session";
+            crate::testing::run_alone(again, name);
+            return;
+        }
+        plays(async |fake| {
+            for name in ["version", "setup", "play"] {
+                let script = fake.read(name);
+                fake.write(name, &format!("echo \"$HOME\" > {name}-home; {script}"));
+            }
+            soon(fake.player.initialize()).await;
+            fake.start().await;
+            fake.args().await;
+            let env = dk::process::session_env(&[]);
+            let home = env[std::ffi::OsStr::new("HOME")].to_string_lossy();
+            assert_ne!(home, "/nowhere");
+            for name in ["version", "setup", "play"] {
+                assert_eq!(fake.read(&format!("{name}-home")).trim(), home, "{name}");
+            }
+            fake.stop().await;
+        });
+    }
+
+    #[test]
+    fn a_build_lasts_90_days_from_its_date() {
+        plays(async |fake| {
+            for (script, until) in [
+                ("echo soloist 2.0 build 2026-11-20", json!("2027-02-18")),
+                ("echo soloist 2.0 build 2026-11-20 >&2", json!("2027-02-18")),
+                ("echo build 2026-11-20; exit 10", Value::Null),
+                ("echo build 2026-11-20; exit 3", Value::Null),
+                ("echo soloist 2.0", Value::Null),
+            ] {
+                fake.player.build_expired.set(false);
+                fake.write("version", script);
+                soon(fake.player.initialize()).await;
+                let status = fake.player.status();
+                assert_eq!(status["buildValidUntil"], until, "{script}");
+                // the date itself is checked against today elsewhere
+                let refused = fake.player.build_expired.get();
+                assert_eq!(refused, script.ends_with("exit 10"), "{script}");
+            }
+        });
+    }
+
+    #[test]
+    fn nothing_runs_on_an_unsupported_handheld() {
+        plays(async |fake| {
+            let store = fake.player.store.clone();
+            let mut player = Soloist::new(store, &fake.dir.path().join("p"));
+            Rc::get_mut(&mut player).unwrap().supported = false;
+            soon(player.initialize()).await;
+            assert_eq!(player.status()["buildValidUntil"], Value::Null);
+            assert!(soon(player.start(false)).await.is_err());
+            assert_eq!(fake.starts(), 0);
+        });
+    }
+
+    #[test]
+    fn a_start_that_is_not_safe_or_not_ready_runs_nothing() {
+        use std::os::unix::fs::symlink;
+        plays(async |fake| {
+            let player = &fake.player;
+            let refused = async |what: &str| {
+                assert!(soon(player.start(true)).await.is_err(), "{what}");
+                assert!(player.process.borrow().is_none(), "{what}");
+                assert_eq!(player.store.get("player_enabled"), Value::Null, "{what}");
+                assert_eq!(fake.starts(), 0, "{what}");
+            };
+            player.store.update(&[("soloist_key", json!(""))]).unwrap();
+            refused("no key").await;
+            player.store.update(&[("soloist_key", json!(KEY))]).unwrap();
+            let (binary, kept) = (&player.binary, fake.dir.path().join("kept"));
+            std::fs::rename(binary, &kept).unwrap();
+            assert_eq!(player.status()["installed"], json!(false));
+            refused("not installed").await;
+            symlink(&kept, binary).unwrap();
+            assert_eq!(player.status()["installed"], json!(false));
+            refused("a link to a program").await;
+            std::fs::remove_file(binary).unwrap();
+            std::fs::rename(&kept, binary).unwrap();
+            assert_eq!(player.status()["installed"], json!(true));
+
+            // a link to a folder beside it
+            let session = fake.dir.path().join("p/session");
+            let beside = fake.dir.path().join("p/beside");
+            std::fs::create_dir(&beside).unwrap();
+            fake.write("p/beside/file", "kept");
+            symlink(&beside, &session).unwrap();
+            refused("a link to a session").await;
+            assert!(soon(player.forget_session()).await.is_err());
+            assert_eq!(fake.read("p/beside/file"), "kept");
+            assert_eq!(player.store.get("soloist_key"), json!(KEY));
+            let unset = [("player_enabled", Value::Null)];
+            player.store.update(&unset).unwrap();
+            std::fs::remove_file(&session).unwrap();
+
+            // old discovery files that cannot be removed would lead to another player
+            std::fs::create_dir_all(session.join("ws.port")).unwrap();
+            refused("an old port that stays").await;
+            std::fs::remove_dir(session.join("ws.port")).unwrap();
+            symlink("nowhere", session.join("ws.port")).unwrap();
+            refused("a link to a port").await;
+        });
+    }
+
+    #[test]
+    fn a_player_that_keeps_crashing_is_started_again_three_times_with_pauses() {
+        plays(async |fake| {
+            let player = &fake.player;
+            fake.write("play", "exit 3");
+            fake.start().await;
+            let mut began = tokio::time::Instant::now();
+            for (done, delay) in [1, 3, 10].into_iter().enumerate() {
+                until("a crash", || player.attempts.get() == done + 1).await;
+                assert_eq!(player.status()["recovering"], json!(true));
+                assert_eq!(player.status()["error"], json!(STOPPED));
+                let delay = Duration::from_secs(delay);
+                let early = began + delay - Duration::from_millis(20);
+                tokio::time::pause();
+                let left = early.saturating_duration_since(tokio::time::Instant::now());
+                tokio::time::advance(left).await;
+                for _ in 0..20 {
+                    tokio::task::yield_now().await;
+                }
+                assert!(player.lock.try_lock().is_ok(), "started before {delay:?}");
+                assert_eq!(fake.starts(), done + 1);
+                began = tokio::time::Instant::now();
+                tokio::time::advance(delay).await;
+                tokio::time::resume();
+                until("a new start", || fake.starts() == done + 2).await;
+            }
+            until("the last crash", || {
+                !player.recovering.get() && !player.running()
+            })
+            .await;
+            fake.watched().await;
+            assert_eq!(player.status()["recovering"], json!(false));
+            assert_eq!(player.status()["error"], json!(STOPPED));
+            assert!(!player.recovery_pending());
+            skip(60.0).await;
+            assert_eq!(fake.starts(), 4);
+        });
+    }
+
+    #[test]
+    fn only_a_crash_that_a_new_start_can_mend_leads_to_one() {
+        let split = "printf 'Invalid API' >&2; sleep 0.1; printf ' key' >&2; exit 3";
+        let cases = [
+            // what it does, how long it ran, earlier recoveries, started again
+            ("exit 3", 0.0, 0, true),
+            ("exit 0", 0.0, 0, false),
+            ("exit 10", 0.0, 0, false),
+            ("exit 10", 60.0, 0, false),
+            ("exit 1", 0.0, 0, false), // a bad key or setup
+            ("exit 1", 60.0, 0, true),
+            ("kill -HUP $$", 0.0, 0, true), // signal 1 is not exit code 1
+            ("kill -USR1 $$", 0.0, 0, true), // signal 10 is not exit code 10
+            ("echo Invalid API key >&2; exit 3", 60.0, 0, false),
+            (split, 60.0, 0, false),
+            ("echo No audio device >&2; exit 3", 60.0, 0, true),
+            ("exit 3", 200.0, 3, false),
+            ("exit 3", 400.0, 3, true), // it worked again in between
+        ];
+        plays(async |fake| {
+            let player = &fake.player;
+            for (n, (script, ran, attempts, again)) in cases.into_iter().enumerate() {
+                let what = format!("{script}, {ran} s, {attempts}");
+                player.build_expired.set(false);
+                fake.write("play", script);
+                fake.start().await;
+                player.started_at.set(player.started_at.get() - ran);
+                player.attempts.set(attempts);
+                fake.watched().await;
+                let expired = script == "exit 10";
+                let message = if expired { EXPIRED } else { STOPPED };
+                let status = player.status();
+                assert_eq!(status["error"], json!(message), "{what}");
+                assert_eq!(status["buildExpired"], json!(expired), "{what}");
+                assert_eq!(status["recovering"], json!(again), "{what}");
+                assert_eq!(player.recovery_pending(), again, "{what}");
+                // Stop, also during the pause before a new start
+                fake.stop().await;
+                assert_eq!(player.status()["recovering"], json!(false), "{what}");
+                assert_eq!(player.status()["error"], Value::Null, "{what}");
+                skip(20.0).await;
+                assert!(!player.recovery_pending(), "{what}");
+                assert_eq!(fake.starts(), n + 1, "{what}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_player_no_longer_wanted_is_not_started_again() {
+        plays(async |fake| {
+            let player = &fake.player;
+            fake.write("play", "exit 3");
+            // no longer wanted when it ends
+            fake.start().await;
+            player.wanted.set(false);
+            fake.watched().await;
+            assert!(player.recovery.borrow().is_none());
+            assert_eq!(player.status()["error"], Value::Null);
+            // replaced when it ends
+            fake.start().await;
+            player.generation.set(player.generation.get() + 1);
+            fake.watched().await;
+            assert!(player.recovery.borrow().is_none());
+            // no longer wanted, or replaced, after the pause
+            type Change = fn(&Soloist);
+            let changes: [Change; 2] = [
+                |p| p.wanted.set(false),
+                |p| p.generation.set(p.generation.get() + 1),
+            ];
+            for (n, change) in changes.into_iter().enumerate() {
+                fake.start().await;
+                until("the pause", || player.attempts.get() == 1).await;
+                change(player);
+                skip(1.0).await;
+                until("the end of the recovery", || {
+                    let recovery = player.recovery.borrow();
+                    recovery.as_ref().is_some_and(JoinHandle::is_finished)
+                })
+                .await;
+                assert_eq!(fake.starts(), n + 3);
+            }
+        });
+    }
+
+    #[test]
+    fn a_recovery_that_cannot_start_the_player_says_so() {
+        plays(async |fake| {
+            let player = &fake.player;
+            fake.write("play", "exit 3");
+            fake.start().await;
+            until("the pause", || player.attempts.get() == 1).await;
+            std::fs::remove_file(&player.binary).unwrap();
+            skip(1.0).await;
+            until("the failure", || !player.recovering.get()).await;
+            let error = "The local player could not recover. Start it again from Settings.";
+            assert_eq!(player.status()["error"], json!(error));
+            assert_eq!(fake.starts(), 1);
+        });
+    }
+
+    #[test]
+    fn a_player_that_ignores_stop_is_killed() {
+        plays(async |fake| {
+            fake.write("play", &format!("trap 'echo > asked' TERM; {STAY}"));
+            fake.start().await;
+            fake.args().await;
+            let process = fake.process();
+            soon(async {
+                tokio::join!(fake.stop(), async {
+                    until("the request", || fake.has("asked")).await;
+                    assert!(process.returncode().is_none());
+                    skip(5.0).await;
+                })
+            })
+            .await;
+            assert_eq!(process.returncode(), Some(-9));
+            assert!(!fake.player.running());
+        });
+    }
+
+    #[test]
+    fn the_unload_gives_the_player_one_second_and_then_kills_it() {
+        plays(async |fake| {
+            // the shell answers the signal once its `sleep` ends
+            fake.write(
+                "play",
+                &format!("trap 'echo > closed; exit 0' TERM; {STAY}"),
+            );
+            fake.start().await;
+            fake.args().await;
+            let process = fake.process();
+            soon(fake.player.abandon(None)).await;
+            assert_eq!(soon(process.wait(30.0)).await, Some(0));
+            assert!(fake.has("closed"), "killed before it could close");
+        });
+        plays(async |fake| {
+            fake.write("play", &format!("trap '' TERM; {STAY}"));
+            fake.start().await;
+            fake.args().await;
+            let process = fake.process();
+            let restored = Rc::new(Cell::new(None));
+            let at = restored.clone();
+            let mixer = Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs_f64(STOP_SECONDS + 0.1)).await;
+                tokio::time::pause(); // any more waiting moves the clock at once
+                at.set(Some(tokio::time::Instant::now()));
+            });
+            soon(fake.player.abandon(Some(mixer))).await;
+            let waited = restored.get().unwrap().elapsed();
+            tokio::time::resume();
+            assert!(waited < Duration::from_millis(500), "{waited:?}");
+            assert_eq!(soon(process.wait(30.0)).await, Some(-9));
+        });
+    }
+
+    #[test]
+    fn a_player_that_cannot_sign_in_is_restarted_twice_at_most() {
+        plays(async |fake| {
+            let server = Server::start(false).await;
+            fake.serves(&server);
+            fake.start().await;
+            for round in 1..=3 {
+                fake.connected().await;
+                assert_eq!(fake.player.status()["paired"], json!(true));
+                let local = fake.local();
+                local.event(&json!({"type": "auth_state", "logged_in": false}));
+                fake.player.started_at.set(mono() - 60.0);
+                let process = fake.process();
+                let done = soon(fake.player.recover_login(Rc::new(|| true))).await;
+                assert_eq!(done.unwrap(), round < 3, "{round}");
+                assert_eq!(process.returncode().is_some(), round < 3, "{round}");
+                assert!(fake.player.running(), "{round}");
+            }
+            assert_eq!(fake.starts(), 3);
+            fake.stop().await;
+            assert!(server.commands.borrow().is_empty());
+        });
+    }
+
+    #[test]
+    fn a_restart_that_is_cancelled_starts_nothing() {
+        plays(async |fake| {
+            let server = Server::start(false).await;
+            fake.serves(&server);
+            let waits = "until [ -e go ] || [ ! -e calls ]; do sleep 0.02; done";
+            let trap = format!("trap 'echo > asked; {waits}; exit 0' TERM");
+            fake.write("play", &format!("{trap}; {}", fake.read("play")));
+            for (n, caller_stays) in [true, false].into_iter().enumerate() {
+                fake.start().await;
+                fake.connected().await;
+                let local = fake.local();
+                local.event(&json!({"type": "auth_state", "logged_in": false}));
+                fake.player.started_at.set(mono() - 60.0);
+                let allowed = Rc::new(Cell::new(true));
+                let asked = allowed.clone();
+                let mut restart = Box::pin(fake.player.recover_login(Rc::new(move || asked.get())));
+                tokio::select! {
+                    _ = &mut restart => panic!("it did not wait for the player"),
+                    () = until("the request", || fake.has("asked")) => {}
+                }
+                if caller_stays {
+                    allowed.set(false);
+                    fake.write("go", "");
+                    assert!(!soon(restart).await.unwrap());
+                } else {
+                    drop(restart);
+                    fake.write("go", "");
+                }
+                let _done = soon(fake.player.lock.lock()).await;
+                assert!(!fake.player.running());
+                assert_eq!(fake.starts(), n + 1);
+                for name in ["go", "asked"] {
+                    std::fs::remove_file(fake.dir.path().join(name)).unwrap();
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn only_the_current_player_is_saved_as_signed_in() {
+        plays(async |fake| {
+            let server = Server::start(true).await;
+            fake.serves(&server);
+            fake.start().await;
+            fake.connected().await;
+            let (player, local, own) = (&fake.player, fake.local(), fake.process());
+            let signs_in = || {
+                let unpaired = [("soloist_paired", json!(false))];
+                player.store.update(&unpaired).unwrap();
+                local.on_login.borrow().as_ref().unwrap()();
+                player.status()["paired"] == json!(true)
+            };
+            assert!(signs_in());
+            player.generation.set(player.generation.get() + 1);
+            assert!(!signs_in(), "a newer start");
+            player.generation.set(player.generation.get() - 1);
+            *player.process.borrow_mut() = Some(process());
+            assert!(!signs_in(), "another process");
+            *player.process.borrow_mut() = Some(own);
+            *player.local.borrow_mut() = None;
+            assert!(!signs_in(), "another client");
+            *player.local.borrow_mut() = Some(local.clone());
+            assert!(signs_in());
+            assert_eq!(player.status()["error"], Value::Null);
+            fake.stop().await;
+        });
+    }
+
+    #[test]
+    fn a_lost_connection_comes_back_only_to_the_current_player() {
+        plays(async |fake| {
+            let server = Server::start(true).await;
+            fake.serves(&server);
+            let player = &fake.player;
+            for what in ["stopped", "a newer start", "another process"] {
+                server.hang_up.set(false);
+                fake.start().await;
+                fake.connected().await;
+                let (local, own) = (fake.local(), fake.process());
+                let (generation, starts) = (player.generation.get(), fake.starts());
+                match what {
+                    "stopped" => player.wanted.set(false),
+                    "a newer start" => player.generation.set(generation + 1),
+                    _ => *player.process.borrow_mut() = Some(process()),
+                }
+                server.hang_up.set(true);
+                let sent = local.request("pause", Default::default(), false, None);
+                assert!(soon(sent).await.is_err(), "{what}");
+                // more than 15 s when it tries again until it gives up
+                let ended = until("the end", || local.task_running() == Some(false));
+                let ended = tokio::time::timeout(Duration::from_secs(10), ended).await;
+                *player.process.borrow_mut() = Some(own.clone());
+                assert!(ended.is_ok(), "{what}");
+
+                player.wanted.set(true);
+                player.generation.set(generation);
+                // Start connects again to a player that still runs
+                server.hang_up.set(false);
+                fake.start().await;
+                fake.connected().await;
+                assert!(Rc::ptr_eq(&own, &fake.process()), "{what}");
+                assert_eq!(fake.starts(), starts, "{what}");
+                fake.stop().await;
+            }
+        });
+    }
+
+    #[test]
+    fn choosing_this_device_starts_the_player_only_when_it_was_left_on() {
+        plays(async |fake| {
+            let server = Server::start(false).await;
+            fake.serves(&server);
+            let store = &fake.player.store;
+            for enabled in [Value::Null, json!(false)] {
+                store.update(&[("player_enabled", enabled)]).unwrap();
+                let answer = soon(fake.player.activate_local(&|| true)).await;
+                assert_eq!(code(&answer.unwrap_err()), "local_unavailable");
+                assert_eq!(fake.starts(), 0);
+            }
+            store.update(&[("player_enabled", json!(true))]).unwrap();
+            soon(fake.player.activate_local(&|| true)).await.unwrap();
+            assert_eq!(fake.starts(), 1);
+            let sent = [json!({"type": "command", "command": "activate"})];
+            assert_eq!(*server.commands.borrow(), sent);
+            fake.stop().await;
+        });
+    }
+}
