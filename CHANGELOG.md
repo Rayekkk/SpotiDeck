@@ -10,12 +10,18 @@
 
 ### 🐛 Fixed
 
-- **Sign-in:** a renewed Spotify sign-in is no longer lost when it cannot be saved (a full disk), or when you open a new
+**Sign-in**
+- A renewed Spotify sign-in is no longer lost when it cannot be saved (a full disk), or when you open a new
   sign-in and cancel it while it is being renewed. Before, SpotiDeck could ask you to connect again later.
-- **Plugin:** SpotiDeck starts on a full disk too, also when the player was on before.
-- **Plugin:** after Decky crashed, SpotiDeck works again without restarting the device. If its backend stops, the panel
+- **Paste from phone** on a full disk says to check free space, and you can send again from the same page.
+
+**Plugin**
+- SpotiDeck starts on a full disk too, also when the player was on before.
+- After Decky crashed, SpotiDeck works again without restarting the device. If its backend stops, the panel
   says at once to restart Decky.
-- **Player:** installing or updating the player on a full disk says to check free space instead of your connection.
+
+**Player**
+- Installing or updating the player on a full disk says to check free space instead of your connection.
 
 ## [2.1.0] - 2026-12-08
 

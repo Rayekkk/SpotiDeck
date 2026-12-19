@@ -34,6 +34,7 @@ const HEAD_LIMIT: usize = 16384;
 const EXPIRED: &str =
     "This page has expired. Select Paste from phone on your handheld for a new code.";
 const INVALID: &str = "The page sent an invalid request. Reload it and try again.";
+const NOT_SAVED: &str = "Could not save this on your handheld. Check free space and retry.";
 const PAGE: &str = include_str!("paste_page.html");
 
 /// What a paste stores: the Client ID and the key (None when left empty), or a refusal for the phone.
@@ -479,6 +480,13 @@ impl PhonePaste {
                     json!({"error": e.message(), "offset": session.used.get()}),
                 ));
             }
+            // An unsafe path is refused, not full: free space would not help.
+            Err(e) if e.is_os() && e.name() != dk::fs::UNSAFE_PATH => {
+                return Ok((
+                    "500 Internal Server Error",
+                    json!({"error": NOT_SAVED, "offset": session.used.get()}),
+                ));
+            }
             Err(_) => return Err(()),
         }
         if current(self) {
@@ -550,7 +558,7 @@ mod tests {
     fn open_page() -> (Rc<PhonePaste>, Saved) {
         let saved = Saved::default();
         let log = saved.clone();
-        let paste = PhonePaste::new(Rc::new(move |id, key| {
+        let paste = open_page_with(Rc::new(move |id, key| {
             let log = log.clone();
             Box::pin(async move {
                 if id.as_deref() == Some("refused") {
@@ -560,6 +568,11 @@ mod tests {
                 Ok(())
             })
         }));
+        (paste, saved)
+    }
+
+    fn open_page_with(save: Save) -> Rc<PhonePaste> {
+        let paste = PhonePaste::new(save);
         *paste.session.borrow_mut() = Some(Rc::new(Session {
             host: "here".into(),
             path: "/secret".into(),
@@ -569,7 +582,7 @@ mod tests {
             deadline: mono() + 60.0,
             expires_at: 0,
         }));
-        (paste, saved)
+        paste
     }
 
     /// The whole answer to one request.
@@ -611,6 +624,48 @@ mod tests {
             assert!(ask(&paste, &next).await.starts_with("HTTP/1.1 404"));
             let values = (Some("my-id".into()), Some("my-key".into()));
             assert_eq!(*saved.borrow(), [values]);
+        });
+    }
+
+    #[test]
+    fn a_full_disk_is_named_and_the_same_page_can_send_again() {
+        let dir = crate::testing::Scratch::new();
+        let store = Rc::new(crate::store::Store::new(&dir.path().join("settings")).unwrap());
+        let target = store.clone();
+        let paste = open_page_with(Rc::new(move |id, _| {
+            let target = target.clone();
+            Box::pin(async move { target.update(&[("setup_client_id", json!(id))]) })
+        }));
+        let id = "fedcba9876543210fedcba9876543210";
+        crate::testing::block_local(async {
+            dk::fs::fault::fail_after_bytes(0, dk::fs::fault::ENOSPC);
+            let full = ask(&paste, &sealed(0, id, "")).await;
+            dk::fs::fault::clear();
+            let (head, body) = full.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("HTTP/1.1 500"), "{full}");
+            // the whole answer: no path, Client ID or key in it
+            let body: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body, json!({"error": NOT_SAVED, "offset": id.len()}));
+            assert_eq!(store.get("setup_client_id"), Value::Null);
+            let next = ask(&paste, &sealed(id.len(), id, "")).await;
+            assert!(next.starts_with("HTTP/1.1 200"), "{next}");
+            assert_eq!(store.get("setup_client_id"), json!(id));
+        });
+    }
+
+    #[test]
+    fn an_error_that_is_not_the_disk_stays_an_invalid_request() {
+        crate::testing::block_local(async {
+            for name in ["ValueError", dk::fs::UNSAFE_PATH] {
+                let paste = open_page_with(Rc::new(move |_, _| {
+                    Box::pin(async move { Err(Error::new(name, "/home/deck/private")) })
+                }));
+                let answer = ask(&paste, &sealed(0, "my-id", "")).await;
+                assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
+                let body = answer.split_once("\r\n\r\n").unwrap().1;
+                let body: Value = serde_json::from_str(body).unwrap();
+                assert_eq!(body, json!({"error": INVALID}));
+            }
         });
     }
 
