@@ -13,6 +13,14 @@ pub fn block_local<F: std::future::Future>(future: F) -> F::Output {
         .block_on(tokio::task::LocalSet::new().run_until(future))
 }
 
+/// A browser's connection and the plugin's end of it, on this computer only.
+pub async fn connection() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let browser = tokio::net::TcpStream::connect(address).await.unwrap();
+    (browser, listener.accept().await.unwrap().0)
+}
+
 /// Run one test again in a process that has only this test (`command` ends with this test program), and give its output.
 pub fn run_alone(mut command: std::process::Command, name: &str) -> String {
     let done = command

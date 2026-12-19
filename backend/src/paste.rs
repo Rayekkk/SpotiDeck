@@ -523,6 +523,8 @@ mod tests {
         assert!(private(Ipv4Addr::new(172, 31, 0, 1)));
         assert!(!private(Ipv4Addr::new(172, 32, 0, 1)));
         assert!(!private(Ipv4Addr::new(8, 8, 8, 8)));
+        assert!(!private(Ipv4Addr::new(192, 0, 2, 1)));
+        assert!(!private(Ipv4Addr::new(8, 168, 0, 1)));
     }
 
     #[test]
@@ -540,14 +542,33 @@ mod tests {
             let paste = PhonePaste::new(Rc::new(|_, _| Box::pin(async { Ok(()) })));
             let (a, b) = tokio::join!(paste.start(), paste.start());
             tokio::time::sleep(Duration::from_millis(50)).await; // the cancelled server drops its socket
-            let mut open = 0;
+            let mut open = vec![];
             for started in [a.unwrap(), b.unwrap()] {
                 let url = started["url"].as_str().unwrap().to_owned();
                 let host = url["http://".len()..].split('/').next().unwrap();
                 let tried = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(host));
-                open += usize::from(matches!(tried.await, Ok(Ok(_))));
+                if let Ok(Ok(phone)) = tried.await {
+                    let path = url.split_once(host).unwrap().1.split('#').next().unwrap();
+                    let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n");
+                    open.push((phone, request, started["expiresAt"].clone()));
+                }
             }
-            assert_eq!(open, 1);
+            assert_eq!(open.len(), 1);
+
+            // the one left answers for five minutes
+            let (mut phone, request, expires) = open.remove(0);
+            assert_eq!(paste.status(), json!({"expiresAt": expires}));
+            let left = expires.as_i64().unwrap() - crate::sp::now_ms();
+            assert!((280_000..=300_000).contains(&left), "{left}");
+            let left = paste.session.borrow().as_ref().unwrap().deadline - mono();
+            assert!((280.0..=300.0).contains(&left), "{left}");
+            phone.write_all(request.as_bytes()).await.unwrap();
+            let mut answer = String::new();
+            phone.read_to_string(&mut answer).await.unwrap();
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            // an answered connection makes room for the next
+            assert!(paste.tasks.borrow().is_empty());
             paste.abandon();
         });
     }
@@ -587,12 +608,21 @@ mod tests {
 
     /// The whole answer to one request.
     async fn ask(paste: &PhonePaste, request: &str) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut phone = TcpStream::connect(listener.local_addr().unwrap())
-            .await
-            .unwrap();
-        phone.write_all(request.as_bytes()).await.unwrap();
-        paste.handle(listener.accept().await.unwrap().0).await;
+        ask_in_parts(paste, &[request]).await
+    }
+
+    /// The same for a request that arrives in parts.
+    async fn ask_in_parts(paste: &PhonePaste, parts: &[&str]) -> String {
+        let (mut phone, page) = crate::testing::connection().await;
+        let send = async {
+            for (n, part) in parts.iter().enumerate() {
+                if n > 0 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                phone.write_all(part.as_bytes()).await.unwrap();
+            }
+        };
+        tokio::join!(send, paste.handle(page));
         let mut answer = String::new();
         phone.read_to_string(&mut answer).await.unwrap();
         answer
@@ -700,6 +730,93 @@ mod tests {
             assert!(ask(&paste, &good).await.starts_with("HTTP/1.1 429"));
             assert!(ask(&paste, &good).await.starts_with("HTTP/1.1 404"));
             assert!(saved.borrow().is_empty());
+        });
+    }
+
+    #[test]
+    fn a_request_head_may_fill_its_limit_and_no_more() {
+        crate::testing::block_local(async {
+            let (paste, _) = open_page();
+            let start = "GET /secret HTTP/1.1\r\nHost: here\r\nX: ";
+            let longest = format!("{start:x<HEAD_LIMIT$}\r\n\r\n");
+            let (most, last) = longest.split_at(longest.len() - 1);
+            let answer = ask_in_parts(&paste, &[most, last]).await;
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+            // refused at once, not after the five seconds a silent phone gets
+            let endless = longest.replace("\r\n\r\n", "xxxx");
+            let answer = tokio::time::timeout(Duration::from_secs(3), ask(&paste, &endless));
+            assert!(answer.await.unwrap().starts_with("HTTP/1.1 400"));
+        });
+    }
+
+    #[test]
+    fn a_body_may_fill_its_limit_and_follow_the_head() {
+        crate::testing::block_local(async {
+            let (paste, saved) = open_page();
+            let request = sealed(0, "my-id", "");
+            let signed = request.replace("Content-Length: ", "Content-Length: +");
+            let answer = ask(&paste, &signed).await;
+            assert!(answer.starts_with("HTTP/1.1 413"), "{answer}");
+
+            let (_, body) = request.split_once("\r\n\r\n").unwrap();
+            let body = format!("{body:<BODY_LIMIT$}");
+            let head = format!(
+                "POST /secret HTTP/1.1\r\nHost: here\r\nContent-Length: {BODY_LIMIT}\r\n\r\n"
+            );
+            let answer = ask_in_parts(&paste, &[&head, &body[..9], &body[9..]]).await;
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+            assert_eq!(*saved.borrow(), [(Some("my-id".into()), None)]);
+        });
+    }
+
+    #[test]
+    fn values_may_use_the_whole_pad_and_no_more() {
+        crate::testing::block_local(async {
+            let (id, key) = ("i".repeat(32), "k".repeat(PAD_BYTES - 32));
+            for (id, key, said) in [
+                (id.as_str(), key.as_str(), "Client ID and player key saved."),
+                ("my-id", "", "Client ID saved."),
+                ("", "my-key", "Player key saved."),
+            ] {
+                let (paste, saved) = open_page();
+                let long = crate::sp::b64url(&[0; PAD_BYTES + 1]);
+                let long = json!({"offset": 0, "clientId": long, "key": ""}).to_string();
+                let length = long.len();
+                let answer = ask(
+                    &paste,
+                    &format!("POST /secret HTTP/1.1\r\nHost: here\r\nContent-Length: {length}\r\n\r\n{long}"),
+                )
+                .await;
+                assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
+                assert!(answer.contains("too long for this code"), "{answer}");
+                assert!(saved.borrow().is_empty());
+                // nothing of the pad was spent on it
+                let answer = ask(&paste, &sealed(0, id, key)).await;
+                assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+                assert!(answer.contains(&format!("\"{said} Return")), "{answer}");
+                assert_eq!(saved.borrow().len(), 1);
+            }
+        });
+    }
+
+    #[test]
+    fn an_unload_closes_the_page_and_its_open_connections() {
+        crate::testing::block_local(async {
+            let (paste, _) = open_page();
+            assert_eq!(paste.status(), json!({"expiresAt": 0}));
+            let (mut phone, page) = crate::testing::connection().await;
+            let handler = paste.clone();
+            let task = tokio::task::spawn_local(async move { handler.handle(page).await });
+            paste.tasks.borrow_mut().push((0, task));
+            tokio::time::sleep(Duration::from_millis(50)).await; // it waits for the request
+
+            paste.abandon();
+            let ended = phone.read_u8();
+            let ended = tokio::time::timeout(Duration::from_secs(3), ended).await;
+            assert!(ended.expect("closed at once").is_err());
+            assert_eq!(paste.status(), Value::Null);
+            let answer = ask(&paste, "GET /secret HTTP/1.1\r\nHost: here\r\n\r\n").await;
+            assert!(answer.starts_with("HTTP/1.1 404"), "{answer}");
         });
     }
 
