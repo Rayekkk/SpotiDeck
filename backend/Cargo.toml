@@ -33,6 +33,8 @@ nix = { version = "0.30", default-features = false, features = ["fs", "hostname"
 # dk::fs::fault
 deckykit = { git = "https://github.com/Rayekkk/DeckyKit-RS", tag = "v0.4.0", version = "=0.4.0", features = ["testing"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
+# a clock that skips the waits
+tokio = { version = "1", default-features = false, features = ["test-util"] }
 
 [lints]
 workspace = true
