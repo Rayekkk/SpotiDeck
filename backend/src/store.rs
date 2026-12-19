@@ -197,6 +197,107 @@ mod tests {
         assert_eq!(store.get("k"), Value::Null);
     }
 
+    #[test]
+    fn settings_that_fit_are_saved_however_long_their_file_gets() {
+        let dir = Scratch::new();
+        let folder = dir.path().join("settings");
+        let many = json!(vec![0; 20_000]); // 40 KB, and 100 KB with the file's line breaks
+        let store = Store::new(&folder).unwrap();
+        store.update(&[("many", many.clone())]).unwrap();
+        assert_eq!(Store::new(&folder).unwrap().get("many"), many);
+    }
+
+    #[test]
+    fn a_file_too_large_to_be_ours_is_not_read() {
+        let dir = Scratch::new();
+        let file = json!({"client_id": "a", "k": "x".repeat(FILE_BYTES)}).to_string();
+        std::fs::write(dir.path().join("account.json"), file).unwrap();
+        let store = Store::new(dir.path()).unwrap();
+        assert_eq!(
+            (store.status, store.get("client_id")),
+            (Status::Lost, Value::Null)
+        );
+    }
+
+    #[test]
+    fn the_folder_is_made_with_its_parents_and_a_file_in_its_place_is_an_error() {
+        let dir = Scratch::new();
+        let folder = dir.path().join("a/b");
+        create_private(&folder).unwrap();
+        assert!(folder.is_dir());
+        create_private(&folder).unwrap(); // already there
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        assert!(create_private(&file).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_this_user_can_read_the_account() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Scratch::new();
+        let folder = dir.path().join("settings");
+        let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
+        let files = ["account.json", "account.json.last-good"].map(|name| folder.join(name));
+        let private = || {
+            assert_eq!(mode(&folder), 0o700);
+            for file in &files {
+                assert_eq!(mode(file), 0o600, "{file:?}");
+            }
+        };
+        create_private(&folder).unwrap();
+        assert_eq!(mode(&folder), 0o700); // from the start, the player's folders too
+        let store = Store::new(&folder).unwrap();
+        store.update(&[("refresh_token", json!("token"))]).unwrap();
+        private();
+
+        // opened to everyone by something else
+        let open = |path: &Path, mode| {
+            std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap();
+        };
+        open(&folder, 0o755);
+        files.iter().for_each(|file| open(file, 0o644));
+        Store::new(&folder).unwrap();
+        private();
+
+        // never through a link, which could lead to another user's file
+        let elsewhere = dir.path().join("elsewhere.json");
+        std::fs::rename(&files[0], &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &files[0]).unwrap();
+        assert!(Store::new(&folder).is_err());
+    }
+
+    #[test]
+    fn what_cannot_be_saved_is_tried_again_after_30_seconds_and_logged_once() {
+        const CHILD: &str = "SPOTIDECK_TEST_LOG";
+        if std::env::var_os(CHILD).is_none() {
+            // the log goes to stderr of the whole process
+            let mut again = std::process::Command::new(std::env::current_exe().unwrap());
+            again.env(CHILD, "1");
+            let name = "store::tests::what_cannot_be_saved_is_tried_again_after_30_seconds_and_logged_once";
+            let log = crate::testing::run_alone(again, name);
+            assert_eq!(log.matches("could not be saved yet").count(), 1, "{log}");
+            return;
+        }
+        let dir = Scratch::new();
+        let store = Store::new(dir.path()).unwrap();
+        let saved = || Store::new(dir.path()).unwrap().get("refresh_token");
+        dk::fs::fault::fail_after_bytes(0, dk::fs::fault::ENOSPC);
+        store.keep(&[("refresh_token", json!("new"))]).unwrap();
+        for _ in 0..2 {
+            let wait = store.unsaved.get().unwrap() - mono();
+            assert!(wait > 20.0 && wait <= RETRY_SECONDS, "{wait}");
+            store.unsaved.set(Some(mono())); // that time has passed
+            store.save_kept(false);
+        }
+        dk::fs::fault::clear();
+        assert_eq!(saved(), Value::Null);
+        store.unsaved.set(Some(mono()));
+        store.save_kept(false);
+        assert_eq!(saved(), json!("new"));
+        assert!(store.unsaved.get().is_none());
+    }
+
     /// Without the floats serde_json reads back one bit off, far below what any setting here needs.
     fn exact() -> impl Strategy<Value = Value> {
         any_json().prop_filter("read back one bit off", |v| {
