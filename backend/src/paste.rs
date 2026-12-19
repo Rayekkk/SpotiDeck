@@ -65,13 +65,15 @@ fn lan_address() -> std::io::Result<Ipv4Addr> {
             candidates.extend(found.map(|a| a.ip()).filter(IpAddr::is_ipv4));
         }
     }
-    candidates
-        .into_iter()
-        .find_map(|a| match a {
-            IpAddr::V4(v4) if private(v4) => Some(v4),
-            _ => None,
-        })
+    first_private(candidates)
         .ok_or_else(|| std::io::Error::other("No private Wi-Fi or Ethernet address is available."))
+}
+
+fn first_private(candidates: Vec<IpAddr>) -> Option<Ipv4Addr> {
+    candidates.into_iter().find_map(|a| match a {
+        IpAddr::V4(v4) if private(v4) => Some(v4),
+        _ => None,
+    })
 }
 
 /// `base64.urlsafe_b64decode(value + padding)`: lenient as binascii is (other characters skipped, input after a
@@ -191,6 +193,25 @@ impl PhonePaste {
         });
         // Cancel any session started concurrently while we awaited lan_address / bind.
         self.cancel();
+        self.serve(listener);
+        let expires_at = session.expires_at;
+        *self.session.borrow_mut() = Some(session);
+        let this = Rc::downgrade(self);
+        *self.expiry_task.borrow_mut() = Some(tokio::task::spawn_local(async move {
+            tokio::time::sleep(Duration::from_secs(LIFETIME)).await;
+            if let Some(paste) = this.upgrade() {
+                paste.expiry_task.borrow_mut().take(); // this task ends here: nothing to cancel
+                paste.cancel();
+            }
+        }));
+        Ok(
+            json!({"url": format!("http://{address}:{port}{path}#{}", crate::sp::b64url(&pad)),
+                  "expiresAt": expires_at}),
+        )
+    }
+
+    /// Answers the connections `listener` takes, at most 16 at once.
+    fn serve(self: &Rc<Self>, listener: TcpListener) {
         let this = Rc::downgrade(self);
         *self.server.borrow_mut() = Some(tokio::task::spawn_local(async move {
             loop {
@@ -216,20 +237,6 @@ impl PhonePaste {
                 paste.tasks.borrow_mut().push((id, task));
             }
         }));
-        let expires_at = session.expires_at;
-        *self.session.borrow_mut() = Some(session);
-        let this = Rc::downgrade(self);
-        *self.expiry_task.borrow_mut() = Some(tokio::task::spawn_local(async move {
-            tokio::time::sleep(Duration::from_secs(LIFETIME)).await;
-            if let Some(paste) = this.upgrade() {
-                paste.expiry_task.borrow_mut().take(); // this task ends here: nothing to cancel
-                paste.cancel();
-            }
-        }));
-        Ok(
-            json!({"url": format!("http://{address}:{port}{path}#{}", crate::sp::b64url(&pad)),
-                  "expiresAt": expires_at}),
-        )
     }
 
     /// Stop listening now; a request already being answered finishes by itself, without saving.
@@ -528,6 +535,15 @@ mod tests {
     }
 
     #[test]
+    fn the_first_private_address_is_taken() {
+        let of = |list: &[&str]| first_private(list.iter().map(|a| a.parse().unwrap()).collect());
+        let home = Some(Ipv4Addr::new(192, 168, 1, 2));
+        assert_eq!(of(&["8.8.8.8", "::1", "192.168.1.2", "10.0.0.1"]), home);
+        assert_eq!(of(&["8.8.8.8", "127.0.0.1", "fd00::1"]), None);
+        assert_eq!(of(&[]), None);
+    }
+
+    #[test]
     fn the_page_has_its_placeholders() {
         assert_eq!(PAGE.matches("{nonce}").count(), 2);
         assert!(PAGE.contains("{redirect}") && PAGE.contains("{used}"));
@@ -638,6 +654,38 @@ mod tests {
         let body = json!({"offset": offset, "clientId": seal(id), "key": seal(key)}).to_string();
         let length = body.len();
         format!("POST /secret HTTP/1.1\r\nHost: here\r\nContent-Length: {length}\r\n\r\n{body}")
+    }
+
+    #[test]
+    fn an_answered_connection_leaves_the_others_open() {
+        crate::testing::block_local(async {
+            let (paste, _) = open_page();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            paste.serve(listener);
+            let open = async |count: usize| {
+                let counted = async {
+                    while paste.tasks.borrow().len() != count {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                let waited = tokio::time::timeout(Duration::from_secs(5), counted).await;
+                waited.unwrap_or_else(|_| panic!("{} open", paste.tasks.borrow().len()));
+            };
+            let _silent = TcpStream::connect(address).await.unwrap();
+            open(1).await;
+            let mut asking = TcpStream::connect(address).await.unwrap();
+            open(2).await;
+            let request = b"GET /secret HTTP/1.1\r\nHost: here\r\n\r\n";
+            asking.write_all(request).await.unwrap();
+            let mut answer = String::new();
+            asking.read_to_string(&mut answer).await.unwrap();
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+            open(1).await; // the silent one is still known, so the unload can end it
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(paste.tasks.borrow().len(), 1);
+            paste.abandon();
+        });
     }
 
     #[test]

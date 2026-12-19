@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use dk::Error;
-use dk::net::{Options, Redirects};
+use dk::net::{NetError, Options, Redirects, Response};
 use dk::py::truthy;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -144,7 +144,14 @@ pub async fn http(
     if let Some(fake) = tests::FAKE.with_borrow(Clone::clone) {
         return fake.answer(method, url, payload).await;
     }
-    let options = Options {
+    let response =
+        dk::net::request(method, url, payload.unwrap_or_default(), &options(headers)).await;
+    read_answer(method, url, response)
+}
+
+/// Only Spotify's hosts, never a redirect, and one byte more than the largest body read.
+fn options(headers: &[(&str, &str)]) -> Options<'static> {
+    Options {
         redirects: Redirects::Never,
         headers: headers
             .iter()
@@ -152,9 +159,16 @@ pub async fn http(
             .collect(),
         limit: BODY_LIMIT + 1,
         ..Options::hosts(HOSTS)
-    };
-    let response = match dk::net::request(method, url, payload.unwrap_or_default(), &options).await
-    {
+    }
+}
+
+/// What the server's answer to this request, or its failure, means.
+fn read_answer(
+    method: &str,
+    url: &str,
+    response: Result<Response, NetError>,
+) -> Result<Answer, Error> {
+    let response = match response {
         Ok(response) => response,
         Err(e) if e.kind == "TooLarge" => return Err(spe("Spotify returned too much data.")),
         Err(e) if dk::net::is_certificate_error(&e) => {
@@ -1483,6 +1497,115 @@ pub(crate) mod tests {
                 assert_eq!(crate::sp::code(&e), code);
             }
         });
+    }
+
+    #[test]
+    fn a_request_is_bounded_and_never_redirected() {
+        let options = options(&[("Authorization", "Bearer x"), ("Accept", "y")]);
+        assert_eq!(options.hosts, Some(HOSTS));
+        assert_eq!(options.redirects, Redirects::Never);
+        assert_eq!(options.limit, 8_388_609);
+        let header = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+        let headers = [header("Authorization", "Bearer x"), header("Accept", "y")];
+        assert_eq!(options.headers, headers);
+    }
+
+    /// What an answer with this status and body to this request gives.
+    fn read(
+        method: &str,
+        path: &str,
+        status: u16,
+        body: impl Into<Vec<u8>>,
+    ) -> Result<Answer, Error> {
+        let headers = vec![("retry-after".to_owned(), "7".to_owned())];
+        let body = body.into();
+        let response = Response {
+            status,
+            headers,
+            body,
+        };
+        read_answer(method, &format!("{API}{path}"), Ok(response))
+    }
+
+    #[test]
+    fn a_failed_request_says_why() {
+        let failed = |kind, message: &str, status, tls| {
+            let message = message.into();
+            read_answer(
+                "GET",
+                API,
+                Err(NetError {
+                    kind,
+                    message,
+                    status,
+                    tls,
+                }),
+            )
+        };
+        let error = |kind, message, tls| failed(kind, message, None, tls).err().unwrap();
+        let size = error("TooLarge", "the answer is too large", false);
+        assert_eq!(size.message(), "Spotify returned too much data.");
+        assert_eq!(
+            crate::sp::code(&error("NetError", "could not connect", true)),
+            "tls"
+        );
+        assert_eq!(
+            crate::sp::code(&error("NetError", "could not connect", false)),
+            "offline"
+        );
+        let redirect = "the server redirected the request, which is not allowed here";
+        let answer = failed("NetError", redirect, Some(307), false).unwrap();
+        assert_eq!((answer.status, answer.data), (307, json!({})));
+    }
+
+    #[test]
+    fn an_answer_is_read_by_its_status() {
+        let answer = read("GET", "/me", 200, r#"{"id": "me"}"#).unwrap();
+        assert_eq!((answer.status, &answer.data), (200, &json!({"id": "me"})));
+        assert_eq!(answer.header("Retry-After"), Some("7"));
+        assert_eq!(read("GET", "/me", 204, " \n").unwrap().data, Value::Null);
+        assert!(read("GET", "/me", 200, "<html>").is_err());
+        for status in [199, 300, 429, 500] {
+            let refused = read("GET", "/me", status, r#"{"error": "x"}"#).unwrap();
+            assert_eq!(
+                (refused.status, &refused.data),
+                (status, &json!({"error": "x"}))
+            );
+            assert_eq!(refused.header("Retry-After"), Some("7"));
+            let page = read("GET", "/me", status, "<html>").unwrap();
+            assert_eq!((page.status, page.data), (status, json!({})));
+        }
+    }
+
+    #[test]
+    fn a_body_of_exactly_the_limit_is_read_and_one_byte_more_is_not() {
+        let body = |size: usize| format!("\"{}\"", "x".repeat(size - 2));
+        assert!(read("GET", "/me", 200, body(BODY_LIMIT)).is_ok());
+        let error = read("GET", "/me", 200, body(BODY_LIMIT + 1)).err().unwrap();
+        assert_eq!(error.message(), "Spotify returned too much data.");
+    }
+
+    #[test]
+    fn a_command_needs_no_json_but_a_playlist_change_does() {
+        for method in ["PUT", "POST", "DELETE"] {
+            let answer = read(method, "/me/player/pause", 200, "done").unwrap();
+            assert_eq!((answer.status, answer.data), (200, Value::Null));
+        }
+        let items = "/playlists/37i9dQZF1DXcBWIGoYBM5M/items";
+        for path in ["/me/playlists", items] {
+            let answer = read("POST", path, 201, r#"{"id": "p"}"#).unwrap();
+            assert_eq!(answer.data, json!({"id": "p"}), "{path}");
+            assert!(read("POST", path, 201, "done").is_err(), "{path}");
+        }
+        // a read, and a request to another place than the Web API, are never taken without their JSON
+        assert!(read("GET", "/me/player", 200, "done").is_err());
+        let (status, headers, body) = (200, vec![], b"done".to_vec());
+        let token = Response {
+            status,
+            headers,
+            body,
+        };
+        assert!(read_answer("POST", TOKEN_URL, Ok(token)).is_err());
     }
 
     #[test]

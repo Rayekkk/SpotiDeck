@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use dk::Error;
-use dk::net::{Cancel, Options, Redirects};
+use dk::net::{Cancel, NetError, Options, Redirects};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
@@ -36,9 +36,9 @@ const LOGIN_GRACE: f64 = 15.0;
 const LOGIN_RESTART_LIMIT: u32 = 2;
 const SELECTION_READY_TIMEOUT: f64 = 8.0;
 
-/// The download for this processor.
-fn download_url() -> Option<&'static str> {
-    match std::env::consts::ARCH {
+/// The download for this processor (`std::env::consts::ARCH`).
+fn download_url(arch: &str) -> Option<&'static str> {
+    match arch {
         "x86_64" => Some("https://soloist-builds.spotifycdn.com/soloist_release_x86_64.tar.gz"),
         "aarch64" => Some("https://soloist-builds.spotifycdn.com/soloist_release_arm64.tar.gz"),
         _ => None,
@@ -109,6 +109,50 @@ fn not_saved() -> Error {
         "Could not save the player on this handheld. Check free space and retry.",
         "player",
     )
+}
+
+/// Only Spotify's download host, never a redirect; the unload cancels it.
+fn download_options(cancel: &Cancel) -> Options<'static> {
+    Options {
+        redirects: Redirects::Never,
+        deadline: Duration::from_secs(DOWNLOAD_SECONDS),
+        cancel: Some(cancel.clone()),
+        limit: DOWNLOAD_LIMIT,
+        ..Options::hosts(DOWNLOAD_HOSTS)
+    }
+}
+
+fn download_error(e: &NetError) -> Error {
+    if e.kind == "TooLarge" {
+        return sp("The player download exceeded the size limit.", "player");
+    }
+    if e.message.starts_with("the file could not be saved") {
+        return not_saved();
+    }
+    if dk::net::is_certificate_error(e) {
+        return sp(
+            "Could not verify Spotify's secure download. Check your handheld's date and system certificates.",
+            "player",
+        );
+    }
+    sp(
+        "Could not download the player from Spotify. Check your connection and retry.",
+        "player",
+    )
+}
+
+/// Atomic beside the destination: a failed or killed install keeps the previous player.
+fn save_player(archive: &mut std::fs::File, binary: &Path) -> Result<(), Error> {
+    let mut write = |output: &mut std::fs::File| extract_binary(archive, output);
+    let options = dk::fs::WriteOptions {
+        mode: Some(0o700),
+        ..Default::default()
+    };
+    match dk::fs::write_atomic(binary, dk::fs::Content::Writer(&mut write), &options) {
+        Ok(_) => Ok(()),
+        Err(e) if crate::sp::is_sp(&e) => Err(e),
+        Err(_) => Err(not_saved()),
+    }
 }
 
 /// Write only a regular ELF executable named `soloist` from the archive into `output`; never archive paths or links.
@@ -280,7 +324,7 @@ impl Soloist {
             abandoned: Cancel::new(),
             valid_until: Cell::new(None),
             build_expired: Cell::new(false),
-            supported: cfg!(target_os = "linux") && download_url().is_some(),
+            supported: cfg!(target_os = "linux") && download_url(std::env::consts::ARCH).is_some(),
         })
     }
 
@@ -552,22 +596,9 @@ impl Soloist {
             let _lock = self.lock.lock().await;
             self.refuse_update_while_running()?;
             let binary = self.binary.clone();
-            let installed = tokio::task::spawn_blocking(move || {
-                // Atomic beside the destination: a failed or killed install keeps the previous player.
-                let mut write = |output: &mut std::fs::File| extract_binary(&mut archive, output);
-                let options = dk::fs::WriteOptions {
-                    mode: Some(0o700),
-                    ..Default::default()
-                };
-                dk::fs::write_atomic(&binary, dk::fs::Content::Writer(&mut write), &options)
-            })
-            .await
-            .map_err(crate::service::panicked)?;
-            match installed {
-                Ok(_) => {}
-                Err(e) if crate::sp::is_sp(&e) => return Err(e),
-                Err(_) => return Err(not_saved()),
-            }
+            tokio::task::spawn_blocking(move || save_player(&mut archive, &binary))
+                .await
+                .map_err(crate::service::panicked)??;
         }
         *self.error.borrow_mut() = None;
         self.build_expired.set(false);
@@ -585,29 +616,11 @@ impl Soloist {
     async fn download(&self) -> Result<std::fs::File, Error> {
         let folder = self.binary.parent().expect("a file in a folder").to_owned();
         let _ = create_private(&folder); // a failure surfaces on use
-        let options = Options {
-            redirects: Redirects::Never,
-            deadline: Duration::from_secs(DOWNLOAD_SECONDS),
-            cancel: Some(self.abandoned.clone()),
-            limit: DOWNLOAD_LIMIT,
-            ..Options::hosts(DOWNLOAD_HOSTS)
-        };
-        let url = download_url().expect("supported");
-        match dk::net::spool(url, &folder, None, &options, None).await {
-            Ok(file) => Ok(file),
-            Err(e) if e.kind == "TooLarge" => {
-                Err(sp("The player download exceeded the size limit.", "player"))
-            }
-            Err(e) if e.message.starts_with("the file could not be saved") => Err(not_saved()),
-            Err(e) if dk::net::is_certificate_error(&e) => Err(sp(
-                "Could not verify Spotify's secure download. Check your handheld's date and system certificates.",
-                "player",
-            )),
-            Err(_) => Err(sp(
-                "Could not download the player from Spotify. Check your connection and retry.",
-                "player",
-            )),
-        }
+        let options = download_options(&self.abandoned);
+        let url = download_url(std::env::consts::ARCH).expect("supported");
+        dk::net::spool(url, &folder, None, &options, None)
+            .await
+            .map_err(|e| download_error(&e))
     }
 
     pub async fn save_key(&self, key: &Value) -> Result<(), Error> {
@@ -1197,7 +1210,6 @@ pub(crate) mod tests {
     }
 
     /// A player archive with a 64 KB ELF program.
-    #[cfg(target_os = "linux")]
     fn archive() -> Vec<u8> {
         let mut program = b"\x7fELF".to_vec();
         program.resize(65536, 7);
@@ -1380,13 +1392,79 @@ pub(crate) mod tests {
 
     #[test]
     fn the_download_comes_from_spotify_for_this_processor() {
-        let url = download_url().unwrap();
-        let name = match std::env::consts::ARCH {
-            "aarch64" => "arm64",
-            name => name,
+        for (arch, name) in [("x86_64", "_x86_64."), ("aarch64", "_arm64.")] {
+            let url = download_url(arch).unwrap();
+            dk::net::check_url(url, Some(DOWNLOAD_HOSTS)).unwrap();
+            assert!(url.contains(name), "{url}");
+        }
+        assert_eq!(download_url("riscv64"), None);
+    }
+
+    #[test]
+    fn the_download_is_bounded_and_never_redirected() {
+        let cancel = Cancel::new();
+        let options = download_options(&cancel);
+        assert_eq!(options.hosts, Some(DOWNLOAD_HOSTS));
+        assert_eq!(options.redirects, Redirects::Never);
+        assert_eq!(options.limit, 209_715_200);
+        assert_eq!(options.deadline, Duration::from_secs(900));
+        cancel.cancel();
+        assert!(options.cancel.unwrap().is_cancelled());
+    }
+
+    #[test]
+    fn a_failed_download_says_why() {
+        let failed = |kind, message: &str, tls| {
+            let message = message.into();
+            let status = None;
+            download_error(&NetError {
+                kind,
+                message,
+                status,
+                tls,
+            })
+            .message()
+            .to_owned()
         };
-        dk::net::check_url(url, Some(DOWNLOAD_HOSTS)).unwrap();
-        assert!(url.contains(name), "{url}");
+        let size = failed("TooLarge", "the answer is too large", false);
+        assert_eq!(size, "The player download exceeded the size limit.");
+        let disk = failed("NetError", "the file could not be saved", false);
+        assert_eq!(disk, not_saved().message());
+        let certificate = failed("NetError", "could not connect", true);
+        assert!(certificate.contains("date and system certificates"));
+        let other = failed("NetError", "could not connect", false);
+        assert!(other.contains("Check your connection"), "{other}");
+    }
+
+    #[test]
+    fn a_saved_player_can_run_and_a_failed_save_says_why() {
+        let dir = Scratch::new();
+        let packed = dir.path().join("a.tgz");
+        std::fs::write(&packed, archive()).unwrap();
+        let binary = dir.path().join("soloist");
+        let save =
+            |from: &Path, to: &Path| save_player(&mut std::fs::File::open(from).unwrap(), to);
+        save(&packed, &binary).unwrap();
+        let saved = std::fs::read(&binary).unwrap();
+        assert!(saved.starts_with(b"\x7fELF"));
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(&binary).unwrap().permissions();
+            assert_eq!(
+                std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+                0o700
+            );
+        }
+
+        // a bad download keeps its own reason, a system error is named as the disk
+        let bad = dir.path().join("bad.tgz");
+        std::fs::write(&bad, "not an archive").unwrap();
+        let error = save(&bad, &binary).unwrap_err();
+        assert!(error.message().contains("Check your connection"));
+        assert_eq!(std::fs::read(&binary).unwrap(), saved);
+        let nowhere = packed.join("soloist"); // its folder is a file
+        let error = save(&packed, &nowhere).unwrap_err();
+        assert_eq!(error.message(), not_saved().message());
     }
 
     #[test]
