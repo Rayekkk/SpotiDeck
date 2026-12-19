@@ -250,10 +250,6 @@ impl PhonePaste {
         }
     }
 
-    pub fn close(&self) {
-        self.abandon();
-    }
-
     async fn handle(&self, mut stream: TcpStream) {
         let (status, kind, body, nonce) = match self.answer(&mut stream).await {
             Ok(answer) => answer,

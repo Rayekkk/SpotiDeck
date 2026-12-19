@@ -2126,7 +2126,7 @@ impl Service {
 
     pub async fn close(&self) {
         self.closed.set(true);
-        self.paste().close();
+        self.paste().abandon();
         self.cancel_device_selection().await;
         self.cancel_auto_select().await;
         self.catalog_close().await;

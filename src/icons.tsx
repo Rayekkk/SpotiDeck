@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
-export type IconName = 'more' | 'spotify' | 'home' | 'search' | 'library' | 'play' | 'pause' | 'next' | 'previous' | 'shuffle' | 'repeat' | 'device' | 'volume' | 'back' | 'down' | 'queue' | 'settings' | 'plus' | 'check' | 'music' | 'heart' | 'close' | 'external' | 'pin' | 'artist' | 'podcast' | 'clock' | 'up';
+export type IconName = 'more' | 'spotify' | 'search' | 'library' | 'play' | 'pause' | 'next' | 'previous' | 'shuffle' | 'repeat' | 'device' | 'volume' | 'back' | 'down' | 'queue' | 'settings' | 'plus' | 'check' | 'music' | 'heart' | 'close' | 'pin' | 'artist' | 'podcast' | 'clock' | 'up';
 const paths: Record<Exclude<IconName, 'spotify'>, string> = {
   more: 'M5 12h.01M12 12h.01M19 12h.01',
   pin: 'm16 3 5 5-4 2-3 5-5-5 5-3ZM9 15l-6 6',
@@ -8,7 +8,6 @@ const paths: Record<Exclude<IconName, 'spotify'>, string> = {
   podcast: 'M15 7a3 3 0 1 1-6 0 3 3 0 0 1 6 0ZM8 14a4 4 0 0 1 8 0l-1 7H9ZM5 13a9 9 0 1 1 14 0',
   clock: 'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM12 6v6l4 3',
   up: 'm4 16 8-8 8 8',
-  home: 'M3 10 12 3l9 7v11h-6v-7H9v7H3Z',
   search: 'M21 21l-5-5M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0Z',
   library: 'M4 3v18M9 3v18M15 4l5 16',
   play: 'm8 4 13 8-13 8Z', pause: 'M8 5v14M16 5v14',
@@ -23,7 +22,7 @@ const paths: Record<Exclude<IconName, 'spotify'>, string> = {
   plus: 'M12 4v16M4 12h16', check: 'm4 12 5 5L20 6',
   music: 'M9 18V5l11-2v13M9 18c0 2-2 3-4 3s-3-1-3-2 2-3 4-3 3 1 3 2Zm11-2c0 2-2 3-4 3s-3-1-3-2 2-3 4-3 3 1 3 2Z',
   heart: 'M12 21 3 12C-3 4 7-1 12 6c5-7 15-2 9 6Z',
-  close: 'm5 5 14 14M5 19 19 5', external: 'M14 3h7v7m0-7L10 14M10 3H3v18h18v-7',
+  close: 'm5 5 14 14M5 19 19 5',
 };
 export function Icon({ name, size = 22, className }: { name: IconName; size?: number; className?: string }) {
   if (name === 'spotify') return <svg className={className} aria-hidden="true" width={size} height={size} viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="12" /><g fill="none" stroke="#121212" strokeLinecap="round"><path strokeWidth="2" d="M5.1 8.5c4.8-1.4 9.4-.9 13.8 1.5"/><path strokeWidth="1.7" d="M5.8 12c4-1.1 8.2-.6 12 1.4"/><path strokeWidth="1.5" d="M6.7 15.4c3.3-.9 6.6-.5 9.6 1.1"/></g></svg>;

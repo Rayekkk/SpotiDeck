@@ -70,8 +70,8 @@ export function Player({ playback, playbackPending, visible, canControl, command
         : <>
           <DeferredRange key={`music-${playback?.device?.id ?? 'none'}`} value={playback?.device?.volume ?? 50} max={100} step={5}
             label={player.music} disabled={!volumeSupported} change={value => adjustMusic('volume', value)}/>
-          {audio.mode === 'separate' && <DeferredRange value={audio.otherVolume} max={100} step={5} label={player.other}
-            disabled={!audio.supported} change={value => adjustAudio('other', value)}/>}
+          <DeferredRange value={audio.otherVolume} max={100} step={5} label={player.other}
+            disabled={!audio.supported} change={value => adjustAudio('other', value)}/>
         </>}
       {audio.error && <p className="sp-audio-message" role="status">{audio.error}</p>}
       {!audio.supported && !audio.error && <p className="sp-audio-message">{player.otherUnavailable}</p>}

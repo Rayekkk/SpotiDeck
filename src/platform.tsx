@@ -27,10 +27,10 @@ export function Group({ children, className = '', onBack, flow = 'column', focus
     onCancel={onBack ? (event) => { event.stopPropagation(); onBack(); } : undefined}>{children}</Focusable>;
   return target === undefined ? content : <FocusTarget.Provider value={target}>{content}</FocusTarget.Provider>;
 }
-export function Input({ value, label, placeholder, secret, onChange, onSubmit }: InputProps) {
+export function Input({ value, label, placeholder, onChange, onSubmit }: InputProps) {
   const Field = TextField as ComponentType<TextFieldProps & { placeholder?: string; type?: string; autoComplete?: string }>;
   return <div className="sp-input"><Field value={value} aria-label={label} placeholder={placeholder}
-    type={secret ? 'password' : 'text'} autoComplete="off" spellCheck={false}
+    type="text" autoComplete="off" spellCheck={false}
     onChange={event => onChange(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') onSubmit?.(); }}/></div>;
 }
 export function Range({ value, max, step = 1, dpadStep = step, label, valueLabel, hideLabel, edgeLabels, disabled, onChange }: RangeProps) {

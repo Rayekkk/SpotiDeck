@@ -295,8 +295,8 @@ pub fn convert_state(props: &Value, name: &Value, revision: i64, received: f64) 
            "available_actions": available})
 }
 
-/// Whether Spotify's desktop app has an output stream (a running one with `running`).
-pub fn desktop_audio(objects: &Value, running: bool) -> bool {
+/// Whether Spotify's desktop app has a running output stream.
+pub fn desktop_audio(objects: &Value) -> bool {
     let Some(objects) = objects.as_array() else {
         return false;
     };
@@ -322,7 +322,7 @@ pub fn desktop_audio(objects: &Value, running: bool) -> bool {
         {
             continue;
         }
-        if running && info.get("state") != Some(&json!("running")) {
+        if info.get("state") != Some(&json!("running")) {
             continue;
         }
         let client_id = props.get("client.id").cloned().unwrap_or(Value::Null);
@@ -356,7 +356,6 @@ pub struct FlatpakPlayer {
     props: RefCell<Value>,
     received: Cell<f64>,
     revision: Cell<i64>,
-    audio_present: Cell<bool>,
     audio_running: Cell<bool>,
     active_hint: Cell<bool>,
     remote_observed: Cell<f64>,
@@ -407,7 +406,6 @@ impl FlatpakPlayer {
             props: RefCell::new(json!({})),
             received: Cell::new(0.0),
             revision: Cell::new(0),
-            audio_present: Cell::new(false),
             audio_running: Cell::new(false),
             active_hint: Cell::new(false),
             remote_observed: Cell::new(0.0),
@@ -680,9 +678,6 @@ impl FlatpakPlayer {
         self.active_hint.set(truthy(&connect) && is_ours);
         self.remote_observed.set(mono());
         self.remote_other.set(truthy(&connect) && !is_ours);
-        if truthy(&connect) && !is_ours {
-            self.audio_present.set(false);
-        }
         Ok(())
     }
 
@@ -701,7 +696,6 @@ impl FlatpakPlayer {
         if instance.is_none() {
             *self.owner.borrow_mut() = None;
             *self.props.borrow_mut() = json!({});
-            self.audio_present.set(false);
             self.active_hint.set(false);
             self.audio_running.set(false);
             self.close_graph();
@@ -738,8 +732,7 @@ impl FlatpakPlayer {
             }
         };
         let graph = self.audio_graph().await?;
-        self.audio_present.set(desktop_audio(&graph, false));
-        self.audio_running.set(desktop_audio(&graph, true));
+        self.audio_running.set(desktop_audio(&graph));
         *self.owner.borrow_mut() = Some(owner);
         *self.props.borrow_mut() = props;
         self.received.set(mono());
@@ -786,7 +779,6 @@ impl FlatpakPlayer {
             if let Err(e) = result {
                 // odd bus output must not end the loop until the next Start
                 *self.owner.borrow_mut() = None;
-                self.audio_present.set(false);
                 *self.error.borrow_mut() =
                     match crate::sp::is_sp(&e) && self.instance.borrow().is_some() {
                         true => Some(e.message().to_owned()),
@@ -936,7 +928,6 @@ impl FlatpakPlayer {
         *self.props.borrow_mut() = json!({});
         *self.instance.borrow_mut() = None;
         self.active_hint.set(false);
-        self.audio_present.set(false);
         self.audio_running.set(false);
         self.close_graph();
         Ok(())
@@ -1354,9 +1345,9 @@ mod tests {
             mut objects in prop::collection::vec(prop_oneof![any_json(), odd(output("/usr/bin/game"))], 0..6),
             at in any::<prop::sample::Index>(),
         ) {
-            prop_assert!(!desktop_audio(&json!(objects), false));
+            prop_assert!(!desktop_audio(&json!(objects)));
             objects.insert(at.index(objects.len() + 1), output("/app/bin/spotify"));
-            prop_assert!(desktop_audio(&json!(objects), true));
+            prop_assert!(desktop_audio(&json!(objects)));
         }
     }
 

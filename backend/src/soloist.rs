@@ -511,7 +511,6 @@ impl SoloistClient {
             }
             "queue_changed" => {
                 *self.queue.borrow_mut() = Some(json!({
-                    "previous": event.get("previous").cloned().unwrap_or(json!([])),
                     "upcoming": event.get("upcoming").cloned().unwrap_or(json!([]))}));
             }
             _ if self.state.borrow().is_some() => {
