@@ -208,6 +208,19 @@ mod tests {
     }
 
     #[test]
+    fn settings_of_exactly_the_limit_are_saved_and_one_byte_more_is_not() {
+        let dir = Scratch::new();
+        let store = Store::new(dir.path()).unwrap();
+        let around = dk::json::dumps(&json!({"k": ""}), None).len();
+        let most = json!("x".repeat(MAX_BYTES - around));
+        store.update(&[("k", most.clone())]).unwrap();
+        let more = json!("y".repeat(MAX_BYTES - around + 1));
+        assert!(store.update(&[("k", more)]).is_err());
+        assert_eq!(store.get("k"), most);
+        assert_eq!(Store::new(dir.path()).unwrap().get("k"), most);
+    }
+
+    #[test]
     fn a_file_too_large_to_be_ours_is_not_read() {
         let dir = Scratch::new();
         let file = json!({"client_id": "a", "k": "x".repeat(FILE_BYTES)}).to_string();

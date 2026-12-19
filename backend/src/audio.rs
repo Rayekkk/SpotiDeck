@@ -1543,6 +1543,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_monitor_skips_objects_without_a_valid_id() {
+        let graph = unfed();
+        let mut objects: Vec<Value> = [
+            json!("x"),
+            json!("05"),
+            json!(-1),
+            json!(1.5),
+            json!(U32 + 1),
+            Value::Null,
+        ]
+        .into_iter()
+        .map(|id| json!({"id": id, "type": "x", "info": {}}))
+        .collect();
+        let good = [stream(10, 100, "Game", 1.0), stream(11, 101, "Chat", 0.8)];
+        objects.insert(0, good[0].clone());
+        objects.push(good[1].clone());
+        graph.feed(&json!(objects).to_string()).unwrap();
+        assert_eq!(graph.snapshot(), Some(json!(good)));
+    }
+
+    #[test]
     fn other_apps_are_lowered_and_get_their_own_volume_back() {
         let dir = crate::testing::Scratch::new();
         let mut streams = two_games();
@@ -2406,6 +2427,44 @@ pub(crate) mod tests {
             assert!(pipewire.writes.get() > writes + 5);
             mixer.close().await;
             assert_eq!([pipewire.gain(10), pipewire.gain(11)], [1.0, 0.8]);
+        });
+    }
+
+    #[test]
+    fn a_first_stream_that_comes_later_is_lowered() {
+        let dir = crate::testing::Scratch::new();
+        let (mixer, pipewire, _) = halved(&dir);
+        pipewire.objects.borrow_mut().truncate(1); // no game yet
+        crate::testing::block_local(async {
+            tokio::time::pause();
+            mixer.start().await.unwrap();
+            pass(5.0).await;
+            assert!(saved(&dir).is_empty());
+            let game = stream(11, 101, "New game", 0.8);
+            pipewire.objects.borrow_mut().push(game);
+            pass(5.0).await;
+            assert_eq!(pipewire.gain(11), 0.4);
+            mixer.close().await;
+        });
+    }
+
+    #[test]
+    fn the_watch_outlives_a_lost_pipewire() {
+        let dir = crate::testing::Scratch::new();
+        let (mixer, pipewire, _) = halved(&dir);
+        crate::testing::block_local(async {
+            tokio::time::pause();
+            mixer.start().await.unwrap();
+            let mut objects = pipewire.objects.take();
+            pass(5.0).await;
+            assert!(mixer.error.borrow().is_some());
+
+            objects.push(stream(11, 101, "New game", 0.8));
+            pipewire.objects.replace(objects);
+            pass(10.0).await;
+            assert_eq!([pipewire.gain(10), pipewire.gain(11)], [0.5, 0.4]);
+            assert_eq!(*mixer.error.borrow(), None);
+            mixer.close().await;
         });
     }
 
