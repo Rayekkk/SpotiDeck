@@ -379,9 +379,10 @@ impl Service {
             );
             updated.truncate(8);
             if updated != history {
+                // A full disk must not cost the results: the history is saved later.
                 self.spotify
                     .store
-                    .update(&[("search_history", Value::Array(updated))])?;
+                    .keep(&[("search_history", Value::Array(updated))])?;
             }
         }
         Ok(result)
@@ -1266,6 +1267,35 @@ mod tests {
         assert_eq!(store.get("pinned_collections"), json!([]));
         assert_eq!(store.get("search_history"), json!([]));
         assert_eq!(store.get("catalog_account_id"), json!("me"));
+    }
+
+    #[test]
+    fn a_search_shows_its_results_on_a_full_disk_and_saves_the_history_later() {
+        let dir = crate::testing::Scratch::new();
+        let track = json!({"type": "track", "uri": SONG, "is_playable": true});
+        let found = json!({"tracks": {"items": [track], "total": 1, "next": null}});
+        let (service, fake) = signed_in(&dir, &[(200, found)]);
+        let saved = || {
+            let settings = dir.path().join("settings");
+            crate::store::Store::new(&settings)
+                .unwrap()
+                .get("search_history")
+        };
+        crate::testing::block_local(async {
+            dk::fs::fault::fail_after_bytes(0, dk::fs::fault::ENOSPC);
+            let (query, kind) = (json!("song"), json!("track"));
+            let page = service.search(&query, &kind, &json!(0)).await;
+            dk::fs::fault::clear();
+            assert_eq!(fake.sent.borrow().len(), 1);
+            let page = page.unwrap();
+            assert_eq!(page["items"][0]["uri"], json!(SONG));
+            assert_eq!(page["total"], json!(1));
+            let history = service.feature_snapshot()["searchHistory"].clone();
+            assert_eq!(history, json!(["song"]));
+            assert_eq!(saved(), Value::Null);
+            service.spotify.abandon();
+            assert_eq!(saved(), json!(["song"]));
+        });
     }
 
     #[test]
