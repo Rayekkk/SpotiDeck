@@ -1142,18 +1142,45 @@ pub fn runtime_text(path: &Path) -> Option<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::soloist::tests::{Server, client};
+    use crate::sp::code;
     use crate::sp::tests::{few, generated};
+    use crate::testing::{Scratch, block_local};
     use proptest::prelude::*;
     use proptest::sample::Index;
 
     /// `player` as it is while Soloist runs, over a client connected to a test server.
     pub fn runs(player: &Soloist, local: Rc<SoloistClient>) {
         *player.local.borrow_mut() = Some(local);
-        *player.process.borrow_mut() = Some(Rc::new(Proc {
+        *player.process.borrow_mut() = Some(process());
+    }
+
+    pub fn process() -> Rc<Proc> {
+        Rc::new(Proc {
             pid: i32::MAX as u32, // no such process: a signal reaches nobody
             returncode: Cell::new(None),
             exited: Event::default(),
-        }));
+        })
+    }
+
+    /// Not installed, not running.
+    pub fn player(dir: &Scratch) -> Rc<Soloist> {
+        let store = Rc::new(Store::new(&dir.path().join("settings")).unwrap());
+        Soloist::new(store, &dir.path().join("p"))
+    }
+
+    /// `work`, which would wait for ever if the player were broken.
+    pub async fn soon<T>(work: impl Future<Output = T>) -> T {
+        let limit = Duration::from_secs(60);
+        tokio::time::timeout(limit, work).await.expect("no end")
+    }
+
+    pub async fn until(what: &str, done: impl Fn() -> bool) {
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(std::time::Instant::now() < end, "never: {what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     #[test]
@@ -1319,5 +1346,471 @@ pub(crate) mod tests {
             std::fs::write(&path, &text).unwrap();
             prop_assert_eq!(runtime_text(&path), (text.len() <= 64).then(|| text.trim().to_owned()));
         }
+    }
+
+    #[test]
+    fn every_day_of_the_calendar_is_a_build_date_and_nothing_else_is() {
+        for (y, m) in (2000..2100).flat_map(|y| (0..=13).map(move |m| (y, m))) {
+            for d in 0..=32 {
+                let exists =
+                    (1..=12).contains(&m) && dk::time::civil(dk::time::days(y, m, d)) == (y, m, d);
+                let text = format!("{y}-{m:02}-{d:02}");
+                let expected = exists.then(|| dk::time::days(y, m, d));
+                assert_eq!(build_date(&text), expected, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_build_time_is_a_number_of_exactly_ten_digits() {
+        for (text, day) in [
+            ("1600000000", Some(18518)),
+            ("1999999999", Some(23148)),
+            ("1599999999", None),
+            ("2000000000", None),
+            ("160000000", None),
+            ("16000000000", None),
+            ("21600000000", None),
+            ("17 old builds 1600000000", Some(18518)),
+            ("17", None),
+        ] {
+            assert_eq!(build_date(text), day, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_download_comes_from_spotify_for_this_processor() {
+        let url = download_url().unwrap();
+        let name = match std::env::consts::ARCH {
+            "aarch64" => "arm64",
+            name => name,
+        };
+        dk::net::check_url(url, Some(DOWNLOAD_HOSTS)).unwrap();
+        assert!(url.contains(name), "{url}");
+    }
+
+    #[test]
+    fn a_build_works_to_its_last_day_and_warns_for_14_days() {
+        let dir = Scratch::new();
+        let player = player(&dir);
+        let shown = || {
+            let status = player.status();
+            (
+                status["buildExpiring"] == json!(true),
+                status["buildExpired"] == json!(true),
+            )
+        };
+        assert_eq!(shown(), (false, false)); // no date is known
+        loop {
+            let now = today();
+            let seen = [15, 14, 1, 0, -1].map(|left| {
+                player.valid_until.set(Some(now + left));
+                shown()
+            });
+            if today() == now {
+                let (fine, warned, expired) = ((false, false), (true, false), (true, true));
+                assert_eq!(seen, [fine, warned, warned, warned, expired]);
+                break;
+            }
+        }
+        player.valid_until.set(Some(today() + 60));
+        player.build_expired.set(true); // the player itself said so
+        assert_eq!(shown(), (true, true));
+    }
+
+    #[test]
+    fn the_player_is_active_only_while_it_runs_connected_and_signed_in() {
+        let dir = Scratch::new();
+        let player = player(&dir);
+        assert!(!player.running() && !player.local_active());
+        block_local(async {
+            let server = Server::start(true).await;
+            let local = client(&server).await;
+            runs(&player, local.clone());
+            *local.queue.borrow_mut() = Some(json!({"upcoming": ["next"]}));
+            assert!(player.local_active());
+            assert_eq!(player.local_queue(), Some(json!(["next"])));
+            for part in [&local.connected, &local.logged_in, &local.active] {
+                part.set(false);
+                assert!(!player.local_active());
+                assert_eq!(player.local_queue(), None);
+                part.set(true);
+            }
+            let process = player.process.borrow().clone().unwrap();
+            process.returncode.set(Some(0));
+            assert!(!player.running() && !player.local_active());
+            assert_eq!(player.local_queue(), None);
+        });
+    }
+
+    #[test]
+    fn the_key_and_the_program_change_only_while_the_player_is_stopped() {
+        let dir = Scratch::new();
+        let mut player = player(&dir);
+        Rc::get_mut(&mut player).unwrap().supported = true;
+        player.abandoned.cancel(); // no download reaches the network
+        block_local(async {
+            let check = async |what: &str, free: bool| {
+                let key = json!(format!("the key {what}").replace(' ', "-"));
+                let saved = player.save_key(&key).await;
+                let installed = player.install().await.unwrap_err();
+                let refused = "Stop the local player before updating it.";
+                assert_eq!(installed.message() != refused, free, "{what}");
+                assert_eq!(saved.is_ok(), free, "{what}");
+                assert_eq!(player.store.get("soloist_key") == key, free, "{what}");
+            };
+            let waits = || Some(tokio::task::spawn_local(std::future::pending()));
+            let ended = async || {
+                let task = tokio::task::spawn_local(async {});
+                until("the end of a task", || task.is_finished()).await;
+                Some(task)
+            };
+            check("idle", true).await;
+            player.recovering.set(true);
+            check("recovering", false).await;
+            player.recovering.set(false);
+            *player.recovery.borrow_mut() = waits();
+            check("about to recover", false).await;
+            *player.recovery.borrow_mut() = ended().await;
+            check("recovered", true).await;
+            *player.monitor.borrow_mut() = waits();
+            check("stopped", true).await;
+            player.wanted.set(true);
+            check("crashed just now", false).await;
+            *player.monitor.borrow_mut() = ended().await;
+            check("crashed for good", true).await;
+            *player.process.borrow_mut() = Some(process());
+            check("running", false).await;
+        });
+    }
+
+    #[test]
+    fn only_a_plausible_key_is_saved() {
+        let dir = Scratch::new();
+        let player = player(&dir);
+        block_local(async {
+            for (key, good) in [
+                (json!("1234567"), false),
+                (json!("12345678"), true),
+                (json!("ż".repeat(4096)), true),
+                (json!("x".repeat(4097)), false),
+                (json!("1234 5678"), false),
+                (json!("12345678\n"), false),
+                (json!(12345678), false),
+                (Value::Null, false),
+            ] {
+                player.store.update(&[("soloist_key", json!(""))]).unwrap();
+                assert_eq!(player.save_key(&key).await.is_ok(), good, "{key}");
+                assert_eq!(player.store.get("soloist_key") == key, good, "{key}");
+            }
+        });
+    }
+
+    #[test]
+    fn an_update_that_fails_keeps_the_installed_player() {
+        let dir = Scratch::new();
+        let mut player = player(&dir);
+        let folder = dir.path().join("p/player");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("soloist"), "old").unwrap();
+        block_local(async {
+            for (supported, message) in [
+                (false, "The local player requires Linux x86_64 or AArch64."),
+                (
+                    true,
+                    "Could not download the player from Spotify. Check your connection and retry.",
+                ),
+            ] {
+                Rc::get_mut(&mut player).unwrap().supported = supported;
+                player.abandon(None).await; // the unload: the download ends before it connects
+                let error = player.install().await.unwrap_err();
+                assert_eq!(error.message(), message);
+                let old = std::fs::read_to_string(folder.join("soloist")).unwrap();
+                assert_eq!(old, "old");
+                // on Windows the unfinished file goes once its writer has ended
+                let files = || std::fs::read_dir(&folder).unwrap().count();
+                until("the end of the download's file", || files() == 1).await;
+            }
+        });
+    }
+
+    #[test]
+    fn an_unusual_download_is_refused() {
+        type File<'a> = (&'a str, tar::EntryType, &'a [u8]);
+        let elf = |size: usize| [b"\x7fELF".to_vec(), vec![7; size - 4]].concat();
+        let packed = |files: &[File]| {
+            let gz = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());
+            let mut bundle = tar::Builder::new(gz);
+            for (name, kind, data) in files {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(*kind);
+                header.set_size(data.len() as u64);
+                bundle.append_data(&mut header, name, *data).unwrap();
+            }
+            bundle.into_inner().unwrap().finish().unwrap()
+        };
+        let file = tar::EntryType::Regular;
+        for size in [16, 2 * 1024 * 1024] {
+            let program = elf(size);
+            let read = extracted(&packed(&[("soloist", file, &program)])).unwrap();
+            assert!(read == program, "{size}");
+        }
+        let (program, short) = (elf(64), elf(15));
+        let script = b"#!/bin/sh\necho not a program\n";
+        let cases: [(&str, &[File]); 6] = [
+            ("no player", &[("other", file, &program)]),
+            (
+                "two players",
+                &[("a/soloist", file, &program), ("b/soloist", file, &program)],
+            ),
+            ("a link", &[("soloist", tar::EntryType::Symlink, &program)]),
+            ("a pipe", &[("soloist", tar::EntryType::Fifo, &program)]),
+            ("too short", &[("soloist", file, &short)]),
+            ("a script", &[("soloist", file, script)]),
+        ];
+        for (what, files) in cases {
+            assert!(extracted(&packed(files)).is_err(), "{what}");
+        }
+    }
+
+    #[test]
+    fn runtime_files_are_small_files_of_this_user() {
+        let dir = Scratch::new();
+        let path = dir.path().join("ws.port");
+        for (size, read) in [(64, true), (65, false)] {
+            std::fs::write(&path, "1".repeat(size)).unwrap();
+            assert_eq!(runtime_text(&path).is_some(), read, "{size}");
+        }
+        assert_eq!(runtime_text(dir.path()), None);
+        #[cfg(target_os = "linux")]
+        {
+            let link = dir.path().join("link");
+            std::fs::write(&path, "1").unwrap();
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert_eq!(runtime_text(&link), None);
+            if !nix::unistd::geteuid().is_root() {
+                let roots = Path::new("/proc/sys/kernel/ostype");
+                assert!(std::fs::read(roots).is_ok());
+                assert_eq!(runtime_text(roots), None);
+            }
+            // a pipe nobody writes to must not block the plugin
+            let pipe = dir.path().join("pipe");
+            let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+            assert!(made.unwrap().success());
+            let (sender, answer) = std::sync::mpsc::channel();
+            std::thread::spawn(move || sender.send(runtime_text(&pipe)));
+            assert_eq!(answer.recv_timeout(Duration::from_secs(30)), Ok(None));
+        }
+    }
+
+    #[test]
+    fn only_a_device_id_is_taken_for_one() {
+        let dir = Scratch::new();
+        let player = player(&dir);
+        assert_eq!(player.owned_device_id(), None);
+        std::fs::create_dir_all(dir.path().join("p/session")).unwrap();
+        let hex = "0123456789abcdefABCD0123456789abcdefABCD";
+        let uuid = "01234567-89ab-cdef-ABCD-0123456789ab";
+        for (text, good) in [
+            (hex.to_owned(), true),
+            (uuid.to_owned(), true),
+            (hex[1..].to_owned(), false),
+            (format!("{hex}0"), false),
+            (hex.replace('A', "g"), false),
+            (uuid.replace("ef", "eg"), false),
+            (uuid[1..].to_owned(), false),
+            (format!("{uuid}-0123"), false),
+            (uuid[..23].to_owned(), false),
+            (String::new(), false),
+        ] {
+            std::fs::write(dir.path().join("p/session/.device_id"), &text).unwrap();
+            assert_eq!(player.owned_device_id(), good.then_some(text));
+        }
+    }
+
+    #[test]
+    fn the_port_comes_only_from_the_players_own_running_process() {
+        let dir = Scratch::new();
+        let player = player(&dir);
+        let session = dir.path().join("p/session");
+        std::fs::create_dir_all(&session).unwrap();
+        let write = |name: &str, text: &str| std::fs::write(session.join(name), text).unwrap();
+        let own = process();
+        *player.process.borrow_mut() = Some(own.clone());
+        let port = || player.endpoint(&own, 0);
+        assert_eq!(port(), None);
+        write("ws.addr", "127.0.0.1\n");
+        for (text, expected) in [
+            ("43210\n", Some(43210)),
+            ("1", Some(1)),
+            ("65535", Some(65535)),
+            ("0", None),
+            ("65536", None),
+            ("99999999999999999999999", None),
+            ("+80", None),
+            ("80x", None),
+            ("", None),
+        ] {
+            write("ws.port", text);
+            assert_eq!(port(), expected, "{text:?}");
+        }
+        write("ws.port", "43210");
+        for address in ["0.0.0.0", "192.168.1.5", ""] {
+            write("ws.addr", address);
+            assert_eq!(port(), None, "{address:?}");
+        }
+        std::fs::remove_file(session.join("ws.addr")).unwrap();
+        assert_eq!(port(), None);
+        write("ws.addr", "127.0.0.1");
+
+        write("soloist.pid", "4321");
+        assert_eq!(port(), None);
+        write("soloist.pid", &own.pid.to_string());
+        assert_eq!(port(), Some(43210));
+        #[cfg(unix)]
+        {
+            let pid = session.join("soloist.pid");
+            std::fs::remove_file(&pid).unwrap();
+            std::os::unix::fs::symlink("nowhere", &pid).unwrap();
+            assert_eq!(port(), None);
+            std::fs::remove_file(&pid).unwrap();
+        }
+
+        assert_eq!(player.endpoint(&own, 1), None); // an earlier or later start
+        assert_eq!(player.endpoint(&process(), 0), None);
+        own.returncode.set(Some(0));
+        assert_eq!(port(), None);
+    }
+
+    /// Selects the local player while it signs in, with `change` made in the meantime: the answer and what was sent.
+    async fn selected(
+        change: impl Fn(&Soloist, &Cell<bool>),
+    ) -> (Result<Value, Error>, Vec<Value>) {
+        let dir = Scratch::new();
+        let player = player(&dir);
+        let server = Server::start(false).await;
+        let local = client(&server).await;
+        runs(&player, local.clone());
+        local.logged_in.set(false);
+        let wanted = Cell::new(true);
+        let allowed = || wanted.get();
+        let (answer, ()) = soon(async {
+            tokio::join!(player.activate_local(&allowed), async {
+                change(&player, &wanted);
+                local.logged_in.set(true);
+            })
+        })
+        .await;
+        local.close().await;
+        let sent = server.commands.borrow().clone();
+        (answer, sent)
+    }
+
+    #[test]
+    fn choosing_this_device_waits_for_the_sign_in_and_plays_nothing() {
+        block_local(async {
+            let (answer, sent) = selected(|_, _| ()).await;
+            assert_eq!(answer.unwrap(), json!({"accepted": true, "active": true}));
+            assert_eq!(sent, [json!({"type": "command", "command": "activate"})]);
+        });
+    }
+
+    #[test]
+    fn choosing_this_device_ends_when_the_player_or_the_choice_changes() {
+        type Change = fn(&Soloist, &Cell<bool>);
+        let changes: [(&str, Change); 5] = [
+            ("cancelled", |_, allowed| allowed.set(false)),
+            ("a newer start", |p, _| p.generation.set(7)),
+            ("another process", |p, _| {
+                *p.process.borrow_mut() = Some(process());
+            }),
+            ("exited", |p, _| {
+                let process = p.process.borrow().clone().unwrap();
+                process.returncode.set(Some(0));
+            }),
+            ("no client", |p, _| *p.local.borrow_mut() = None),
+        ];
+        block_local(async {
+            for (what, change) in changes {
+                let (answer, sent) = selected(change).await;
+                assert_eq!(code(&answer.unwrap_err()), "local_unavailable", "{what}");
+                assert!(sent.is_empty(), "{what}");
+            }
+        });
+    }
+
+    #[test]
+    fn choosing_a_ready_device_does_not_wait_and_a_silent_one_is_given_up() {
+        let dir = Scratch::new();
+        let player = player(&dir);
+        block_local(async {
+            let server = Server::start(true).await;
+            let local = client(&server).await;
+            runs(&player, local.clone());
+            let cancelled = player.activate_local(&|| false).await.unwrap_err();
+            assert_eq!(code(&cancelled), "local_cancelled");
+            // well before SELECTION_READY_TIMEOUT
+            let ready = player.activate_local(&|| true);
+            let ready = tokio::time::timeout(Duration::from_secs(7), ready).await;
+            assert_eq!(ready.unwrap().unwrap()["active"], json!(true));
+            local.logged_in.set(false);
+            let error = soon(player.activate_local(&|| true)).await.unwrap_err();
+            assert_eq!(
+                error.message(),
+                "The local player is not ready for device selection."
+            );
+            assert!(server.commands.borrow().is_empty());
+            local.close().await;
+        });
+    }
+
+    #[test]
+    fn a_player_is_restarted_for_its_sign_in_only_when_that_can_help() {
+        let dir = Scratch::new();
+        let player = player(&dir);
+        block_local(async {
+            let server = Server::start(false).await;
+            let local = client(&server).await;
+            let exited = || {
+                let process = player.process.borrow().clone().unwrap();
+                process.returncode.set(Some(0));
+            };
+            let unpaired = || {
+                let never = [("soloist_paired", json!(false))];
+                player.store.update(&never).unwrap();
+            };
+            let changes: [(&str, &dyn Fn()); 10] = [
+                ("stopped", &|| player.wanted.set(false)),
+                ("exited", &exited),
+                ("no client", &|| *player.local.borrow_mut() = None),
+                ("not connected", &|| local.connected.set(false)),
+                ("signed in", &|| local.logged_in.set(true)),
+                ("a bad key", &|| player.fatal.set(true)),
+                ("never signed in", &unpaired),
+                ("tried twice", &|| player.login_attempts.set(2)),
+                ("just started", &|| player.started_at.set(mono())),
+                ("not allowed", &|| ()),
+            ];
+            for (what, change) in changes {
+                runs(&player, local.clone());
+                player.wanted.set(true);
+                player.fatal.set(false);
+                player.login_attempts.set(0);
+                player.started_at.set(mono() - 60.0);
+                let paired = [("soloist_paired", json!(true))];
+                player.store.update(&paired).unwrap();
+                local.connected.set(true);
+                local.logged_in.set(false);
+                change();
+                let before = player.process.borrow().clone().unwrap();
+                let allowed = what != "not allowed";
+                let done = soon(player.recover_login(Rc::new(move || allowed))).await;
+                assert!(!done.unwrap(), "{what}");
+                let after = player.process.borrow().clone().unwrap();
+                assert!(Rc::ptr_eq(&before, &after), "{what}");
+                assert_eq!(player.generation.get(), 0, "{what}"); // nothing was stopped
+            }
+            local.close().await;
+        });
     }
 }

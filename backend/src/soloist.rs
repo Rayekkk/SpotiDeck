@@ -1136,6 +1136,11 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
                 }
                 let result = json!({"type": "command_result", "command": command});
                 stream.write_all(&text_frame(&result)).await?;
+                if command == "activate" {
+                    for event in hello(true) {
+                        stream.write_all(&text_frame(&event)).await?;
+                    }
+                }
             }
         }
     }
