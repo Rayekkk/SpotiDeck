@@ -59,7 +59,8 @@ pub fn token_error(data: &Value) -> &'static str {
     }
 }
 
-/// A sentence for a Web API 403, or None: Premium for playback, the app's user list in Development mode.
+/// A sentence for a Web API 403, or None: Premium for playback, the app's user list in Development mode,
+/// a command that does not fit what is playing.
 pub fn denial(data: &Value) -> Option<&'static str> {
     let error = data.get("error")?.as_object()?;
     if error.get("reason") == Some(&json!("PREMIUM_REQUIRED")) {
@@ -71,6 +72,10 @@ pub fn denial(data: &Value) -> Option<&'static str> {
         return Some(
             "Add your Spotify account under User Management in your app's settings on the Spotify dashboard, then try again.",
         );
+    }
+    // "Player command failed: Restriction violated", for example a pause while nothing plays; `reason` varies.
+    if message.contains("restriction violated") {
+        return Some("Spotify cannot do this right now. Check what is playing and try again.");
     }
     None
 }
@@ -1278,6 +1283,41 @@ pub(crate) mod tests {
             assert_eq!(crate::sp::code(&e), "rate_limit");
         });
         assert_eq!(fake.sent.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_command_spotify_cannot_do_now_does_not_blame_the_account() {
+        let refused = |reason: &str, message: &str| {
+            let error = json!({"status": 403, "message": message, "reason": reason});
+            (403, json!({"error": error}))
+        };
+        let dir = crate::testing::Scratch::new();
+        let answers = [
+            refused("UNKNOWN", "Player command failed: Restriction violated"),
+            refused("UNKNOWN", "Player command failed: RESTRICTION VIOLATED"),
+            refused("PREMIUM_REQUIRED", "Restriction violated"),
+            refused("UNKNOWN", "Forbidden"),
+        ];
+        let (spotify, _fake) = online(dir.path(), &answers);
+        let now = "Spotify cannot do this right now. Check what is playing and try again.";
+        crate::testing::block_local(async {
+            let pause = async || {
+                let path = "/me/player/pause";
+                let e = spotify.request("PUT", path, &[], None).await.unwrap_err();
+                assert_eq!(crate::sp::code(&e), "restricted");
+                e.message().to_owned()
+            };
+            assert_eq!(pause().await, now);
+            // also while the account lacks a newer permission
+            spotify
+                .store
+                .update(&[("granted_scopes", json!(""))])
+                .unwrap();
+            assert!(spotify.needs_reauthorization());
+            assert_eq!(pause().await, now);
+            assert!(pause().await.starts_with("Spotify Premium is required"));
+            assert!(pause().await.starts_with("Reconnect Spotify"));
+        });
     }
 
     #[test]

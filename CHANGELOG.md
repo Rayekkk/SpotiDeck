@@ -23,6 +23,7 @@
 **Player**
 - Installing or updating the player on a full disk says to check free space instead of your connection.
 - **Start** and **Stop** work on a full disk too, instead of showing an error after the player started or stopped.
+- A playback command Spotify cannot do right now says so, instead of blaming Premium, your app or the playlist.
 
 **Search**
 - Search shows its results on a full disk too; the search history is saved once there is space again.
