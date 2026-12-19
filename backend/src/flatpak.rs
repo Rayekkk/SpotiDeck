@@ -31,10 +31,10 @@ const OWNER_SECONDS: f64 = 5.0;
 /// A graph monitor that ended is reopened at most this often.
 const GRAPH_RETRY_SECONDS: f64 = 30.0;
 
-/// An INI file as Python's `configparser` reads it: {section: {key (lowercase): value}}; None when it cannot.
 /// An INI file's sections in order, each with its (lowercase key, value) pairs.
 type Ini = Vec<(String, Vec<(String, String)>)>;
 
+/// An INI file as Python's `configparser` reads it; None when it cannot.
 fn ini(text: &str, strict: bool) -> Option<Ini> {
     let mut sections: Vec<(String, Vec<(String, String)>)> = vec![];
     for line in text.lines() {
@@ -198,7 +198,7 @@ pub fn unpack(value: Value) -> Value {
     }
 }
 
-/// `finite(value, default)`: the number itself (int or float), else the default.
+/// The number itself (int or float) when it is finite, else None.
 fn finite(value: &Value) -> Option<f64> {
     crate::sp::real(value).filter(|f| f.is_finite())
 }

@@ -50,7 +50,7 @@ fn env_path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// `{**a, **b}` of two answers.
+/// Named fields as the map an answer is extended with.
 fn extra(fields: &[(&str, Value)]) -> Map<String, Value> {
     fields
         .iter()
@@ -484,7 +484,7 @@ fn plugin(app: Rc<Spotideck>) -> Plugin {
         move |[]| {
             let app = app.clone();
             async move {
-                // The panel checks only when asked to.
+                // The panel decides when a check is due, so each one counts as a click (cached for 2 s only).
                 let updates = app.updates()?;
                 Ok(updates.check(true).await)
             }

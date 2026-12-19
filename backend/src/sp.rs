@@ -56,7 +56,6 @@ pub fn retry_after(e: &Error) -> i64 {
     }
 }
 
-/// A `TypeError` with Python's text.
 /// Whether Python would catch this as a `ValueError` (its JSON and Unicode subclasses too).
 pub fn is_value_error(e: &Error) -> bool {
     [
@@ -69,6 +68,7 @@ pub fn is_value_error(e: &Error) -> bool {
     .contains(&e.name())
 }
 
+/// A `TypeError` with Python's text.
 pub fn type_error(message: impl Into<String>) -> Error {
     Error::new("TypeError", message)
 }

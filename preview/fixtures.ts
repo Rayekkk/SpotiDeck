@@ -3,7 +3,7 @@
 import type { Client, Device, Media, Snapshot } from '../src/types';
 import { balanceVolumes } from '../src/audio';
 
-// Fictional music and original vector covers, for the browser preview only.
+// Fictional music and original vector covers, for the browser preview and the tests.
 // This module is never imported by or packaged with the Decky plugin.
 const artwork = (title: string, subtitle: string, colors: string[], shape: 'sun' | 'wave' | 'arch' | 'grid') => {
   const [bg, accent, ink] = colors;

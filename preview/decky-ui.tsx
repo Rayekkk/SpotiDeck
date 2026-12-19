@@ -2,7 +2,7 @@
 // Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 //
 // Stand-in for @decky/ui in the browser preview and the tests (Steam provides the real one): only what the shared
-// About page (src/about.tsx, src/ui.tsx) uses. The panel's own controls go through src/platform.tsx.
+// About page (@rayek/deckykit/frontend/about and ui) uses. The panel's own controls go through src/platform.tsx.
 import { cloneElement } from 'react';
 import type { ReactElement, ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';

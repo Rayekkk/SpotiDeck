@@ -285,9 +285,10 @@ and queue over a private local connection. The Spotify (Flatpak) app is controll
 its standard media interface.
 
 The account file (sign-in, Client ID, Soloist key) lives in `~/homebrew/settings/SpotiDeck`,
-readable only by your user, and is saved atomically with a last good copy. Nothing from it
-reaches the logs or the panel. The Soloist key is handed to Soloist on its standard input,
-so it does not show in process lists such as `ps`.
+readable only by your user, and is saved atomically with a last good copy. The sign-in and
+the Soloist key never reach the logs or the panel; the panel does show your Client ID. The
+Soloist key is handed to Soloist on its standard input, so it does not show in process lists
+such as `ps`.
 
 **Paste from phone** serves a page only on the handheld's private network address, for five
 minutes, and closes after one successful send. The page is plain HTTP, so the phone encrypts
