@@ -464,7 +464,8 @@ impl GraphMonitor {
 }
 
 /// A saved restore entry: a JSON object kept in the key order it was written in (2.x wrote new entries and loaded
-/// ones in different orders).
+/// ones in different orders). `last` and `lastMute` are the gain being set; until the stream is known to have it,
+/// `previous` and `previousMute` hold the gain it had, so a change that failed or was cut short is still ours.
 type Record = Map<String, Value>;
 
 /// A record and the identity Python's dict object had (its place in the list can change).
@@ -489,6 +490,12 @@ fn record_floats(r: &Record, key: &str) -> Vec<f64> {
 
 fn record_bool(r: &Record, key: &str) -> bool {
     r.get(key) == Some(&Value::Bool(true))
+}
+
+/// Whether there was one.
+fn forget_previous(r: &mut Record) -> bool {
+    r.shift_remove("previousMute");
+    r.shift_remove("previous").is_some()
 }
 
 pub struct AudioMixer {
@@ -584,6 +591,16 @@ impl AudioMixer {
             if ids.iter().any(Option::is_none) {
                 continue;
             }
+            let previous = match (map.get("previous"), map.get("previousMute")) {
+                (None, None) => None,
+                (Some(gain), Some(mute)) => match volumes(gain) {
+                    Some(gain) if gain.len() == last.len() && mute.is_boolean() => {
+                        Some((gain, mute.clone()))
+                    }
+                    _ => continue,
+                },
+                _ => continue,
+            };
             let mut record = Record::new();
             for (k, v) in ["cookie", "serial", "id"].iter().zip(ids) {
                 record.insert((*k).into(), json!(v.expect("checked above")));
@@ -594,6 +611,10 @@ impl AudioMixer {
             record.insert("last".into(), floats(&last));
             record.insert("mute".into(), map["mute"].clone());
             record.insert("lastMute".into(), map["lastMute"].clone());
+            if let Some((gain, mute)) = previous {
+                record.insert("previous".into(), floats(&gain));
+                record.insert("previousMute".into(), mute);
+            }
             records.push(record);
         }
         records
@@ -820,15 +841,20 @@ impl AudioMixer {
             matches.retain(|(k, _)| *k != key);
             matches.push((key, e.uid));
         }
+        let mut confirmed = false;
         for (key, node) in &nodes {
+            let mut ours = false; // the gain the stream has now was set here
             let mut record = matches.iter().find(|(k, _)| k == key).map(|(_, uid)| *uid);
             if let Some(uid) = record {
                 let map = self.entry(uid);
                 let standard_changed = !same(&record_floats(&map, "channels"), &node.volumes)
                     || record_bool(&map, "mute") != node.mute;
-                let soft_changed = !same(&record_floats(&map, "last"), &node.soft)
-                    || record_bool(&map, "lastMute") != node.soft_mute;
-                if soft_changed && (restore || volume == 100 || !standard_changed) {
+                let has = |gain, mute| {
+                    same(&record_floats(&map, gain), &node.soft)
+                        && record_bool(&map, mute) == node.soft_mute
+                };
+                ours = has("last", "lastMute") || has("previous", "previousMute");
+                if !ours && (restore || volume == 100 || !standard_changed) {
                     // Another soft mixer took the stream over: never restore over its gain.
                     self.remove_equal(uid);
                     if !explicit {
@@ -876,15 +902,17 @@ impl AudioMixer {
             };
             let before = self.entry(uid);
             if !resetting {
-                self.update_entry(
-                    uid,
-                    &[
-                        ("last", floats(&target)),
-                        ("lastMute", json!(node.mute)),
-                        ("channels", floats(&node.volumes)),
-                        ("mute", json!(node.mute)),
-                    ],
-                );
+                let mut map = before.clone();
+                map.insert("last".into(), floats(&target));
+                map.insert("lastMute".into(), json!(node.mute));
+                map.insert("channels".into(), floats(&node.volumes));
+                map.insert("mute".into(), json!(node.mute));
+                forget_previous(&mut map);
+                if ours && !(same(&node.soft, &target) && node.soft_mute == node.mute) {
+                    map.insert("previous".into(), floats(&node.soft));
+                    map.insert("previousMute".into(), json!(node.soft_mute));
+                }
+                self.set_entry(uid, map);
                 if self.entry(uid) != before {
                     save(&mut restore_errors)?; // the durable intent comes before every change, mute too
                 } else if !reassert && same(&node.soft, &target) && node.soft_mute == node.mute {
@@ -903,19 +931,23 @@ impl AudioMixer {
                 Err(e) => return Err(e),
             };
             if changed == Some(false) {
-                let values: Vec<(String, Value)> = before.into_iter().collect();
-                let values: Vec<(&str, Value)> = values
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.clone()))
-                    .collect();
-                self.update_entry(uid, &values);
+                self.set_entry(uid, before);
                 save(&mut restore_errors)?;
                 continue;
             }
             if restore || volume == 100 {
                 self.remove_equal(uid);
                 save(&mut restore_errors)?;
+            } else {
+                let mut map = self.entry(uid);
+                if forget_previous(&mut map) {
+                    self.set_entry(uid, map);
+                    confirmed = true;
+                }
             }
+        }
+        if confirmed && !explicit {
+            save(&mut restore_errors)?; // set_volume saves the list itself
         }
         match restore_errors.into_iter().next() {
             Some(e) => Err(e),
@@ -940,7 +972,7 @@ impl AudioMixer {
             .unwrap_or_default()
     }
 
-    fn update_entry(&self, uid: u64, values: &[(&str, Value)]) {
+    fn set_entry(&self, uid: u64, map: Record) {
         let mut records = self.records.borrow_mut();
         let mut detached = self.detached.borrow_mut();
         let entry = records
@@ -948,9 +980,7 @@ impl AudioMixer {
             .chain(detached.iter_mut())
             .find(|e| e.uid == uid);
         if let Some(entry) = entry {
-            for (k, v) in values {
-                entry.map.insert((*k).into(), v.clone());
-            }
+            entry.map = map;
         }
     }
 
@@ -1233,6 +1263,8 @@ pub(crate) mod tests {
         pub writes: Cell<usize>,
         /// The numbers of the writes that fail.
         pub fail: RefCell<Vec<usize>>,
+        /// The writes that fail change the stream all the same.
+        fail_late: Cell<bool>,
         /// The apps keep their volume whatever is written.
         ignores: Cell<bool>,
         /// How often the whole graph was read.
@@ -1263,8 +1295,10 @@ pub(crate) mod tests {
                 before(args);
             }
             self.writes.set(self.writes.get() + 1);
-            if self.fail.borrow().contains(&self.writes.get()) {
-                return Err(audio("PipeWire could not change an audio stream."));
+            let fails = self.fail.borrow().contains(&self.writes.get());
+            let failed = || Err(audio("PipeWire could not change an audio stream."));
+            if fails && !self.fail_late.get() {
+                return failed();
             }
             if self.ignores.get() {
                 return Ok(vec![]);
@@ -1286,7 +1320,7 @@ pub(crate) mod tests {
             }
             drop(objects);
             self.report();
-            Ok(vec![])
+            if fails { failed() } else { Ok(vec![]) }
         }
 
         fn graph(&self) -> String {
@@ -1324,6 +1358,7 @@ pub(crate) mod tests {
             objects: RefCell::new([vec![core], streams].concat()),
             writes: Cell::new(0),
             fail: RefCell::new(vec![]),
+            fail_late: Cell::new(false),
             ignores: Cell::new(false),
             dumps: Cell::new(0),
             before: RefCell::new(None),
@@ -1598,6 +1633,191 @@ pub(crate) mod tests {
             mixer.abandon().await;
             assert_eq!(pipewire.writes.get(), writes);
             assert_eq!([pipewire.gain(10), pipewire.gain(11)], [0.7, 0.3]);
+        });
+    }
+
+    /// Every way the other apps get their volume back.
+    async fn give_back(way: usize, mixer: Rc<AudioMixer>, dir: &crate::testing::Scratch) {
+        match way {
+            0 => drop(mixer.set_volume(&json!(100)).await.unwrap()),
+            1 => mixer.abandon().await,
+            2 => mixer.close().await,
+            _ => {
+                let next = supported(store(dir)); // after a crash
+                next.volume.set(100);
+                next.start().await.unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_change_of_lowered_streams_still_gives_their_volume_back() {
+        // which writes fail: 1-3 lower the streams, the next ones are the change and its way back
+        let cases: [&[usize]; 7] = [&[4], &[5], &[6], &[4, 5], &[5, 6], &[4, 8], &[4, 5, 6, 7]];
+        for (fail, late, way) in cases
+            .iter()
+            .flat_map(|f| [false, true].map(|late| (f, late)))
+            .flat_map(|(f, late)| (0..4).map(move |way| (f, late, way)))
+        {
+            let dir = crate::testing::Scratch::new();
+            let mut streams = two_games();
+            streams.push(stream(12, 102, "Muted", 0.6));
+            let (mixer, pipewire) = over(store(&dir), streams);
+            pipewire.props(12, &[("mute", json!(true)), ("softMute", json!(true))]);
+            let before = pipewire.objects.borrow().clone();
+            crate::testing::block_local(async {
+                mixer.set_volume(&json!(50)).await.unwrap();
+                pipewire.fail.borrow_mut().extend(*fail);
+                pipewire.fail_late.set(late);
+                mixer.set_volume(&json!(30)).await.unwrap_err();
+                let _ = mixer.set_volume(&json!(20)).await; // fails too in some cases
+                pipewire.fail.borrow_mut().clear();
+                give_back(way, mixer, &dir).await;
+            });
+            let case = format!("writes {fail:?}, late {late}, way {way}");
+            assert_eq!(*pipewire.objects.borrow(), before, "{case}");
+            assert!(saved(&dir).is_empty(), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_change_that_cannot_be_saved_still_gives_the_volume_back() {
+        for way in 0..4 {
+            // the disk is full before the change, or once every stream has changed
+            for full_at in [2, 4] {
+                let dir = crate::testing::Scratch::new();
+                let (mixer, pipewire) = over(store(&dir), two_games());
+                crate::testing::block_local(async {
+                    mixer.set_volume(&json!(50)).await.unwrap();
+                    let full = || dk::fs::fault::fail_after_bytes(0, dk::fs::fault::ENOSPC);
+                    if full_at == 2 {
+                        full();
+                        *pipewire.before.borrow_mut() = Some(Box::new(|args| {
+                            assert!(!args[4].contains("0.3"), "changed without a saved way back")
+                        }));
+                    } else {
+                        let writes = Cell::new(2);
+                        *pipewire.before.borrow_mut() = Some(Box::new(move |_| {
+                            writes.set(writes.get() + 1);
+                            if writes.get() == full_at {
+                                full();
+                            }
+                        }));
+                    }
+                    mixer.set_volume(&json!(30)).await.unwrap_err();
+                    dk::fs::fault::clear();
+                    *pipewire.before.borrow_mut() = None;
+                    give_back(way, mixer, &dir).await;
+                });
+                let gains = [pipewire.gain(10), pipewire.gain(11)];
+                assert_eq!(gains, [1.0, 0.8], "full at {full_at}, way {way}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_plugin_killed_during_a_change_restores_the_volumes_at_its_next_start() {
+        for killed_at in [3, 4] {
+            let dir = crate::testing::Scratch::new();
+            let (mixer, pipewire) = over(store(&dir), two_games());
+            let left = Rc::new(RefCell::new(None));
+            *pipewire.before.borrow_mut() = Some(Box::new({
+                let (left, settings) = (left.clone(), dir.path().join("settings"));
+                let (pipewire, writes) = (Rc::downgrade(&pipewire), Cell::new(0));
+                move |_| {
+                    writes.set(writes.get() + 1);
+                    if writes.get() == killed_at {
+                        let ledger = Store::new(&settings).unwrap().get("audio_restore");
+                        let streams = pipewire.upgrade().unwrap().objects.borrow().clone();
+                        *left.borrow_mut() = Some((ledger, streams));
+                    }
+                }
+            }));
+            crate::testing::block_local(async {
+                mixer.set_volume(&json!(50)).await.unwrap();
+                mixer.set_volume(&json!(30)).await.unwrap();
+                *pipewire.before.borrow_mut() = None;
+                let (ledger, streams) = left.borrow_mut().take().unwrap();
+                *pipewire.objects.borrow_mut() = streams;
+                assert_eq!(pipewire.gain(11), 0.4);
+                let next = store(&dir);
+                next.update(&[("audio_restore", ledger)]).unwrap();
+                let next = supported(next);
+                next.volume.set(100);
+                next.start().await.unwrap();
+                next.abandon().await;
+            });
+            assert_eq!([pipewire.gain(10), pipewire.gain(11)], [1.0, 0.8]);
+            assert!(saved(&dir).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_failed_change_after_the_user_mutes_still_gives_the_volume_back() {
+        for (way, late) in (0..4).flat_map(|way| [(way, false), (way, true)]) {
+            let dir = crate::testing::Scratch::new();
+            let (mixer, pipewire) = over(store(&dir), two_games());
+            let mut before = pipewire.objects.borrow().clone();
+            crate::testing::block_local(async {
+                mixer.set_volume(&json!(50)).await.unwrap();
+                pipewire.props(10, &[("mute", json!(true))]);
+                pipewire.fail.borrow_mut().push(3);
+                pipewire.fail_late.set(late);
+                let failed = mixer.apply(50, false, false, false).await;
+                failed.unwrap_err();
+                give_back(way, mixer, &dir).await;
+            });
+            let props = &mut before[1]["info"]["params"]["Props"][0];
+            props["mute"] = json!(true);
+            props["softMute"] = json!(true);
+            assert_eq!(*pipewire.objects.borrow(), before, "way {way}, late {late}");
+        }
+    }
+
+    #[test]
+    fn another_programs_volume_stays_after_a_failed_change() {
+        for way in 0..4 {
+            let dir = crate::testing::Scratch::new();
+            let (mixer, pipewire) = over(store(&dir), two_games());
+            let taken = [("softVolumes", json!([0.7, 0.7]))];
+            crate::testing::block_local(async {
+                // before the first change
+                pipewire.props(10, &taken);
+                pipewire.fail.borrow_mut().push(1);
+                mixer.set_volume(&json!(50)).await.unwrap_err();
+                assert_eq!([pipewire.gain(10), pipewire.gain(11)], [0.7, 0.8]);
+                // after a failed one, whose way back fails too
+                mixer.set_volume(&json!(50)).await.unwrap();
+                let next = pipewire.writes.get() + 1;
+                pipewire.fail.borrow_mut().extend([next, next + 1]);
+                mixer.set_volume(&json!(30)).await.unwrap_err();
+                pipewire.props(10, &taken);
+                give_back(way, mixer, &dir).await;
+            });
+            let gains = [pipewire.gain(10), pipewire.gain(11)];
+            assert_eq!(gains, [0.7, 0.8], "way {way}");
+        }
+    }
+
+    #[test]
+    fn the_saved_list_keeps_its_2x_form_after_a_change() {
+        let dir = crate::testing::Scratch::new();
+        let (mixer, pipewire) = over(store(&dir), two_games());
+        let forms = || {
+            let list = saved(&dir);
+            let keys = |r: &Value| r.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+            list.iter().map(|r| keys(r).join(" ")).collect::<Vec<_>>()
+        };
+        let form = "id cookie serial fingerprint kind channels mute last lastMute";
+        crate::testing::block_local(async {
+            for volume in [50, 30] {
+                mixer.set_volume(&json!(volume)).await.unwrap();
+                assert_eq!(forms(), [form; 2]);
+            }
+            pipewire.props(10, &[("mute", json!(true))]);
+            tick(&mixer, 30).await;
+            assert_eq!(saved(&dir)[0]["lastMute"], json!(true));
+            assert_eq!(forms(), [form; 2]);
         });
     }
 
@@ -1900,8 +2120,21 @@ pub(crate) mod tests {
             ("mute", json!(1)),
             ("lastMute", json!(1)),
             ("serial", json!(-2)),
+            ("previous", json!([0.7, 0.7])),
+            ("previous", json!(["0.7"])),
+            ("previous", json!(null)),
+            ("previousMute", json!(1)),
+            ("previousMute", json!(null)),
         ] {
             let mut wrong = good.clone();
+            if key.starts_with("previous") {
+                wrong["previous"] = json!([0.7]);
+                wrong["previousMute"] = json!(false);
+                assert_eq!(loaded(std::slice::from_ref(&wrong)), [wrong.clone()]);
+                let mut half = wrong.clone();
+                half.as_object_mut().unwrap().shift_remove(key);
+                assert!(loaded(&[half]).is_empty(), "only one of the two");
+            }
             wrong[key] = value;
             assert!(loaded(&[wrong]).is_empty(), "{key}");
         }
@@ -2330,13 +2563,18 @@ head -c "$1" /dev/zero; head -c "$2" /dev/zero >&2; printf "$3" >&2"#;
     }
 
     fn record() -> impl Strategy<Value = Value> {
-        let gains = prop::collection::vec((0.0..=10.0, 0.0..=10.0), 1..5);
+        let gains = prop::collection::vec((0.0..=10.0, 0.0..=10.0, 0.0..=10.0), 1..5);
         let ids = any::<(u64, u64, u64)>();
-        (ids, "[0-9a-f]{64}", gains, any::<(bool, bool)>()).prop_map(
-            |((cookie, serial, id), fingerprint, gains, (mute, last_mute))| {
-                let (channels, last): (Vec<f64>, Vec<f64>) = gains.into_iter().unzip();
-                json!({"cookie": cookie, "serial": serial, "id": id, "kind": "soft", "fingerprint": fingerprint,
-                       "channels": channels, "last": last, "mute": mute, "lastMute": last_mute})
+        (ids, "[0-9a-f]{64}", gains, any::<(bool, bool, Option<bool>)>()).prop_map(
+            |((cookie, serial, id), fingerprint, gains, (mute, last_mute, previous_mute))| {
+                let (channels, last, previous): (Vec<f64>, Vec<f64>, Vec<f64>) = gains.into_iter().collect();
+                let mut record = json!({"cookie": cookie, "serial": serial, "id": id, "kind": "soft", "fingerprint": fingerprint,
+                       "channels": channels, "last": last, "mute": mute, "lastMute": last_mute});
+                if let Some(mute) = previous_mute {
+                    record["previous"] = json!(previous);
+                    record["previousMute"] = json!(mute);
+                }
+                record
             },
         )
     }

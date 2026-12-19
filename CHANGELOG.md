@@ -25,6 +25,9 @@
 - **Start** and **Stop** work on a full disk too, instead of showing an error after the player started or stopped.
 - A playback command Spotify cannot do right now says so, instead of blaming Premium, your app or the playlist.
 
+**Balance**
+- A game gets its own volume back also after a volume change that failed or was cut short, instead of staying quiet.
+
 **Search**
 - Search shows its results on a full disk too; the search history is saved once there is space again.
 

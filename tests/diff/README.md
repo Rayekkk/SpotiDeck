@@ -66,6 +66,9 @@ Known differences from 2.1.0, not in the cases:
 - A new refresh token that cannot be saved is used anyway and written later (at most every 30 s, and at the unload); one
   that arrives after a new sign-in was opened, or after its caller gave up, is kept. 2.1.0 lost it in all three cases.
 - A start that cannot save "the player is off" goes on and saves it later; 2.1.0 did not start.
+- Until a changed gain of another app is confirmed, its restore record also holds the gain before it (`previous`,
+  `previousMute`; 2.1.0 skips them when it reads the file), so a failed or interrupted change is still restored. 2.1.0
+  took such a stream for another mixer's and left it quiet. After a change that worked the file is the same.
 - `updates_download` with a version that is not a string checks its text (`str(value)`), as the other Rust ports do.
 - Spotify's Flatpak app is started in its own process group; 2.1.0 started it in its own session (no terminal either
   way).
