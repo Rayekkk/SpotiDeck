@@ -15,6 +15,7 @@ mod media;
 mod owner;
 mod paste;
 mod player;
+mod py;
 mod router;
 mod service;
 mod soloist;
@@ -194,7 +195,7 @@ impl Spotideck {
 fn player_off(store: &Store) -> Result<(), Error> {
     // A saved Start choice from an older version is not consent to take over Spotify Connect on the next boot
     // or loader restart.
-    if dk::py::truthy(&store.get("player_enabled")) {
+    if crate::py::truthy(&store.get("player_enabled")) {
         store.keep(&[("player_enabled", json!(false))])?;
     }
     // Balance lowers other apps only while Spotify plays here.
@@ -497,7 +498,7 @@ fn plugin(app: Rc<Spotideck>) -> Plugin {
             async move {
                 let updates = app.updates()?;
                 info!("SpotiDeck request: updates_download");
-                Ok(updates.download(&dk::py::str_of_marked(&version)).await)
+                Ok(updates.download(&crate::py::str_of_marked(&version)).await)
             }
         }
     });

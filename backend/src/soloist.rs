@@ -9,8 +9,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
+use crate::py::truthy;
 use dk::Error;
-use dk::py::truthy;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -109,11 +109,11 @@ Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n
                 continue;
             }
             let (name, value) = line.split_once(':').ok_or(Broken)?;
-            let name = dk::py::strip(name).to_lowercase();
+            let name = crate::py::strip(name).to_lowercase();
             if headers.iter().any(|(n, _)| *n == name) {
                 return Err(Broken); // a duplicate upgrade header
             }
-            headers.push((name, dk::py::strip(value).to_owned()));
+            headers.push((name, crate::py::strip(value).to_owned()));
         }
         let header = |name: &str| {
             headers
@@ -127,7 +127,7 @@ Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n
         let connection_upgrade = header("connection")
             .unwrap_or("")
             .split(',')
-            .any(|p| dk::py::strip(p).to_lowercase() == "upgrade");
+            .any(|p| crate::py::strip(p).to_lowercase() == "upgrade");
         if status != ["HTTP/1.1", "101"]
             || header("upgrade").unwrap_or("").to_lowercase() != "websocket"
             || !connection_upgrade
@@ -223,12 +223,12 @@ Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n
             if last {
                 let text = std::str::from_utf8(&fragments).map_err(|_| Broken)?;
                 let constant = |_: &str| Err(Error::new("ValueError", "constant"));
-                let options = dk::py::json::Options {
+                let options = crate::py::json::Options {
                     constant: Some(&constant),
                     pairs: None,
-                    max_depth: dk::py::json::SHALLOW_DEPTH,
+                    max_depth: crate::py::json::SHALLOW_DEPTH,
                 };
-                let value = dk::py::json::loads_with(text, &options).map_err(|_| Broken)?;
+                let value = crate::py::json::loads_with(text, &options).map_err(|_| Broken)?;
                 if !value.is_object() {
                     return Err(Broken);
                 }
@@ -472,7 +472,7 @@ impl SoloistClient {
                     .set(self.logged_in.get() && get(event, "is_active") == &json!(true));
                 let name = get(event, "device_name");
                 *self.device_name.borrow_mut() = match truthy(name) {
-                    true => dk::py::str_of_marked(name),
+                    true => crate::py::str_of_marked(name),
                     false => "SpotiDeck".into(),
                 };
                 if !self.logged_in.get() {
@@ -506,7 +506,7 @@ impl SoloistClient {
                     .set(self.logged_in.get() && get(event, "is_active") == &json!(true));
                 let name = get(event, "device_name");
                 if truthy(name) {
-                    *self.device_name.borrow_mut() = dk::py::str_of_marked(name);
+                    *self.device_name.borrow_mut() = crate::py::str_of_marked(name);
                 }
             }
             "queue_changed" => {

@@ -6,8 +6,8 @@
 //! of `service.py`), with Python's own outcome for odd data: `x or default` keeps a truthy value of any type, and a
 //! `.get` on a truthy non-object is an `AttributeError`.
 
+use crate::py::{str_of_marked, truthy};
 use dk::Error;
-use dk::py::{str_of_marked, truthy};
 use serde_json::{Map, Value, json};
 
 use crate::sp::{attribute_error, get, int, now_ms, oget, or_empty, spe, type_error, type_name};
@@ -25,7 +25,7 @@ pub fn iterate(value: &Value) -> Result<Vec<Value>, Error> {
     match value {
         Value::Array(items) => Ok(items.clone()),
         Value::Object(map) => Ok(map.keys().map(|k| Value::String(k.clone())).collect()),
-        Value::String(s) if dk::py::json::non_finite(s).is_none() => {
+        Value::String(s) if crate::py::json::non_finite(s).is_none() => {
             Ok(s.chars().map(|c| Value::String(c.into())).collect())
         }
         other => Err(type_error(format!(

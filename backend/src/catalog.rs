@@ -8,8 +8,8 @@
 use std::rc::Rc;
 use std::time::Duration;
 
+use crate::py::{str_of_marked, truthy};
 use dk::Error;
-use dk::py::{str_of_marked, truthy};
 use serde_json::{Map, Value, json};
 
 use crate::media::{KINDS, cursor_value, item_id, iterate, media1, offset_value, or, uri_value};
@@ -133,8 +133,8 @@ impl Service {
                 .filter(|i| i.starts_with("https://") && i.chars().count() <= 2048)
                 .map_or(Value::Null, |i| json!(i));
             pins.push(
-                json!({"uri": uri, "id": id, "kind": kind, "title": dk::py::head(&title, 300),
-                             "subtitle": dk::py::head(&subtitle, 300), "image": image,
+                json!({"uri": uri, "id": id, "kind": kind, "title": crate::py::head(&title, 300),
+                             "subtitle": crate::py::head(&subtitle, 300), "image": image,
                              "duration": 0, "total": null, "explicit": false, "playable": true}),
             );
         }
@@ -272,7 +272,8 @@ impl Service {
                             item["playedAt"] = get(entry, "played_at").clone();
                         }
                         if kind == "playlists" {
-                            let owned = truthy(&user) && dk::py::eq(get(&item, "ownerId"), &user);
+                            let owned =
+                                truthy(&user) && crate::py::eq(get(&item, "ownerId"), &user);
                             item["editable"] = json!(truthy(get(&item, "collaborative")) || owned);
                         }
                         items.push(item);
@@ -285,7 +286,7 @@ impl Service {
                                 oget(&cursors, if kind == "artists" { "after" } else { "before" })?
                                     .clone();
                             if truthy(&candidate)
-                                && !dk::py::eq(&candidate, &offset_raw)
+                                && !crate::py::eq(&candidate, &offset_raw)
                                 && let Ok(Some(cursor)) = cursor_value(
                                     &json!(str_of_marked(&candidate)),
                                     kind == "artists",
@@ -314,7 +315,7 @@ impl Service {
     ) -> Result<Value, Error> {
         let epoch = self.catalog_identity();
         let offset = offset_value(offset)?;
-        let stripped = query.as_str().map(|q| dk::py::strip(q).to_owned());
+        let stripped = query.as_str().map(|q| crate::py::strip(q).to_owned());
         let valid = kind.as_str().is_some_and(|k| KINDS.contains(&k))
             && stripped
                 .as_ref()
@@ -369,12 +370,12 @@ impl Service {
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
-            let folded = dk::py::casefold(&query);
+            let folded = crate::py::casefold(&query);
             let mut updated = vec![json!(query)];
             updated.extend(
                 history
                     .iter()
-                    .filter(|v| dk::py::casefold(v.as_str().unwrap_or("")) != folded)
+                    .filter(|v| crate::py::casefold(v.as_str().unwrap_or("")) != folded)
                     .cloned(),
             );
             updated.truncate(8);
@@ -413,7 +414,7 @@ impl Service {
             {
                 let snapshot = oget(&data, "snapshot_id")?.clone();
                 let _ = epoch;
-                if stale.iter().any(|s| dk::py::eq(s, &snapshot)) {
+                if stale.iter().any(|s| crate::py::eq(s, &snapshot)) {
                     // Spotify's playlist metadata can keep an old snapshot long after item reads and changes show the
                     // new contents: keep our acknowledged version and take the count from the items.
                     let params = [
@@ -440,7 +441,7 @@ impl Service {
                             ("items", json!({"total": total})),
                         ],
                     )?;
-                } else if !dk::py::eq(&snapshot, &json!(current)) {
+                } else if !crate::py::eq(&snapshot, &json!(current)) {
                     this.remember_playlist_version(&id, &snapshot, &json!(current));
                 }
             }
@@ -450,7 +451,7 @@ impl Service {
                 .await?;
             let user = oget(&profile, "id")?.clone();
             let owner = or(oget(&data, "owner")?, &json!({})).clone();
-            let owned = truthy(&user) && dk::py::eq(oget(&owner, "id")?, &user);
+            let owned = truthy(&user) && crate::py::eq(oget(&owner, "id")?, &user);
             let editable = truthy(oget(&data, "collaborative")?) || owned;
             merged(&data, &[("editable", json!(editable))])
         };
@@ -800,7 +801,7 @@ impl Service {
             let public = value.get("public").cloned().unwrap_or(json!(false));
             let valid = name
                 .as_str()
-                .is_some_and(|n| (1..=100).contains(&dk::py::strip(n).chars().count()))
+                .is_some_and(|n| (1..=100).contains(&crate::py::strip(n).chars().count()))
                 && description
                     .as_str()
                     .is_some_and(|d| d.chars().count() <= 300)
@@ -808,7 +809,7 @@ impl Service {
             if !valid {
                 return Err(spe("Enter a playlist name of 1–100 characters."));
             }
-            let body = json!({"name": dk::py::strip(name.as_str().expect("checked above")),
+            let body = json!({"name": crate::py::strip(name.as_str().expect("checked above")),
                               "description": description, "public": public});
             let data = self
                 .spotify
@@ -854,7 +855,7 @@ impl Service {
             let valid = snapshot
                 .as_str()
                 .is_some_and(|s| (1..=512).contains(&s.chars().count()))
-                && dk::py::eq(snapshot, get(&info, "snapshot_id"));
+                && crate::py::eq(snapshot, get(&info, "snapshot_id"));
             if !valid {
                 return Err(sp(CHANGED, "conflict"));
             }

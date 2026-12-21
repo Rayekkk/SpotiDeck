@@ -10,8 +10,8 @@ use std::future::Future;
 use std::rc::Rc;
 use std::time::Duration;
 
+use crate::py::truthy;
 use dk::Error;
-use dk::py::truthy;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -620,7 +620,7 @@ impl Service {
         let latest = self.cache_get("playback");
         if !remember
             || latest.is_some_and(|(_, l)| {
-                !dk::py::eq(field(field(&l, "device"), "id"), field(&active, "id"))
+                !crate::py::eq(field(field(&l, "device"), "id"), field(&active, "id"))
             })
         {
             return Ok(());
@@ -750,7 +750,7 @@ impl Service {
         let transfer = self.balance_transfer.borrow().clone();
         if let Some((epoch, id, _)) = transfer
             && epoch == self.spotify.epoch()
-            && dk::py::eq(&id, field(&active, "id"))
+            && crate::py::eq(&id, field(&active, "id"))
         {
             *self.balance_transfer.borrow_mut() = None;
         }
@@ -775,7 +775,7 @@ impl Service {
             && epoch == self.spotify.epoch()
             && mono() < until
         {
-            if !truthy(&active) || !dk::py::eq(field(&active, "id"), &id) {
+            if !truthy(&active) || !crate::py::eq(field(&active, "id"), &id) {
                 return Ok(state.clone()); // Spotify can briefly report the device we just left
             }
             *self.balance_transfer.borrow_mut() = None;
@@ -965,11 +965,11 @@ impl Service {
         }
         let accepted = &pending.state;
         if truthy(state) && generation == pending.generation {
-            let same_device = dk::py::eq(
+            let same_device = crate::py::eq(
                 field(field(state, "device"), "id"),
                 field(field(accepted, "device"), "id"),
             );
-            let same_track = dk::py::eq(
+            let same_track = crate::py::eq(
                 field(field(state, "track"), "uri"),
                 field(field(accepted, "track"), "uri"),
             );
@@ -983,7 +983,7 @@ impl Service {
             let timestamp = field(state, "sourceTimestamp");
             let fresh = timestamp.is_number()
                 && real(timestamp).is_some_and(|t| t >= pending.started_at as f64);
-            if dk::py::eq(field(state, "playing"), field(accepted, "playing")) && fresh {
+            if crate::py::eq(field(state, "playing"), field(accepted, "playing")) && fresh {
                 *self.accepted_playback.borrow_mut() = None;
                 return state.clone();
             }
@@ -1069,7 +1069,7 @@ impl Service {
         let active = field(state, "device");
         if !self.selection_current(selection)
             || !truthy(field(active, "active"))
-            || !dk::py::eq(field(active, "id"), &selection.device["id"])
+            || !crate::py::eq(field(active, "id"), &selection.device["id"])
         {
             return false;
         }
@@ -1149,7 +1149,7 @@ impl Service {
         let devices = self.devices().await?;
         let selected = devices
             .iter()
-            .find(|d| dk::py::eq(&d["id"], value))
+            .find(|d| crate::py::eq(&d["id"], value))
             .cloned();
         let Some(selected) = selected.filter(|s| !truthy(&s["restricted"])) else {
             return Err(spe("That device is unavailable. Refresh the device list."));
@@ -1170,7 +1170,7 @@ impl Service {
         self.cancel_device_selection().await;
         let epoch = self.spotify.epoch();
         let owned = self.player.owned_device_id();
-        let local = dk::py::eq(value, &owned) || value == self.local_device();
+        let local = crate::py::eq(value, &owned) || value == self.local_device();
         if local {
             let weak = Rc::downgrade(self);
             let allowed = move || {
@@ -1260,9 +1260,9 @@ impl Service {
         let matches = !id.is_null()
             && id != self.local_device()
             && field(active, "active") == &json!(true)
-            && dk::py::eq(field(active, "name"), field(&data, "device_name"))
+            && crate::py::eq(field(active, "name"), field(&data, "device_name"))
             && truthy(local_uri)
-            && dk::py::eq(field(field(&remote, "track"), "uri"), local_uri);
+            && crate::py::eq(field(field(&remote, "track"), "uri"), local_uri);
         if self.local_blocked.get() {
             // The first explicit transfer after startup has no local Connect ID yet: only an API read begun after
             // that transfer may establish it; a cached state or a late earlier read must not release this guard.
@@ -1272,7 +1272,7 @@ impl Service {
                 && target.is_some_and(|(epoch, generation, device)| {
                     epoch == self.spotify.epoch()
                         && generation <= self.generation.get()
-                        && dk::py::eq(&device, id)
+                        && crate::py::eq(&device, id)
                 });
             if !released {
                 return Ok(Value::Null);
@@ -1307,7 +1307,7 @@ impl Service {
         self.cloud_ready_at.set(Some(mono()));
         let saved = self.spotify.store.get("catalog_account_id");
         let id = crate::sp::oget(&data, "id")?.clone();
-        if truthy(&id) && !dk::py::eq(&id, &saved) {
+        if truthy(&id) && !crate::py::eq(&id, &saved) {
             if truthy(&saved) {
                 self.clear_personal_data().await?;
             }
@@ -1810,7 +1810,10 @@ impl Service {
         if local_ready {
             let local_id = or(&own, &json!(self.local_device())).clone();
             let active = self.player.local_active() && !self.local_blocked.get();
-            match values.iter_mut().find(|i| dk::py::eq(&i["id"], &local_id)) {
+            match values
+                .iter_mut()
+                .find(|i| crate::py::eq(&i["id"], &local_id))
+            {
                 Some(found) => found["active"] = json!(active),
                 None => {
                     let name = match self.local_device() == crate::flatpak::LOCAL {
@@ -1828,7 +1831,7 @@ impl Service {
         let selection = self.device_selection_status();
         if truthy(&selection) && !truthy(&selection["pending"]) && !truthy(&selection["error"]) {
             for item in values.iter_mut() {
-                item["active"] = json!(dk::py::eq(&item["id"], &selection["device"]["id"]));
+                item["active"] = json!(crate::py::eq(&item["id"], &selection["device"]["id"]));
             }
         }
         Ok(values)

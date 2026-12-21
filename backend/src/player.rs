@@ -349,7 +349,7 @@ impl Soloist {
         "buildExpired": expired,
         "buildExpiring": expired || until.is_some_and(|u| u - today <= WARN_DAYS),
         "running": self.running(),
-        "hasKey": dk::py::truthy(&self.store.get("soloist_key")),
+        "hasKey": crate::py::truthy(&self.store.get("soloist_key")),
         "error": *self.error.borrow(),
         "paired": self.store.get("soloist_paired") == json!(true),
         "supported": self.supported,
@@ -553,7 +553,7 @@ impl Soloist {
 
     /// Give Soloist its key on stdin (`setup-api-key`), so the key is never in its argv, which `ps` shows.
     async fn save_key_to(&self, state: &Path) -> bool {
-        let key = dk::py::str_of_marked(&self.store.get("soloist_key"));
+        let key = crate::py::str_of_marked(&self.store.get("soloist_key"));
         let env = dk::process::session_env(&[]);
         let done = dk::process::run(
             &[
@@ -625,7 +625,7 @@ impl Soloist {
 
     pub async fn save_key(&self, key: &Value) -> Result<(), Error> {
         let valid = key.as_str().is_some_and(|k| {
-            (8..=4096).contains(&k.chars().count()) && !k.chars().any(dk::py::is_space)
+            (8..=4096).contains(&k.chars().count()) && !k.chars().any(crate::py::is_space)
         });
         if !valid {
             return Err(sp("Paste a valid personal Spotify Soloist key.", "player"));
@@ -662,7 +662,7 @@ impl Soloist {
             }
             return Ok(());
         }
-        if !self.installed() || !dk::py::truthy(&self.store.get("soloist_key")) {
+        if !self.installed() || !crate::py::truthy(&self.store.get("soloist_key")) {
             return Err(sp(
                 "Install the player and save your Soloist key first.",
                 "player",
@@ -787,7 +787,7 @@ impl Soloist {
             true => vec![],
             false => vec![
                 "--api-key".into(),
-                dk::py::str_of_marked(&self.store.get("soloist_key")),
+                crate::py::str_of_marked(&self.store.get("soloist_key")),
             ],
         };
         let env = dk::process::session_env(&[]);
@@ -1149,7 +1149,7 @@ pub fn runtime_text(path: &Path) -> Option<String> {
         return None;
     }
     let text = String::from_utf8(data).ok()?;
-    Some(dk::py::strip(&text).to_owned())
+    Some(crate::py::strip(&text).to_owned())
 }
 
 #[cfg(test)]

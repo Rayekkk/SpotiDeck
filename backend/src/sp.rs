@@ -141,7 +141,7 @@ pub fn or_empty(value: &Value) -> Option<&Map<String, Value>> {
     static EMPTY: OnceLock<Map<String, Value>> = OnceLock::new();
     match value {
         Value::Object(map) => Some(map),
-        v if !dk::py::truthy(v) => Some(EMPTY.get_or_init(Map::new)),
+        v if !crate::py::truthy(v) => Some(EMPTY.get_or_init(Map::new)),
         _ => None,
     }
 }
@@ -170,7 +170,7 @@ pub fn type_name(value: &Value) -> &'static str {
         Value::Bool(_) => "bool",
         Value::Number(n) if n.is_f64() => "float",
         Value::Number(_) => "int",
-        Value::String(s) if dk::py::json::non_finite(s).is_some() => "float",
+        Value::String(s) if crate::py::json::non_finite(s).is_some() => "float",
         Value::String(_) => "str",
         Value::Array(_) => "list",
         Value::Object(_) => "dict",
@@ -206,7 +206,7 @@ pub fn int(value: &Value) -> Option<i64> {
 pub fn real(value: &Value) -> Option<f64> {
     match value {
         Value::Number(n) => n.as_f64(),
-        Value::String(s) => match dk::py::json::non_finite(s) {
+        Value::String(s) => match crate::py::json::non_finite(s) {
             Some("inf") => Some(f64::INFINITY),
             Some("-inf") => Some(f64::NEG_INFINITY),
             Some(_) => Some(f64::NAN),
@@ -234,7 +234,7 @@ pub fn num_f(f: f64) -> Value {
 pub fn loads_bytes(raw: &[u8]) -> Result<Value, String> {
     let raw = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw);
     let text = std::str::from_utf8(raw).map_err(|e| e.to_string())?;
-    dk::py::json::loads(text).map_err(|f| f.text())
+    crate::py::json::loads(text).map_err(|f| f.text())
 }
 
 /// `bytes.strip()`: ASCII whitespace.
@@ -268,7 +268,7 @@ pub fn urlencode(params: &[(String, Value)]) -> String {
             format!(
                 "{}={}",
                 quote_plus(k),
-                quote_plus(&dk::py::str_of_marked(v))
+                quote_plus(&crate::py::str_of_marked(v))
             )
         })
         .collect::<Vec<_>>()

@@ -84,7 +84,7 @@ pub fn same(left: &[f64], right: &[f64]) -> bool {
         && left
             .iter()
             .zip(right)
-            .all(|(a, b)| dk::py::isclose(*a, *b, 0.0001, 0.00001))
+            .all(|(a, b)| crate::py::isclose(*a, *b, 0.0001, 0.00001))
 }
 
 fn floats(values: &[f64]) -> Value {
@@ -93,8 +93,8 @@ fn floats(values: &[f64]) -> Value {
 
 fn text_of(source: &Map<String, Value>, key: &str) -> String {
     let value = source.get(key).unwrap_or(&Value::Null);
-    match dk::py::truthy(value) {
-        true => dk::py::str_of_marked(value),
+    match crate::py::truthy(value) {
+        true => crate::py::str_of_marked(value),
         false => String::new(),
     }
 }
@@ -116,8 +116,8 @@ fn is_spotify(
         let binary = text_of(source, "application.process.binary").replace('\\', "/");
         let binary = binary.rsplit('/').next().unwrap_or("").to_lowercase();
         let app_id = text_of(source, "application.id").to_lowercase();
-        let name = dk::py::strip(&text_of(source, "application.name")).to_lowercase();
-        let node = dk::py::strip(&text_of(source, "node.name")).to_lowercase();
+        let name = crate::py::strip(&text_of(source, "application.name")).to_lowercase();
+        let node = crate::py::strip(&text_of(source, "node.name")).to_lowercase();
         if ["soloist", "spotify", "spotify.exe"].contains(&binary.as_str())
             || ["com.spotify.client", "com.spotify"].contains(&app_id.as_str())
         {
@@ -205,7 +205,7 @@ pub fn parse_snapshot(objects: &Value, owned_pid: Option<u64>) -> Result<(u64, N
             Some("PipeWire:Interface:Client") => {
                 let id = get(item, "id").clone();
                 let props = props_of(&info);
-                match clients.iter_mut().find(|(k, _)| dk::py::eq(k, &id)) {
+                match clients.iter_mut().find(|(k, _)| crate::py::eq(k, &id)) {
                     Some(entry) => entry.1 = props,
                     None => clients.push((id, props)),
                 }
@@ -230,9 +230,9 @@ pub fn parse_snapshot(objects: &Value, owned_pid: Option<u64>) -> Result<(u64, N
         // echo-cancel) carries Spotify too: infrastructure, not an app.
         let loopback = matches!(props.get("alsa.loopback"), Some(v) if *v == json!(true) || *v == json!("true"));
         if loopback
-            || dk::py::truthy(props.get("node.link-group").unwrap_or(&Value::Null))
+            || crate::py::truthy(props.get("node.link-group").unwrap_or(&Value::Null))
             || text_of(&props, "node.name").starts_with("alsa_loopback_stream.")
-                && dk::py::truthy(props.get("node.name").unwrap_or(&Value::Null))
+                && crate::py::truthy(props.get("node.name").unwrap_or(&Value::Null))
         {
             continue;
         }
@@ -281,16 +281,16 @@ pub fn parse_snapshot(objects: &Value, owned_pid: Option<u64>) -> Result<(u64, N
         .iter()
         .map(|k| {
             let own = props.get(*k).unwrap_or(&Value::Null);
-            let value = if dk::py::truthy(own) {
+            let value = if crate::py::truthy(own) {
                 own
             } else {
                 client.get(*k).unwrap_or(&Value::Null)
             };
-            let text = match dk::py::truthy(value) {
-                true => dk::py::str_of_marked(value),
+            let text = match crate::py::truthy(value) {
+                true => crate::py::str_of_marked(value),
                 false => String::new(),
             };
-            Value::String(dk::py::head(&text, 256).to_owned())
+            Value::String(crate::py::head(&text, 256).to_owned())
         })
         .collect();
         identity.push(json!(channel.len()));
@@ -303,8 +303,8 @@ pub fn parse_snapshot(objects: &Value, owned_pid: Option<u64>) -> Result<(u64, N
             fingerprint,
             volumes: channel,
             soft,
-            mute: dk::py::truthy(get(&values, "mute")),
-            soft_mute: dk::py::truthy(get(&values, "softMute")),
+            mute: crate::py::truthy(get(&values, "mute")),
+            soft_mute: crate::py::truthy(get(&values, "softMute")),
         };
         match nodes.iter_mut().find(|(k, _)| *k == node.key()) {
             Some(entry) => entry.1 = node,
@@ -392,12 +392,12 @@ impl GraphMonitor {
         }
         let mut updated = false;
         loop {
-            let rest = text.trim_start_matches(dk::py::is_space).to_owned();
+            let rest = text.trim_start_matches(crate::py::is_space).to_owned();
             if rest.is_empty() {
                 text.clear();
                 break;
             }
-            let (objects, end) = match dk::py::json::raw_decode(&rest) {
+            let (objects, end) = match crate::py::json::raw_decode(&rest) {
                 Ok(found) => found,
                 Err(_) => {
                     *text = rest; // incomplete: wait for the rest
@@ -2751,7 +2751,7 @@ head -c "$1" /dev/zero; head -c "$2" /dev/zero >&2; printf "$3" >&2"#;
         fn only_plain_numbers_in_range_are_integers(any in any_json(), text in "[-+0-9 .]{0,21}", max in any::<u64>()) {
             for value in [any, json!(text)] {
                 if let Some(n) = integer(&value, max) {
-                    prop_assert!(n <= max && dk::py::str_of_marked(&value) == n.to_string());
+                    prop_assert!(n <= max && crate::py::str_of_marked(&value) == n.to_string());
                 }
             }
             prop_assert_eq!(integer(&json!(max), max), Some(max));

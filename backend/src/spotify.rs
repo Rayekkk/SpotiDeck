@@ -10,9 +10,9 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
+use crate::py::truthy;
 use dk::Error;
 use dk::net::{NetError, Options, Redirects, Response};
-use dk::py::truthy;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
@@ -82,7 +82,7 @@ pub fn denial(data: &Value) -> Option<&'static str> {
 
 /// `int(text)` as Python reads a header: surrounding whitespace, a sign, digits with single underscores.
 pub fn py_int(text: &str) -> Option<i64> {
-    let t = text.trim_matches(|c: char| c.is_ascii_whitespace() || dk::py::is_space(c));
+    let t = text.trim_matches(|c: char| c.is_ascii_whitespace() || crate::py::is_space(c));
     let (negative, digits) = match t.as_bytes().first() {
         Some(b'-') => (true, &t[1..]),
         Some(b'+') => (false, &t[1..]),
@@ -315,7 +315,7 @@ impl Spotify {
     }
 
     pub async fn begin_auth(self: &Rc<Self>, client_id: &Value) -> Result<Value, Error> {
-        let client_id = match client_id.as_str().map(dk::py::strip) {
+        let client_id = match client_id.as_str().map(crate::py::strip) {
             Some(id) if crate::sp::is_client_id(id) => id.to_owned(),
             _ => {
                 return Err(sp(
@@ -505,7 +505,7 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
         let hosts: Vec<&str> = lines
             .filter_map(|line| line.split_once(':'))
             .filter(|(name, _)| name.eq_ignore_ascii_case("host"))
-            .map(|(_, value)| dk::py::strip(value))
+            .map(|(_, value)| crate::py::strip(value))
             .collect();
         let valid = method == "GET"
             && matches!(protocol, "HTTP/1.0" | "HTTP/1.1")
