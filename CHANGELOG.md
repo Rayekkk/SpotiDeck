@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+### 🔧 Changed
+
+- **Search:** recent searches that differ only in special letters, such as `straße` and `STRASSE`, count as two.
+
+### 🐛 Fixed
+
+- **Library, search, queue and devices:** one entry Spotify sends in an unexpected form no longer keeps the whole list
+  from opening, and an artist without a name is no longer shown as `None`.
+
 ## [3.0.0] - 2026-12-15
 
 ### 🔧 Changed

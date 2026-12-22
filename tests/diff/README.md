@@ -58,9 +58,24 @@ cases). These are tested on the device or covered by the unit tests.
 
 Known differences from 2.1.0, not in the cases:
 
-- JSON from Spotify, Soloist or PipeWire nested deeper than 512 levels is refused as invalid data (a RecursionError in
-  Python's terms); 2.1.0 read it. Integers beyond 64 bits in it are read as floats (every number SpotiDeck reads is
-  range-checked far below that); a lone surrogate (`"\ud800"`) is read as U+0000.
+- JSON from Soloist or PipeWire nested deeper than 512 levels, and from Spotify deeper than 128, is refused as invalid
+  data (a RecursionError in Python's terms); 2.1.0 read it. Integers beyond 64 bits in it are read as floats (every
+  number SpotiDeck reads is range-checked far below that). A lone surrogate (`"\ud800"`) is read as U+0000, in Spotify's
+  answers as U+FFFD. `NaN` and `Infinity`, which are no JSON, make an answer of Spotify invalid.
+- Every field of Spotify's answers and of the local player's state is optional (`backend/src/media.rs`): one of another
+  type than the panel expects (`src/types.ts`) counts as missing, and the rest of the answer stays. 2.1.0 passed such a
+  value on, showed it as Python writes it (`None`, `[1]`) or refused the whole answer with an unexpected error. So an
+  artist whose name is null has an empty name, a device without a name or type is `Spotify device`, `Device`, a null
+  `is_playable` counts as playable (as the panel took it before; the track is also sent when Liked Songs play), and an
+  entry of `disallows` that is no boolean is left out. A size in `tracks` is used when `items` has none, and a playlist
+  entry with a null `item` shows its `track`. An array where an object belongs is read by position.
+- An answer of the Web API that is no object where one belongs is "an invalid response"; 2.1.0 had an unexpected error.
+- `library` and `tracks` with a kind that is an array or an object (the panel never sends one) are refused like any
+  unknown kind; 2.1.0 had an unexpected error. In the same way a pin's title or subtitle that is no text counts as
+  missing, and `contextUri` must be a text, null or missing.
+- Recent searches are compared in lower case, not with `casefold()`: `straße` and `STRASSE` are two.
+- `Retry-After` must be a plain number of seconds, else a minute is waited; 2.1.0 also took Python's other spellings
+  (`1_0`).
 - An unexpected error is named `PanicException` (a bug in the Rust code) instead of Python's own exception class.
 - Playback accepted from a command is compared with the last snapshot by value; 2.1.0 compared the same object.
 - A new refresh token that cannot be saved is used anyway and written later (at most every 30 s, and at the unload); one

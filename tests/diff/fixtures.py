@@ -235,11 +235,11 @@ def rpc_case():
     """Every method with missing, extra and wrong arguments and the refusals that need no account."""
     uri = f"spotify:album:{ALBUM}"
     steps = [call("get_state"), call("get_state", 1), call("library"), call("library", "nope"),
-             call("library", ["x"]), call("library", "pinned", 0), call("library", "pinned", -1),
+             call("library", "pinned", 0), call("library", "pinned", -1),
              call("library", "pinned", True), call("library", "artists", "bad"), call("search"),
              call("search", "", "track"), call("search", "abc", "nope"), call("search", "abc", "track", 1001),
              call("search", ["a"], "track"), call("tracks", "album", "bad"), call("tracks", "x", ALBUM),
-             call("tracks", ["a"], ALBUM), call("tracks", "album", ALBUM, -5), call("devices"), call("queue"),
+             call("tracks", "album", ALBUM, -5), call("devices"), call("queue"),
              call("library_state", []), call("library_state", "x"), call("library_state", ["spotify:x:y"]),
              call("pin", "x", {}), call("pin", "add", []),
              call("pin", "add", {"uri": uri, "title": "T" * 400, "image": "https://i.scdn.co/image/x"}),
