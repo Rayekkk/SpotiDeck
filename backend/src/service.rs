@@ -342,7 +342,7 @@ impl Service {
             && generation == self.auto_select_generation.get()
             && self.auto_select_error.borrow().is_none();
         if succeeded && let Some(state) = self.local_playback(None, false) {
-            self.schedule_balance(&state, self.identity());
+            self.schedule_balance(Some(&state), self.identity());
         }
     }
 
@@ -559,7 +559,7 @@ impl Service {
                 "audio",
             ));
         }
-        self.balance_target.set(Some(self.balance_key(state)));
+        self.balance_target.set(Some(self.balance_key(Some(state))));
         *self.balance_error.borrow_mut() = None;
         self.balance_retry_at.set(0.0);
         Ok(())
@@ -608,23 +608,28 @@ impl Service {
     }
 
     /// The balance is applied once per local session (not per Connect ID) and released once elsewhere.
-    fn balance_key(&self, state: &Playback) -> (u64, bool) {
-        (self.spotify.epoch(), state.plays_here())
+    fn balance_key(&self, state: Option<&Playback>) -> (u64, bool) {
+        let here = state.is_some_and(Playback::plays_here);
+        (self.spotify.epoch(), here)
     }
 
-    /// Whether the balance has yet to follow `state`.
-    fn balance_due(&self, state: &Playback) -> bool {
+    /// Whether the balance has yet to follow `state`, None while nothing plays.
+    fn balance_due(&self, state: Option<&Playback>) -> bool {
         self.audio_status().mode == Mode::Balance
             && self.balance_target.get() != Some(self.balance_key(state))
             && mono() >= self.balance_retry_at.get()
     }
 
-    async fn sync_balance(&self, state: &Playback, identity: Identity) -> Result<(), Error> {
+    async fn sync_balance(
+        &self,
+        state: Option<&Playback>,
+        identity: Identity,
+    ) -> Result<(), Error> {
         if identity != self.identity() {
             return Ok(());
         }
         let reached = |(epoch, id, _): &(u64, String, f64)| {
-            *epoch == self.spotify.epoch() && state.device_id() == Some(id)
+            *epoch == self.spotify.epoch() && state.and_then(Playback::device_id) == Some(id)
         };
         self.balance_transfer.borrow_mut().take_if(|t| reached(t));
         if !self.balance_due(state) {
@@ -649,14 +654,15 @@ impl Service {
             }
             *self.balance_transfer.borrow_mut() = None;
         }
-        let result = match (state.plays_here(), self.usable_mixer()) {
-            (false, _) => self.release_balance().await,
-            (true, Ok(mixer)) => {
+        let here = state.filter(|state| state.plays_here());
+        let result = match (here, self.usable_mixer()) {
+            (None, _) => self.release_balance().await,
+            (Some(state), Ok(mixer)) => {
                 let balance = settings.balance;
                 self.apply_balance(&mixer, state, &settings, balance, false)
                     .await
             }
-            (true, Err(e)) => Err(e),
+            (Some(_), Err(e)) => Err(e),
         };
         if let Err(e) = result {
             self.balance_failed(e, "Cannot apply the saved audio balance.");
@@ -876,7 +882,7 @@ impl Service {
         selection.until.set(mono() + 15.0);
         self.keep_playback(Some(state.clone()), 10.0);
         self.forget_error(Quick::Playback);
-        self.schedule_balance(state, self.identity());
+        self.schedule_balance(Some(state), self.identity());
         true
     }
 
@@ -1181,9 +1187,7 @@ impl Service {
             playback.keep(ONLY, state.clone(), until);
         }
         self.shorten_startup_empty_cache();
-        if let Some(state) = &state {
-            self.schedule_balance(state, identity);
-        }
+        self.schedule_balance(state.as_ref(), identity);
         Ok(())
     }
 
@@ -1238,11 +1242,12 @@ impl Service {
         tasks.spawn_local(self.clone().quick_read(which, read.1));
     }
 
-    fn schedule_balance(self: &Rc<Self>, state: &Playback, identity: Identity) {
-        if running(&self.auto_select_task) && !state.plays_here() {
+    /// Lets the balance follow `state`, None while nothing plays.
+    fn schedule_balance(self: &Rc<Self>, state: Option<&Playback>, identity: Identity) {
+        if running(&self.auto_select_task) && !state.is_some_and(Playback::plays_here) {
             return; // the start is still moving away from the previous receiver
         }
-        if state.is_choice()
+        if state.is_some_and(Playback::is_choice)
             || !self.quick_current(identity)
             || !self.balance_due(state)
             || running(&self.balance_task)
@@ -1251,9 +1256,9 @@ impl Service {
         }
         // sync_balance keeps the command and audio locks and the account and device guards; its writes must not hold
         // up the panel's first answer.
-        let (this, state) = (self.clone(), state.clone());
+        let (this, state) = (self.clone(), state.cloned());
         *self.balance_task.borrow_mut() = Some(tokio::task::spawn_local(async move {
-            let _ = dk::caught_async(this.sync_balance(&state, identity)).await;
+            let _ = dk::caught_async(this.sync_balance(state.as_ref(), identity)).await;
         }));
     }
 
@@ -1279,7 +1284,7 @@ impl Service {
         let identity = self.identity();
         let kept = self.answers.playback.get(ONLY);
         let known = kept.as_ref().and_then(|kept| kept.value.as_ref());
-        if let Some(known) = known {
+        if kept.is_some() {
             self.schedule_balance(known, identity);
         }
         if let Some(local) = self.local_playback(None, false) {
@@ -1289,7 +1294,7 @@ impl Service {
                 true => mono() + 10.0,
                 false => kept.map_or(f64::MAX, |kept| kept.until).min(mono() + 2.0),
             };
-            self.schedule_balance(&local, identity);
+            self.schedule_balance(Some(&local), identity);
             self.answers.playback.keep(ONLY, Some(local), until);
         } else if known.is_some_and(Playback::plays_here) {
             self.schedule_quick_read(Quick::Playback);
@@ -2068,14 +2073,93 @@ mod tests {
             assert_eq!(refused.unwrap_err().message(), BALANCE_HERE_ONLY);
             let phone = remote(&on_phone());
             let identity = service.identity();
-            service.sync_balance(&phone, identity).await.unwrap();
+            service.sync_balance(Some(&phone), identity).await.unwrap();
             assert_eq!(pipewire.gain(10), 1.0);
             // once per change: what the user sets afterwards is left alone
             mixer.set_volume(70).await.unwrap();
-            service.sync_balance(&phone, identity).await.unwrap();
+            service.sync_balance(Some(&phone), identity).await.unwrap();
             assert_eq!(pipewire.gain(10), 0.7);
         });
         assert!(fake.sent.borrow().is_empty()); // never the other device's volume
+    }
+
+    /// Spotify stops playing here and nowhere else starts: `end` closes the player that `start` made play here.
+    fn the_game_is_loud_again_after(
+        engine: Engine,
+        start: impl AsyncFn(&Service, &Server),
+        end: impl Fn(&Service),
+    ) {
+        let dir = crate::testing::Scratch::new();
+        let (service, fake, pipewire) = balancing(&dir);
+        crate::testing::block_local(async {
+            let server = Server::start(true).await;
+            service.player.set_engine(engine).await.unwrap();
+            start(&service, &server).await;
+            let nothing = [(204, Value::Null), (204, Value::Null), (204, Value::Null)];
+            let mut answers = fake.answers.borrow_mut();
+            answers.push_back((200, json!({"id": "me"})));
+            answers.extend(nothing);
+            drop(answers);
+            fake.gate.add_permits(4);
+
+            // the balance is applied to the music here
+            service.mixer.clone().unwrap().set_volume(40).await.unwrap();
+            let here = Some((service.spotify.epoch(), true));
+            service.balance_target.set(here);
+            for _ in 0..5 {
+                assert!(service.quick_snapshot().playback.unwrap().plays_here());
+                tokio::time::sleep(secs(0.02)).await;
+            }
+            assert_eq!(pipewire.gain(10), 0.4);
+
+            end(&service);
+            for _ in 0..40 {
+                service.quick_snapshot();
+                tokio::time::sleep(secs(0.05)).await;
+                if pipewire.gain(10) == 1.0 {
+                    break;
+                }
+            }
+            let state = service.quick_snapshot();
+            assert!(state.playback.is_none());
+            assert_eq!(pipewire.gain(10), 1.0);
+            assert_eq!(state.audio.mixer.other_volume, 100);
+        });
+    }
+
+    #[test]
+    fn the_game_is_loud_again_when_soloist_is_gone() {
+        the_game_is_loud_again_after(Engine::Soloist, play_here, |service| {
+            *service.player.soloist.local.borrow_mut() = None;
+        });
+    }
+
+    #[test]
+    fn the_game_is_loud_again_when_the_spotify_app_is_closed() {
+        use crate::flatpak::tests::{closed, plays};
+        let start = async |service: &Service, _: &Server| plays(&service.player.flatpak);
+        the_game_is_loud_again_after(Engine::Flatpak, start, |service| {
+            closed(&service.player.flatpak);
+        });
+    }
+
+    /// Spotify can say that nothing plays while the music moves to the handheld.
+    #[test]
+    fn nothing_playing_during_a_change_of_device_keeps_the_balance() {
+        let dir = crate::testing::Scratch::new();
+        let (service, _, pipewire) = balancing(&dir);
+        crate::testing::block_local(async {
+            let mixer = service.mixer.clone().unwrap();
+            mixer.set_volume(40).await.unwrap();
+            let until = |seconds| Some((service.spotify.epoch(), "here".into(), mono() + seconds));
+            *service.balance_transfer.borrow_mut() = until(30.0);
+            let identity = service.identity();
+            service.sync_balance(None, identity).await.unwrap();
+            assert_eq!(pipewire.gain(10), 0.4);
+            *service.balance_transfer.borrow_mut() = until(0.0);
+            service.sync_balance(None, identity).await.unwrap();
+            assert_eq!(pipewire.gain(10), 1.0);
+        });
     }
 
     #[test]

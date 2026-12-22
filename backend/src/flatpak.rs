@@ -1041,7 +1041,7 @@ fn uid() -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::media::PlayerState;
     use crate::sp::tests::{any_json, cut, few, generated, odd};
@@ -1049,6 +1049,24 @@ mod tests {
 
     fn mpris(props: Value) -> Mpris {
         Maybe::read(props).0.unwrap_or_default()
+    }
+
+    /// `player` as it is while the desktop app plays here.
+    pub fn plays(player: &FlatpakPlayer) {
+        let track = json!({"xesam:url": "spotify:track:0123456789abcdefABCDEF", "mpris:length": 90_000_000});
+        let props = json!({"PlaybackStatus": "Playing", "Volume": 0.5, "CanControl": true, "Metadata": track});
+        *player.instance.borrow_mut() = Some("1".into());
+        *player.owner.borrow_mut() = Some(":1.2".into());
+        *player.props.borrow_mut() = mpris(props);
+        player.received.set(mono());
+        player.audio_running.set(true);
+    }
+
+    /// `player` after the app was closed.
+    pub fn closed(player: &FlatpakPlayer) {
+        *player.instance.borrow_mut() = None;
+        *player.owner.borrow_mut() = None;
+        player.audio_running.set(false);
     }
 
     #[test]
