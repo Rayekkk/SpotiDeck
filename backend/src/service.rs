@@ -2137,11 +2137,9 @@ mod tests {
             let server = Server::start(true).await;
             service.player.set_engine(engine).await.unwrap();
             start(&service, &server).await;
-            let nothing = [(204, Value::Null), (204, Value::Null), (204, Value::Null)];
-            let mut answers = fake.answers.borrow_mut();
-            answers.push_back((200, json!({"id": "me"})));
-            answers.extend(nothing);
-            drop(answers);
+            let nothing = || (204, Value::Null);
+            let answers = [(200, json!({"id": "me"})), nothing(), nothing(), nothing()];
+            fake.answers.borrow_mut().extend(answers);
             fake.gate.add_permits(4);
 
             // the balance is applied to the music here
