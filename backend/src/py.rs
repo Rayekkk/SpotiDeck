@@ -3,18 +3,16 @@
 // Copyright (c) 2026 Rayek
 
 //! What SpotiDeck's Python original got from Python itself and no other plugin needs: `str()` of marked JSON values,
-//! `==`, `str.casefold()`, `math.isclose` and `json.loads` ([`json`]).
+//! `==`, `math.isclose` and `json.loads` ([`json`]).
 //!
 //! Values and text shared with other ports come from `dk::py`.
 
 pub use dk::py::{head, is_space, splitlines, strip, truthy};
 
 pub mod json;
-mod unicode_tables;
 
 use dk::json::{float_repr, py_repr};
 use serde_json::Value;
-use unicode_tables::CASEFOLD;
 
 /// `str(value)` of a value read by [`json::loads`]: a non-finite float's marker reads `inf`, `-inf` or `nan`.
 pub fn str_of_marked(value: &Value) -> String {
@@ -77,18 +75,6 @@ pub fn eq(a: &Value, b: &Value) -> bool {
         }
         _ => a == b,
     }
-}
-
-/// `text.casefold()`.
-pub fn casefold(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match CASEFOLD.binary_search_by_key(&(c as u32), |&(k, _)| k) {
-            Ok(i) => out.push_str(CASEFOLD[i].1),
-            Err(_) => out.push(c),
-        }
-    }
-    out
 }
 
 /// `math.isclose(a, b, rel_tol=rel, abs_tol=abs)`.

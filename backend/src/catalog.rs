@@ -438,12 +438,12 @@ impl Service {
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
-            let folded = crate::py::casefold(&query);
+            let same = query.to_lowercase();
             let mut updated = vec![json!(query)];
             updated.extend(
                 history
                     .iter()
-                    .filter(|v| crate::py::casefold(v.as_str().unwrap_or("")) != folded)
+                    .filter(|v| v.as_str().unwrap_or("").to_lowercase() != same)
                     .cloned(),
             );
             updated.truncate(8);
@@ -1293,6 +1293,26 @@ mod tests {
             service.spotify.abandon();
             assert_eq!(saved(), json!(["song"]));
         });
+    }
+
+    #[test]
+    fn a_repeated_search_moves_up_in_the_history_whatever_its_case() {
+        let dir = crate::testing::Scratch::new();
+        let nothing = || {
+            (
+                200,
+                json!({"tracks": {"items": [], "next": null, "total": 0}}),
+            )
+        };
+        let (service, _) = signed_in(&dir, &[nothing(), nothing(), nothing()]);
+        crate::testing::block_local(async {
+            for query in ["Żółć", "jazz", " ŻÓŁĆ\t"] {
+                let (query, kind) = (json!(query), json!("track"));
+                service.search(&query, &kind, &json!(0)).await.unwrap();
+            }
+        });
+        let history = service.feature_snapshot()["searchHistory"].clone();
+        assert_eq!(history, json!(["ŻÓŁĆ", "jazz"]));
     }
 
     #[test]

@@ -5,7 +5,6 @@
 use proptest::prelude::*;
 use serde_json::json;
 
-use super::unicode_tables::CASEFOLD;
 use super::*;
 use dk::py::{str_of, truthy};
 
@@ -39,21 +38,6 @@ fn equality_as_python() {
 }
 
 #[test]
-fn casefold_matches_python() {
-    assert_eq!(casefold("Straße ΣΑΣ"), "strasse σασ");
-    assert_eq!(
-        casefold("\u{1c5}ungla \u{130}stanbul \u{fb03}"),
-        "\u{1c6}ungla i\u{307}stanbul ffi"
-    );
-    assert_eq!(
-        casefold("\u{3a3}\u{391}\u{3a3} \u{df} \u{1e9e} \u{1c4}"),
-        "\u{3c3}\u{3b1}\u{3c3} ss ss \u{1c6}"
-    );
-    assert_eq!(casefold("\u{1e900}\u{1e9e}"), "\u{1e922}ss");
-    assert!(CASEFOLD.windows(2).all(|w| w[0].0 < w[1].0));
-}
-
-#[test]
 fn isclose_as_python() {
     assert!(isclose(1.0, 1.00001, 0.0001, 0.00001) && !isclose(1.0, 1.1, 0.0001, 0.00001));
     assert!(isclose(0.0, 0.000001, 0.0001, 0.00001) && !isclose(f64::INFINITY, 1.0, 0.1, 0.1));
@@ -66,13 +50,6 @@ fn isclose_as_python() {
 }
 
 proptest! {
-    #[test]
-    fn casefold_is_stable(text in "\\PC{0,24}") {
-        // python3.14: c.casefold().casefold() == c.casefold() for every character
-        let folded = casefold(&text);
-        prop_assert_eq!(casefold(&folded), folded);
-    }
-
     #[test]
     fn values_never_panic_and_equal_themselves(text in "[\\[\\]{}\":,0-9eE.+\\-a-zA-Z ]{0,32}") {
         if let Ok(value) = json::loads(&text) {
