@@ -1025,7 +1025,7 @@ impl AudioMixer {
     }
 
     pub async fn set_volume(self: &Rc<Self>, volume: &Value) -> Result<(), Error> {
-        let Some(volume) = crate::sp::int(volume).filter(|v| (0..=100).contains(v)) else {
+        let Some(volume) = volume.as_i64().filter(|v| (0..=100).contains(v)) else {
             return Err(audio("Choose an audio volume between 0 and 100."));
         };
         if !self.supported || self.closed.get() {

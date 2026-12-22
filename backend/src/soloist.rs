@@ -114,11 +114,11 @@ Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n
                 continue;
             }
             let (name, value) = line.split_once(':').ok_or(Broken)?;
-            let name = crate::py::strip(name).to_lowercase();
+            let name = name.trim().to_lowercase();
             if headers.iter().any(|(n, _)| *n == name) {
                 return Err(Broken); // a duplicate upgrade header
             }
-            headers.push((name, crate::py::strip(value).to_owned()));
+            headers.push((name, value.trim().to_owned()));
         }
         let header = |name: &str| {
             headers
@@ -132,7 +132,7 @@ Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n
         let connection_upgrade = header("connection")
             .unwrap_or("")
             .split(',')
-            .any(|p| crate::py::strip(p).to_lowercase() == "upgrade");
+            .any(|p| p.trim().to_lowercase() == "upgrade");
         if status != ["HTTP/1.1", "101"]
             || header("upgrade").unwrap_or("").to_lowercase() != "websocket"
             || !connection_upgrade

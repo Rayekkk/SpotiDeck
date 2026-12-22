@@ -89,7 +89,7 @@ pub fn build_date(text: &str) -> Option<i64> {
                 31,
             ];
             if !(1..=12).contains(&m) || d < 1 || d > days[(m - 1) as usize] {
-                return None; // datetime.date refuses it: Python gives up here
+                return None;
             }
             return Some(dk::time::days(y, m, d));
         }
@@ -125,7 +125,7 @@ fn download_options(cancel: &Cancel) -> Options<'static> {
 }
 
 fn download_error(e: &NetError) -> Error {
-    if e.kind == "TooLarge" {
+    if e.kind == dk::net::TOO_LARGE {
         return sp("The player download exceeded the size limit.", "player");
     }
     if e.message.starts_with("the file could not be saved") {
@@ -152,7 +152,7 @@ fn save_player(archive: &mut std::fs::File, binary: &Path) -> Result<(), Error> 
     };
     match dk::fs::write_atomic(binary, dk::fs::Content::Writer(&mut write), &options) {
         Ok(_) => Ok(()),
-        Err(e) if crate::sp::is_sp(&e) => Err(e),
+        Err(e) if e.is_refusal() => Err(e),
         Err(_) => Err(not_saved()),
     }
 }
@@ -238,7 +238,7 @@ impl Proc {
         self.returncode.get()
     }
 
-    /// `process.wait()`, at most `timeout`: the exit status, or None when it still runs.
+    /// Wait at most `timeout`: the exit status, or None when it still runs.
     pub async fn wait(&self, timeout: f64) -> Option<i32> {
         if self.returncode.get().is_none() {
             let _ = tokio::time::timeout(
@@ -564,7 +564,7 @@ impl Soloist {
 
     /// Give Soloist its key on stdin (`setup-api-key`), so the key is never in its argv, which `ps` shows.
     async fn save_key_to(&self, state: &Path) -> bool {
-        let key = crate::py::str_of(&self.store.get("soloist_key"));
+        let key = self.key().unwrap_or_default();
         let env = dk::process::session_env(&[]);
         let done = dk::process::run(
             &[
@@ -671,7 +671,7 @@ impl Soloist {
             }
             return Ok(());
         }
-        if !self.installed() || !crate::py::truthy(&self.store.get("soloist_key")) {
+        if !self.installed() || self.key().is_none() {
             return Err(sp(
                 "Install the player and save your Soloist key first.",
                 "player",
@@ -784,20 +784,16 @@ impl Soloist {
         }
         self.fatal.set(false);
         let balance = self.store.get_or("audio_balance", json!(50));
-        let initial_volume = match (
-            self.store.get("audio_mode") == json!("balance"),
-            crate::sp::int(&balance),
-        ) {
-            (true, Some(b)) if (0..=100).contains(&b) => (2 * b).min(100),
+        let initial_volume = match balance.as_i64().filter(|b| (0..=100).contains(b)) {
+            Some(balance) if self.store.get("audio_mode") == json!("balance") => {
+                (2 * balance).min(100)
+            }
             _ => 50,
         };
         // An older build without setup-api-key still gets the key as an argument.
         let key: Vec<String> = match self.save_key_to(&state).await {
             true => vec![],
-            false => vec![
-                "--api-key".into(),
-                crate::py::str_of(&self.store.get("soloist_key")),
-            ],
+            false => vec!["--api-key".into(), self.key().unwrap_or_default()],
         };
         let env = dk::process::session_env(&[]);
         let mut command = tokio::process::Command::new(&self.binary);
@@ -995,14 +991,11 @@ impl Soloist {
         }
         match self.launch(generation).await {
             Ok(()) => *self.error.borrow_mut() = None,
-            Err(e) if crate::sp::is_sp(&e) || e.is_os() => {
+            Err(_) => {
                 self.recovering.set(false);
                 *self.error.borrow_mut() = Some(
                     "The local player could not recover. Start it again from Settings.".into(),
                 );
-            }
-            Err(_) => {
-                self.recovering.set(false);
             }
         }
     }
@@ -1156,7 +1149,7 @@ pub fn runtime_text(path: &Path) -> Option<String> {
         return None;
     }
     let text = String::from_utf8(data).ok()?;
-    Some(crate::py::strip(&text).to_owned())
+    Some(text.trim().to_owned())
 }
 
 #[cfg(test)]
