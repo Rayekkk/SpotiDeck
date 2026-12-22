@@ -84,7 +84,7 @@ impl Spotideck {
         *self.updates.borrow_mut() = Some(updates);
         let runtime =
             env_path("DECKY_PLUGIN_RUNTIME_DIR").unwrap_or_else(|| self.settings.join("runtime"));
-        let store = Rc::new(Store::new(&self.settings)?);
+        let store = Store::new(&self.settings)?;
         match store.status {
             dk::fs::Status::Recovered => {
                 warn!("SpotiDeck account file was damaged: restored the last good copy")
@@ -205,7 +205,7 @@ mod tests {
             ])
             .unwrap();
         dk::fs::fault::fail_after_bytes(0, dk::fs::fault::ENOSPC);
-        player_off(&store);
+        crate::testing::block_local(async { player_off(&store) });
         dk::fs::fault::clear();
         assert_eq!(store.get("player_enabled"), json!(false));
         assert_eq!(store.get("audio_other_volume"), json!(100));

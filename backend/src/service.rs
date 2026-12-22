@@ -2555,7 +2555,7 @@ mod tests {
                 assert!(service.auto_select_task.borrow().is_some(), "{engine}");
                 assert_eq!(store.get("player_enabled"), json!(true), "{engine}");
                 assert_eq!(saved(), Value::Null, "{engine}");
-                store.save_kept(true);
+                store.save_kept();
                 assert_eq!(saved(), json!(true), "{engine}");
 
                 let mixer = service.mixer.clone().unwrap();
@@ -2569,7 +2569,7 @@ mod tests {
                 }
                 assert_eq!(store.get("player_enabled"), json!(false), "{engine}");
                 assert_eq!(saved(), json!(true), "{engine}");
-                store.save_kept(true);
+                store.save_kept();
                 assert_eq!(saved(), json!(false), "{engine}");
             });
         }

@@ -1085,7 +1085,7 @@ mod tests {
     }
 
     fn service(dir: &crate::testing::Scratch) -> Rc<Service> {
-        let store = Rc::new(crate::store::Store::new(&dir.path().join("settings")).unwrap());
+        let store = crate::store::Store::new(&dir.path().join("settings")).unwrap();
         let player = crate::router::Player::new(store.clone(), &dir.path().join("player"));
         Service::new(
             crate::spotify::Spotify::new(store),

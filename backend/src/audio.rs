@@ -1352,7 +1352,7 @@ pub(crate) mod tests {
     }
 
     fn store(dir: &crate::testing::Scratch) -> Rc<Store> {
-        Rc::new(Store::new(&dir.path().join("settings")).unwrap())
+        Store::new(&dir.path().join("settings")).unwrap()
     }
 
     fn two_games() -> Vec<Value> {
@@ -1453,7 +1453,7 @@ pub(crate) mod tests {
     }
 
     fn mixer(dir: &crate::testing::Scratch) -> Rc<AudioMixer> {
-        let store = Rc::new(Store::new(&dir.path().join("settings")).unwrap());
+        let store = Store::new(&dir.path().join("settings")).unwrap();
         AudioMixer::new(store, Box::new(|| None))
     }
 

@@ -458,7 +458,7 @@ impl Spotify {
     /// `close()` without awaiting, for Decky's unload: the sign-in server stops listening now.
     pub fn abandon(&self) {
         self.closing.set(true);
-        self.store.save_kept(true);
+        self.store.close();
         self.epoch.set(self.epoch.get() + 1);
         *self.pending.borrow_mut() = None;
         self.close_server();
@@ -674,7 +674,6 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
         let Some(account) = self.account() else {
             return Err(sp("Connect your Spotify account to continue.", "auth"));
         };
-        self.store.save_kept(false);
         // A refresh before this one can set Retry-After while this caller waited for the lock.
         self.check_backoff()?;
         let expires_at = Maybe::<f64>::read(self.store.get("expires_at"));
@@ -962,7 +961,7 @@ pub(crate) mod tests {
         open: usize,
         answers: &[(u16, Value)],
     ) -> (Rc<Spotify>, Rc<Fake>) {
-        let store = Rc::new(Store::new(&dir.join("settings")).unwrap());
+        let store = Store::new(&dir.join("settings")).unwrap();
         store
             .update(&[
                 ("client_id", json!(ID)),
@@ -1047,7 +1046,6 @@ pub(crate) mod tests {
             dk::fs::fault::fail_after_bytes(0, dk::fs::fault::ENOSPC);
             spotify.token().await.unwrap();
             dk::fs::fault::clear();
-            spotify.store.save_kept(false); // not yet: tried a moment ago
             assert_eq!(on_disk(dir.path()), json!("old"));
             spotify.abandon();
         });
@@ -1131,7 +1129,7 @@ pub(crate) mod tests {
     #[test]
     fn a_second_sign_in_replaces_the_open_one() {
         let dir = crate::testing::Scratch::new();
-        let store = Rc::new(crate::store::Store::new(&dir.path().join("settings")).unwrap());
+        let store = crate::store::Store::new(&dir.path().join("settings")).unwrap();
         let spotify = Spotify::new(store.clone());
         let id = json!("0123456789abcdef0123456789abcdef");
         crate::testing::block_local(async {

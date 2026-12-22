@@ -1171,7 +1171,7 @@ mod tests {
     #[test]
     fn the_desktop_app_is_linked_only_to_the_device_that_plays_its_track() {
         let dir = crate::testing::Scratch::new();
-        let store = Rc::new(Store::new(&dir.path().join("settings")).unwrap());
+        let store = Store::new(&dir.path().join("settings")).unwrap();
         let player = FlatpakPlayer::new(store.clone());
         player.audio_running.set(true);
         *player.props.borrow_mut() =

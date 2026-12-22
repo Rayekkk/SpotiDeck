@@ -642,7 +642,7 @@ mod tests {
     #[test]
     fn a_full_disk_is_named_and_the_same_page_can_send_again() {
         let dir = crate::testing::Scratch::new();
-        let store = Rc::new(crate::store::Store::new(&dir.path().join("settings")).unwrap());
+        let store = crate::store::Store::new(&dir.path().join("settings")).unwrap();
         let target = store.clone();
         let paste = open_page_with(Rc::new(move |id, _| {
             let target = target.clone();

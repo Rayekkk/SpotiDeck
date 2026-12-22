@@ -8,12 +8,13 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
+use std::time::Duration;
 
 use dk::Error;
 use dk::fs::{Json, Status};
 use serde_json::{Map, Value};
-
-use crate::sp::mono;
+use tokio::task::JoinHandle;
 
 /// Of the settings as compact JSON.
 const MAX_BYTES: usize = 65536;
@@ -24,14 +25,18 @@ const OLD_TEMP_PREFIX: &str = ".account-";
 /// The certificate and private key of the phone sign-in that SpotiDeck 1.1 had.
 const OLD_PHONE_LOGIN: &str = "phone-login";
 /// Between two tries to write what could not be saved (a full disk).
-const RETRY_SECONDS: f64 = 30.0;
+const RETRY: Duration = Duration::from_secs(30);
 
 pub struct Store {
+    me: Weak<Self>,
     path: PathBuf,
     data: RefCell<Map<String, Value>>,
     pub status: Status,
-    /// Set while `data` holds something the file does not: when to try writing it again.
-    unsaved: Cell<Option<f64>>,
+    /// `data` holds something the file does not.
+    unsaved: Cell<bool>,
+    /// Writes it later; there is none while everything is saved.
+    retry: RefCell<Option<JoinHandle<()>>>,
+    closed: Cell<bool>,
 }
 
 fn options() -> Json<'static> {
@@ -44,7 +49,7 @@ fn options() -> Json<'static> {
 }
 
 impl Store {
-    pub fn new(directory: &Path) -> Result<Self, Error> {
+    pub fn new(directory: &Path) -> Result<Rc<Self>, Error> {
         if directory.is_symlink() {
             return Err(Error::new(
                 dk::fs::UNSAFE_PATH,
@@ -76,12 +81,15 @@ impl Store {
             Value::Object(map) => map,
             _ => Map::new(),
         };
-        Ok(Self {
+        Ok(Rc::new_cyclic(|me| Self {
+            me: me.clone(),
             path,
             data: RefCell::new(data),
             status: loaded.status,
-            unsaved: Cell::new(None),
-        })
+            unsaved: Cell::new(false),
+            retry: RefCell::new(None),
+            closed: Cell::new(false),
+        }))
     }
 
     /// The value of `key`, null for none.
@@ -113,31 +121,46 @@ impl Store {
     }
 
     /// `update` for what has already happened, such as a new refresh token that ended the old one or a started player:
-    /// used from now on even when it cannot be saved yet, and written again later (`save_kept`, or any `update`). Not
-    /// held to MAX_BYTES: the file has room for more, and a refusal would lose the token.
+    /// used from now on even when it cannot be saved yet, and written again every RETRY until it is, or with any
+    /// `update`. Not held to MAX_BYTES: the file has room for more, and a refusal would lose the token.
     pub fn keep(&self, values: &[(&str, Value)]) {
         let updated = self.with(values);
         *self.data.borrow_mut() = updated;
-        if self.unsaved.get().is_none() {
-            self.unsaved.set(Some(0.0));
+        self.unsaved.set(true);
+        self.save_kept();
+        if self.unsaved.get() && !self.closed.get() && self.retry.borrow().is_none() {
+            dk::plugin::warn!(
+                "The account settings could not be saved yet; trying again every 30 s"
+            );
+            let store = self.me.clone();
+            *self.retry.borrow_mut() = Some(tokio::task::spawn_local(async move {
+                loop {
+                    tokio::time::sleep(RETRY).await;
+                    let Some(store) = store.upgrade() else { return };
+                    store.save_kept(); // ends this task once it is saved
+                }
+            }));
         }
-        self.save_kept(true);
     }
 
-    /// Writes what `keep` could not save: every RETRY_SECONDS at most, or `now`.
-    pub fn save_kept(&self, now: bool) {
-        let Some(at) = self.unsaved.get() else { return };
-        if !now && mono() < at {
-            return;
+    /// Writes what `keep` could not save.
+    pub fn save_kept(&self) {
+        if self.unsaved.get() {
+            let data = self.data.borrow().clone();
+            let _ = self.write(&data);
         }
-        let data = self.data.borrow().clone();
-        if self.write(&data).is_err() {
-            if at == 0.0 {
-                dk::plugin::warn!(
-                    "The account settings could not be saved yet; trying again every 30 s"
-                );
-            }
-            self.unsaved.set(Some(mono() + RETRY_SECONDS));
+    }
+
+    /// For the unload: one more try, and no later ones.
+    pub fn close(&self) {
+        self.closed.set(true);
+        self.save_kept();
+        self.end_retry();
+    }
+
+    fn end_retry(&self) {
+        if let Some(retry) = self.retry.borrow_mut().take() {
+            retry.abort();
         }
     }
 
@@ -151,7 +174,8 @@ impl Store {
 
     fn write(&self, data: &Map<String, Value>) -> Result<(), Error> {
         dk::fs::write_json(&self.path, &Value::Object(data.clone()), &options())?;
-        self.unsaved.set(None);
+        self.unsaved.set(false);
+        self.end_retry();
         Ok(())
     }
 }
@@ -318,35 +342,71 @@ mod tests {
         assert!(Store::new(&folder).is_err());
     }
 
+    /// Runs `test` with a clock that skips the waits.
+    fn paused(test: impl Future<Output = ()>) {
+        crate::testing::block_local(async {
+            tokio::time::pause();
+            test.await;
+        });
+    }
+
     #[test]
-    fn what_cannot_be_saved_is_tried_again_after_30_seconds_and_logged_once() {
+    fn what_cannot_be_saved_is_tried_again_every_30_seconds_and_logged_once() {
         const CHILD: &str = "SPOTIDECK_TEST_LOG";
         if std::env::var_os(CHILD).is_none() {
             // the log goes to stderr of the whole process
             let mut again = std::process::Command::new(std::env::current_exe().unwrap());
             again.env(CHILD, "1");
-            let name = "store::tests::what_cannot_be_saved_is_tried_again_after_30_seconds_and_logged_once";
+            let name = "store::tests::what_cannot_be_saved_is_tried_again_every_30_seconds_and_logged_once";
             let log = crate::testing::run_alone(again, name);
             assert_eq!(log.matches("could not be saved yet").count(), 1, "{log}");
             return;
         }
         let dir = Scratch::new();
         let store = Store::new(dir.path()).unwrap();
+        let file = dir.path().join("account.json");
         let saved = || Store::new(dir.path()).unwrap().get("refresh_token");
-        dk::fs::fault::fail_after_bytes(0, dk::fs::fault::ENOSPC);
-        store.keep(&[("refresh_token", json!("new"))]);
-        for _ in 0..2 {
-            let wait = store.unsaved.get().unwrap() - mono();
-            assert!(wait > 20.0 && wait <= RETRY_SECONDS, "{wait}");
-            store.unsaved.set(Some(mono())); // that time has passed
-            store.save_kept(false);
+        paused(async {
+            dk::fs::fault::fail_after_bytes(0, dk::fs::fault::ENOSPC);
+            store.keep(&[("refresh_token", json!("newer"))]);
+            store.keep(&[("refresh_token", json!("new"))]);
+            tokio::time::sleep(RETRY * 3 + RETRY / 2).await;
+            dk::fs::fault::clear();
+            assert_eq!(saved(), Value::Null);
+            // nobody asks for anything meanwhile
+            tokio::time::sleep(RETRY / 2 + RETRY / 10).await;
+            assert_eq!(saved(), json!("new"));
+            // and nothing is written any more
+            assert!(!store.unsaved.get() && store.retry.borrow().is_none());
+            std::fs::remove_file(&file).unwrap();
+            tokio::time::sleep(RETRY * 3).await;
+            assert!(!file.exists());
+        });
+    }
+
+    #[test]
+    fn nothing_is_tried_again_after_an_update_or_the_unload() {
+        for unload in [false, true] {
+            let dir = Scratch::new();
+            let store = Store::new(dir.path()).unwrap();
+            let file = dir.path().join("account.json");
+            paused(async {
+                dk::fs::fault::fail_after_bytes(0, dk::fs::fault::ENOSPC);
+                store.keep(&[("refresh_token", json!("new"))]);
+                if unload {
+                    store.close();
+                    store.keep(&[("refresh_token", json!("newer"))]);
+                    dk::fs::fault::clear();
+                } else {
+                    dk::fs::fault::clear();
+                    store.update(&[("other", json!(1))]).unwrap();
+                    std::fs::remove_file(&file).unwrap(); // it was saved with the update
+                }
+                assert!(store.retry.borrow().is_none());
+                tokio::time::sleep(RETRY * 3).await;
+                assert!(!file.exists(), "{unload}");
+            });
         }
-        dk::fs::fault::clear();
-        assert_eq!(saved(), Value::Null);
-        store.unsaved.set(Some(mono()));
-        store.save_kept(false);
-        assert_eq!(saved(), json!("new"));
-        assert!(store.unsaved.get().is_none());
     }
 
     /// Without the floats serde_json reads back one bit off, far below what any setting here needs.

@@ -1178,7 +1178,7 @@ pub(crate) mod tests {
 
     /// Not installed, not running.
     pub fn player(dir: &Scratch) -> Rc<Soloist> {
-        let store = Rc::new(Store::new(&dir.path().join("settings")).unwrap());
+        let store = Store::new(&dir.path().join("settings")).unwrap();
         Soloist::new(store, &dir.path().join("p"))
     }
 
@@ -1199,7 +1199,7 @@ pub(crate) mod tests {
     #[test]
     fn a_start_in_progress_launches_nothing_after_the_unload() {
         let dir = crate::testing::Scratch::new();
-        let store = Rc::new(Store::new(&dir.path().join("settings")).unwrap());
+        let store = Store::new(&dir.path().join("settings")).unwrap();
         let player = Soloist::new(store, &dir.path().join("player"));
         crate::testing::block_local(async {
             player.abandon(None).await;
@@ -1238,7 +1238,7 @@ pub(crate) mod tests {
             .open("/dev/full")
             .unwrap();
         let e = extract_binary(&mut std::fs::File::open(&path).unwrap(), &mut full).unwrap_err();
-        let store = Rc::new(Store::new(&dir.path().join("settings")).unwrap());
+        let store = Store::new(&dir.path().join("settings")).unwrap();
         // no file can be made in its folder: the download ends before it asks the network
         std::fs::create_dir_all(dir.path().join("p/player")).unwrap();
         let locked = std::os::unix::fs::PermissionsExt::from_mode(0o500);
@@ -1266,7 +1266,7 @@ pub(crate) mod tests {
     #[test]
     fn signing_out_forgets_the_key_and_the_players_session() {
         let dir = crate::testing::Scratch::new();
-        let store = Rc::new(Store::new(&dir.path().join("settings")).unwrap());
+        let store = Store::new(&dir.path().join("settings")).unwrap();
         store
             .update(&[
                 ("soloist_key", json!("key")),

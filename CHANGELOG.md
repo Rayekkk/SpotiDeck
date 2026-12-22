@@ -12,6 +12,8 @@
 - **Sign-in:** an incomplete answer from Spotify when it renews your sign-in no longer signs you out, and one damaged
   value in the saved account no longer stops the library until you connect again.
 - **Sign-in:** a restart of Decky or an update of the plugin while Spotify renews your sign-in no longer signs you out.
+- **Sign-in:** a renewed sign-in that a full disk kept from being saved is saved as soon as there is space, also with the
+  panel closed.
 - **Library, search, queue and devices:** one entry Spotify sends in an unexpected form no longer keeps the whole list
   from opening, and an artist without a name is no longer shown as `None`.
 
