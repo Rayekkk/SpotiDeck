@@ -77,7 +77,9 @@ Known differences from 2.1.0, not in the cases:
 - Recent searches are compared in lower case, not with `casefold()`: `straße` and `STRASSE` are two.
 - `Retry-After` must be a plain number of seconds, else a minute is waited; 2.1.0 also took Python's other spellings
   (`1_0`).
-- An unexpected error is named `PanicException` (a bug in the Rust code) instead of Python's own exception class.
+- An unexpected error, also a call with a wrong number of arguments, is `Unexpected error. Details are in the Decky log.`;
+  2.1.0 named Python's exception class there.
+- A small number reads `0.000032` in the account file and in what `pw-cli` gets, not `3.2e-05`: the same value.
 - Playback accepted from a command is compared with the last snapshot by value; 2.1.0 compared the same object.
 - A new refresh token that cannot be saved is used anyway and written later (at most every 30 s, and at the unload); one
   that arrives after a new sign-in was opened, or after its caller gave up, is kept. 2.1.0 lost it in all three cases.

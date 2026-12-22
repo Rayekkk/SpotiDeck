@@ -5,6 +5,7 @@
 ### 🔧 Changed
 
 - **Search:** recent searches that differ only in special letters, such as `straße` and `STRASSE`, count as two.
+- **Panel:** an unexpected error says `Unexpected error. Details are in the Decky log.`, without Python's name for it.
 
 ### 🐛 Fixed
 

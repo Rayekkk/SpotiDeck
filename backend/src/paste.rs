@@ -173,7 +173,7 @@ impl PhonePaste {
         };
         let address = tokio::task::spawn_blocking(lan_address)
             .await
-            .map_err(crate::service::panicked)?
+            .map_err(|_| dk::panicked())?
             .map_err(|_| refused())?;
         // Port 0: the system picks a free one. The QR carries it, so nothing has to be registered or kept free.
         let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(address), 0))

@@ -6,7 +6,6 @@ use proptest::prelude::*;
 use serde_json::json;
 
 use super::*;
-use dk::py::{str_of, truthy};
 
 #[test]
 fn markers_read_as_python_floats_only_when_asked() {
@@ -53,7 +52,7 @@ proptest! {
     #[test]
     fn values_never_panic_and_equal_themselves(text in "[\\[\\]{}\":,0-9eE.+\\-a-zA-Z ]{0,32}") {
         if let Ok(value) = json::loads(&text) {
-            let _ = (str_of(&value), str_of_marked(&value), truthy(&value));
+            let _ = (str_of_marked(&value), truthy(&value));
             // a marked NaN equals itself here as text; Python's nan does not
             prop_assert!(eq(&value, &value));
         }

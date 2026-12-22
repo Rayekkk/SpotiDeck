@@ -1016,8 +1016,8 @@ impl Service {
     }
 
     async fn run_timer(self: Rc<Self>, epoch: u64, id: u64) {
-        let this = self.clone();
-        let result = crate::service::caught(async move {
+        let this = &self;
+        let result = dk::caught_async(async {
             while !this.closed.get() && epoch == this.spotify.epoch() {
                 let remaining = this.timer_status()["remaining"].as_i64().unwrap_or(0);
                 if remaining <= 0 {
@@ -1030,10 +1030,9 @@ impl Service {
                 this.cache_pop("playback");
                 this.command(&json!("pause"), &Value::Null).await?;
             }
-            Ok::<(), Error>(())
+            Ok(())
         })
-        .await
-        .and_then(|r| r);
+        .await;
         if let Err(e) = result {
             *self.timer_error.borrow_mut() = Some(match is_sp(&e) {
                 true => e.message().to_owned(),

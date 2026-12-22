@@ -80,11 +80,8 @@ async fn close_gracefully(service: &Rc<Service>) {
 
 impl Spotideck {
     async fn start(self: &Rc<Self>) {
-        let this = self.clone();
-        // In its own task: a panic (a bug) fails the start like any other error, so calls never wait for it.
-        let result = service::caught(async move { this.start_steps().await })
-            .await
-            .and_then(|r| r);
+        // A panic (a bug) fails the start like any other error, so calls never wait for it.
+        let result = dk::caught_async(self.start_steps()).await;
         if let Err(e) = result {
             *self.startup_error.borrow_mut() = Some(
                 "SpotiDeck could not initialize its settings or local services. Check the plugin installation.".into(),

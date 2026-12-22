@@ -3,15 +3,10 @@
 // Copyright (c) 2026 Rayek
 
 //! What SpotiDeck's Python original got from Python itself and no other plugin needs: `str()` of marked JSON values,
-//! `==`, `math.isclose` and `json.loads` ([`json`]).
-//!
-//! Values and text shared with other ports come from `dk::py`.
-
-pub use dk::py::{head, is_space, splitlines, strip, truthy};
+//! `==`, truth, spaces, `math.isclose` and `json.loads` ([`json`]).
 
 pub mod json;
 
-use dk::json::{float_repr, py_repr};
 use serde_json::Value;
 
 /// `str(value)` of a value read by [`json::loads`]: a non-finite float's marker reads `inf`, `-inf` or `nan`.
@@ -31,9 +26,8 @@ fn repr(value: &Value) -> String {
         Value::Null => "None".into(),
         Value::Bool(true) => "True".into(),
         Value::Bool(false) => "False".into(),
-        Value::Number(n) if n.is_f64() => float_repr(n.as_f64().unwrap_or_default()),
         Value::Number(n) => n.to_string(),
-        Value::String(s) => marked(s).map_or_else(|| py_repr(s), str::to_owned),
+        Value::String(s) => marked(s).map_or_else(|| format!("{s:?}"), str::to_owned),
         Value::Array(items) => {
             let items: Vec<String> = items.iter().map(repr).collect();
             format!("[{}]", items.join(", "))
@@ -41,10 +35,40 @@ fn repr(value: &Value) -> String {
         Value::Object(map) => {
             let items: Vec<String> = map
                 .iter()
-                .map(|(k, v)| format!("{}: {}", py_repr(k), repr(v)))
+                .map(|(k, v)| format!("{k:?}: {}", repr(v)))
                 .collect();
             format!("{{{}}}", items.join(", "))
         }
+    }
+}
+
+/// `bool(value)`.
+pub fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
+/// `c.isspace()`.
+pub fn is_space(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
+/// `text.strip()`.
+pub fn strip(text: &str) -> &str {
+    text.trim_matches(is_space)
+}
+
+/// `text[:n]` (by characters).
+pub fn head(text: &str, n: usize) -> &str {
+    match text.char_indices().nth(n) {
+        Some((i, _)) => &text[..i],
+        None => text,
     }
 }
 

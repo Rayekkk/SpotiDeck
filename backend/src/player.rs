@@ -596,9 +596,7 @@ impl Soloist {
             let _lock = self.lock.lock().await;
             self.refuse_update_while_running()?;
             let binary = self.binary.clone();
-            tokio::task::spawn_blocking(move || save_player(&mut archive, &binary))
-                .await
-                .map_err(crate::service::panicked)??;
+            dk::blocking(move || save_player(&mut archive, &binary)).await?;
         }
         *self.error.borrow_mut() = None;
         self.build_expired.set(false);
@@ -1099,9 +1097,7 @@ impl Soloist {
         }
         if session.exists() {
             let removed = session.clone();
-            tokio::task::spawn_blocking(move || std::fs::remove_dir_all(removed))
-                .await
-                .map_err(crate::service::panicked)??;
+            dk::blocking(move || Ok(std::fs::remove_dir_all(removed)?)).await?;
         }
         self.store.update(&[
             ("soloist_key", Value::Null),

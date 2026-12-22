@@ -1108,9 +1108,12 @@ impl AudioMixer {
 
     /// React to graph changes (a new game stream is made quieter at once); poll only without a monitor.
     async fn watch(self: Rc<Self>) {
-        let this = self.clone();
-        // A panic (a bug) ends the watch as an unexpected error ended 2.x's; the graph is closed either way.
-        let _ = crate::service::caught(async move { this.watch_loop().await }).await;
+        // A panic (a bug) ends the watch; the graph is closed either way.
+        let _ = dk::caught_async(async {
+            self.watch_loop().await;
+            Ok(())
+        })
+        .await;
         if let Some(graph) = self.graph.borrow_mut().take() {
             graph.close();
         }

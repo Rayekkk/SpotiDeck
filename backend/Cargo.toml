@@ -1,5 +1,5 @@
 # SpotiDeck's backend, built for every processor plugin.json lists by DeckyKit-RS's build/build-backend.sh. The shared
-# code (dk, with the runtime as dk::plugin) comes from one DeckyKit-RS tag, the same in package.json and the workflows.
+# code (dk, with the runtime as dk::plugin) comes from one DeckyKit-RS version, the same in package.json and the workflows.
 [workspace]
 resolver = "3"
 
@@ -17,7 +17,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
-deckykit = { git = "https://github.com/Rayekkk/DeckyKit-RS", tag = "v0.4.1", version = "=0.4.1", features = ["update"] }
+deckykit = { git = "https://github.com/Rayekkk/DeckyKit-RS", branch = "next", version = "=0.5.0", features = ["update"] }
 base64 = { version = "0.22", default-features = false, features = ["alloc"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 serde = { version = "1", features = ["derive"] }
@@ -32,7 +32,7 @@ nix = { version = "0.30", default-features = false, features = ["fs", "hostname"
 
 [dev-dependencies]
 # dk::fs::fault
-deckykit = { git = "https://github.com/Rayekkk/DeckyKit-RS", tag = "v0.4.1", version = "=0.4.1", features = ["testing"] }
+deckykit = { git = "https://github.com/Rayekkk/DeckyKit-RS", branch = "next", version = "=0.5.0", features = ["testing"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
 # a clock that skips the waits
 tokio = { version = "1", default-features = false, features = ["test-util"] }

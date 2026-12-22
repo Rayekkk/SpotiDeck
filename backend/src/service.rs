@@ -36,26 +36,6 @@ const AUTO_SELECT_RETRIES: [f64; 5] = [0.5, 1.0, 2.0, 4.0, 8.0];
 const LOCAL_SOURCES: [&str; 2] = ["soloist", "flatpak"];
 const BALANCE_HERE_ONLY: &str = "Balance works when Spotify plays on this handheld.";
 
-/// A panic (a bug) as an error, like the unexpected exception 2.x would have raised.
-pub fn panicked(e: tokio::task::JoinError) -> Error {
-    let text = e.try_into_panic().ok().and_then(|p| {
-        p.downcast_ref::<&str>()
-            .map(|s| s.to_string())
-            .or_else(|| p.downcast_ref::<String>().cloned())
-    });
-    Error::new("PanicException", text.unwrap_or_default())
-}
-
-/// `future` in its own task, so its panic is an error; it is aborted with the caller, as an inline await would end.
-pub async fn caught<T: 'static>(future: impl Future<Output = T> + 'static) -> Result<T, Error> {
-    let mut task = tokio::task::JoinSet::new();
-    task.spawn_local(future);
-    task.join_next()
-        .await
-        .expect("a task was spawned")
-        .map_err(panicked)
-}
-
 fn secs(s: f64) -> Duration {
     Duration::from_secs_f64(if s.is_finite() { s.max(0.0) } else { 0.0 })
 }
@@ -380,7 +360,7 @@ impl Service {
         let load = loader();
         let (this, owned, retired) = (Rc::downgrade(self), flight.clone(), identity.clone());
         let handle = tokio::task::spawn_local(async move {
-            let result = caught(load).await.and_then(|r| r);
+            let result = dk::caught_async(load).await;
             *owned.result.borrow_mut() = Some(result);
             owned.handle.borrow_mut().take();
             owned.done.set();
@@ -461,16 +441,12 @@ impl Service {
     }
 
     async fn auto_select_local(self: Rc<Self>, generation: u64) {
-        let this = self.clone();
-        let result = caught(async move { this.auto_select_steps(generation).await }).await;
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) | Err(_) => {
-                *self.auto_select_error.borrow_mut() = Some(
-                    "The local playback device could not be selected. Start it again in Settings."
-                        .into(),
-                );
-            }
+        let result = dk::caught_async(self.auto_select_steps(generation)).await;
+        if result.is_err() {
+            *self.auto_select_error.borrow_mut() = Some(
+                "The local playback device could not be selected. Start it again in Settings."
+                    .into(),
+            );
         }
         let current =
             self.auto_select_task.borrow().as_ref().map(JoinHandle::id) == tokio::task::try_id();
@@ -1118,33 +1094,31 @@ impl Service {
 
     /// Confirm an acknowledged transfer with reads; never send the transfer again.
     async fn wait_device_selection(self: Rc<Self>, selection: Rc<Selection>) {
-        let this = self.clone();
-        let watched = selection.clone();
-        let _ = caught(async move {
+        let _ = dk::caught_async(async {
             let deadline = mono() + DEVICE_SELECTION_TIMEOUT;
-            while this.selection_current(&watched) && watched.pending.get() {
+            while self.selection_current(&selection) && selection.pending.get() {
                 let remaining = deadline - mono();
                 if remaining <= 0.0 {
                     break;
                 }
-                let cooldown = (this.spotify.backoff_until() - mono()).max(0.0);
+                let cooldown = (self.spotify.backoff_until() - mono()).max(0.0);
                 if cooldown > 0.0 {
                     tokio::time::sleep(secs(cooldown.min(remaining))).await;
                     continue;
                 }
-                match tokio::time::timeout(secs(remaining), this.remote_playback()).await {
+                match tokio::time::timeout(secs(remaining), self.remote_playback()).await {
                     Err(_) => break, // asyncio's TimeoutError ends the wait as 2.x's did
                     Ok(Ok(state)) => {
-                        if this.selection_current(&watched)
-                            && this.confirm_device_selection(&watched, &state)
+                        if self.selection_current(&selection)
+                            && self.confirm_device_selection(&selection, &state)
                         {
-                            let _ = this.owned_playback(&state, true);
-                            return;
+                            let _ = self.owned_playback(&state, true);
+                            return Ok(());
                         }
                     }
                     Ok(Err(e)) if is_sp(&e) => {
                         if ["auth", "restricted", "tls"].contains(&code(&e)) {
-                            *watched.error.borrow_mut() = Some(e.message().to_owned());
+                            *selection.error.borrow_mut() = Some(e.message().to_owned());
                             break;
                         }
                     }
@@ -1155,6 +1129,7 @@ impl Service {
                 ))
                 .await;
             }
+            Ok(())
         })
         .await;
         if self.selection_current(&selection) && selection.pending.get() {
@@ -1548,7 +1523,7 @@ impl Service {
         let id = self.task_id();
         let weak = Rc::downgrade(self);
         let handle = tokio::task::spawn_local(async move {
-            let _ = caught(async move { this.sync_balance(&state, identity).await }).await;
+            let _ = dk::caught_async(this.sync_balance(&state, identity)).await;
             if let Some(service) = weak.upgrade() {
                 service.quick_tasks.borrow_mut().retain(|(n, _)| *n != id);
             }

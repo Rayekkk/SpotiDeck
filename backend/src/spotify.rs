@@ -673,7 +673,7 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
         let this = self.me.upgrade().expect("called on a live Spotify");
         tokio::task::spawn_local(async move { this.token_steps().await })
             .await
-            .map_err(crate::service::panicked)?
+            .unwrap_or_else(|_| Err(dk::panicked()))
     }
 
     async fn token_steps(&self) -> Result<String, Error> {
@@ -938,10 +938,7 @@ fn py_int_value(value: &Value) -> Result<i64, Error> {
         Value::String(s) => py_int(s).ok_or_else(|| {
             Error::new(
                 "ValueError",
-                format!(
-                    "invalid literal for int() with base 10: {}",
-                    dk::json::py_repr(s)
-                ),
+                format!("invalid literal for int() with base 10: {s:?}"),
             )
         }),
         Value::Number(_) | Value::Bool(_) => Ok(crate::sp::trunc(value)),

@@ -771,14 +771,11 @@ impl SoloistClient {
         let mut failures = 0;
         while !self.closed.get() && (self.alive)() && failures < RETRIES.len() {
             let began = mono();
-            let this = self.clone();
-            // In its own task: a panic (a bug) ends the connection like Python's unexpected error, after the cleanup.
-            let attempt = crate::service::caught(async move { this.connection().await }).await;
+            let attempt = dk::caught_async(async { Ok(self.clone().connection().await) }).await;
             self.disconnected();
             match attempt {
-                Ok(Ok(Stop::Return)) | Err(_) => return,
-                Ok(Ok(Stop::Retry)) => {}
-                Ok(Err(Broken)) => {}
+                Ok(Ok(Stop::Return)) | Err(_) => return, // Err: a panic (a bug), after the cleanup
+                Ok(Ok(Stop::Retry) | Err(Broken)) => {}
             }
             if self.closed.get() || !(self.alive)() {
                 return;

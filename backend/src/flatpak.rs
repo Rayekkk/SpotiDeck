@@ -771,13 +771,11 @@ impl FlatpakPlayer {
 
     async fn watch(self: Rc<Self>) {
         while !self.closed.get() {
-            let this = self.clone();
-            let result = crate::service::caught(async move {
-                let _lock = this.lock.lock().await;
-                this.refresh().await
+            let result = dk::caught_async(async {
+                let _lock = self.lock.lock().await;
+                self.refresh().await
             })
-            .await
-            .and_then(|r| r);
+            .await;
             if let Err(e) = result {
                 // odd bus output must not end the loop until the next Start
                 *self.owner.borrow_mut() = None;
@@ -824,7 +822,7 @@ impl FlatpakPlayer {
                         Error::new("UnicodeDecodeError", "'utf-8' codec can't decode")
                     })?;
                     let mut found: Vec<(String, String)> = vec![];
-                    for line in crate::py::splitlines(&data) {
+                    for line in data.lines() {
                         let (key, value) = line.split_once('=').unwrap_or((line, ""));
                         if ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"].contains(&key)
                             && !value.is_empty()
@@ -1045,7 +1043,7 @@ impl FlatpakPlayer {
                             Some(i) => i as f64 / 100.0,
                             None => real().expect("checked above") / 100.0,
                         };
-                        ("Volume", "d", dk::json::float_repr(level))
+                        ("Volume", "d", format!("{level:?}"))
                     }
                     ("shuffle", Value::Bool(b)) => ("Shuffle", "b", b.to_string()),
                     ("repeat", Value::String(s))
