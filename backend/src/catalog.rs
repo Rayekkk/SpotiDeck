@@ -5,46 +5,146 @@
 //! The catalog and the library (2.x's `catalog.py`): pages, search, playlists, pins and the sleep timer. Playback
 //! commands stay in the service.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::py::{str_of_marked, truthy};
 use dk::Error;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::media::{KINDS, cursor_value, item_id, iterate, media1, offset_value, or, uri_value};
+use crate::media::{
+    KINDS, Kind, List, Maybe, Object, cursor_value, item_id, offset_value, uri_value,
+};
 use crate::service::Service;
-use crate::sp::{code, get, int, is_sp, mono, now_ms, oget, retry_after, sp, sp_retry, spe, wall};
+use crate::sp::{code, get, is_sp, mono, now_ms, retry_after, sp, sp_retry, spe, wall};
 
 /// Playlist items: episodes are left out unless asked for.
 const ITEM_TYPES: (&str, &str) = ("additional_types", "track,episode");
+const REMOVAL_UNCONFIRMED: &str = "Spotify accepted the removal, but it could not be confirmed. Refresh the playlist before trying again.";
 const CHANGED: &str = "This playlist changed. Refresh it before editing.";
 
-/// `wrapper.get("item", wrapper.get("track"))` of a playlist entry.
-fn entry_item(wrapper: &Value) -> Value {
-    match wrapper.as_object() {
-        Some(map) => map
-            .get("item")
-            .or_else(|| map.get("track"))
-            .cloned()
-            .unwrap_or(Value::Null),
-        None => Value::Null,
+/// One page of a list of the Web API.
+#[derive(Deserialize)]
+#[serde(default, bound = "T: serde::de::DeserializeOwned")]
+struct Page<T> {
+    items: List<T>,
+    next: Maybe<String>,
+    total: Maybe<serde_json::Number>,
+    cursors: Maybe<Cursors>,
+}
+
+/// Where the next page starts in a list without offsets.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Cursors {
+    after: Maybe<String>,
+    before: Maybe<String>,
+}
+
+impl<T> Default for Page<T> {
+    fn default() -> Self {
+        Self {
+            items: Maybe::default(),
+            next: Maybe::default(),
+            total: Maybe::default(),
+            cursors: Maybe::default(),
+        }
     }
 }
 
-/// `{**data, key: value, ...}` of a dict (TypeError for anything else, as `**` raises).
-fn merged(data: &Value, values: &[(&str, Value)]) -> Result<Value, Error> {
-    let Some(map) = data.as_object() else {
-        return Err(crate::sp::type_error(format!(
-            "'{}' object is not a mapping",
-            crate::sp::type_name(data)
-        )));
-    };
-    let mut map = map.clone();
-    for (k, v) in values {
-        map.insert((*k).into(), v.clone());
+impl<T> Page<T> {
+    /// How many entries it has, also the odd ones: they take a place in the list.
+    fn len(&self) -> i64 {
+        self.items.as_ref().map_or(0, |items| items.len() as i64)
     }
-    Ok(Value::Object(map))
+
+    /// Whether another page follows. An empty one is the last, whatever Spotify says.
+    fn more(&self) -> bool {
+        self.next.text().is_some() && self.len() > 0
+    }
+
+    /// The entries that could be read, each with its place on the page.
+    fn entries(&self) -> impl Iterator<Item = (i64, &T)> {
+        let items = self.items.iter().flatten().enumerate();
+        items.filter_map(|(index, entry)| Some((index as i64, entry.as_ref()?)))
+    }
+}
+
+/// An entry of a playlist (`item`, `track` in older answers) or of the library: the item and what the list knows of it.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Entry {
+    item: Maybe<Object>,
+    track: Maybe<Object>,
+    album: Maybe<Object>,
+    show: Maybe<Object>,
+    episode: Maybe<Object>,
+    played_at: Maybe<String>,
+}
+
+impl Entry {
+    fn object(&self) -> Option<&Object> {
+        let places = [
+            &self.item,
+            &self.track,
+            &self.album,
+            &self.show,
+            &self.episode,
+        ];
+        places.into_iter().find_map(|object| object.as_ref())
+    }
+
+    fn uri(&self) -> Option<&str> {
+        self.object()?.uri.text()
+    }
+}
+
+impl From<Page<Object>> for Page<Entry> {
+    /// A list of bare items as one of entries.
+    fn from(page: Page<Object>) -> Self {
+        let items = page.items.0.map(|items| {
+            let entry = |item| Entry {
+                item: Maybe(Some(item)),
+                ..Entry::default()
+            };
+            let items = items.into_iter().map(|item| Maybe(item.0.map(entry)));
+            items.collect()
+        });
+        Self {
+            items: Maybe(items),
+            next: page.next,
+            total: page.total,
+            cursors: page.cursors,
+        }
+    }
+}
+
+/// `GET /me/following`.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Followed {
+    artists: Maybe<Page<Object>>,
+}
+
+/// What an edit of a playlist needs to know of it.
+#[derive(Serialize, Deserialize)]
+struct PlaylistInfo {
+    snapshot_id: Option<String>,
+    total: Option<i64>,
+    editable: bool,
+}
+
+/// The account's ID in the profile the panel shows.
+fn id_of(profile: &Value) -> Option<String> {
+    let id = profile["id"].as_str().filter(|id| !id.is_empty());
+    id.map(str::to_owned)
+}
+
+/// Whether `user` may change the playlist: their own, or one they collaborate on.
+fn editable(playlist: &Object, user: Option<&str>) -> bool {
+    let owner = playlist.owner.as_ref().and_then(|owner| owner.id.text());
+    playlist.collaborative.unwrap_or(false) || owner.is_some() && owner == user
 }
 
 impl Service {
@@ -126,15 +226,17 @@ impl Service {
             let mut parts = uri.split(':').skip(1);
             let (kind, id) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
             // Only bounded display metadata is stored, never arbitrary caller properties.
-            let title = str_of_marked(or(get(value, "title"), &json!("Pinned collection")));
-            let subtitle = str_of_marked(or(get(value, "subtitle"), &json!("")));
+            let text = |key: &str, other: &str| -> String {
+                let text = get(value, key).as_str().filter(|text| !text.is_empty());
+                text.unwrap_or(other).chars().take(300).collect()
+            };
             let image = get(value, "image")
                 .as_str()
                 .filter(|i| i.starts_with("https://") && i.chars().count() <= 2048)
                 .map_or(Value::Null, |i| json!(i));
             pins.push(
-                json!({"uri": uri, "id": id, "kind": kind, "title": crate::py::head(&title, 300),
-                             "subtitle": crate::py::head(&subtitle, 300), "image": image,
+                json!({"uri": uri, "id": id, "kind": kind, "title": text("title", "Pinned collection"),
+                             "subtitle": text("subtitle", ""), "image": image,
                              "duration": 0, "total": null, "explicit": false, "playable": true}),
             );
         }
@@ -176,7 +278,6 @@ impl Service {
             ("top_tracks", "/me/top/tracks"),
             ("top_artists", "/me/top/artists"),
         ];
-        crate::sp::hashable(kind)?;
         let Some((kind, path)) = kind
             .as_str()
             .and_then(|k| paths.iter().find(|(n, _)| *n == k))
@@ -184,127 +285,103 @@ impl Service {
         else {
             return Err(spe("Invalid library section."));
         };
-        let mut params: Vec<(String, Value)> = vec![("limit".into(), json!(30))];
+        let mut params = vec![("limit", "30".to_owned())];
         let cursor_kind = ["artists", "recent"].contains(&kind);
         let mut page_offset = 0;
         if cursor_kind {
             if let Some(cursor) = cursor_value(offset, kind == "artists")? {
-                params.push((
-                    if kind == "artists" { "after" } else { "before" }.into(),
-                    json!(cursor),
-                ));
+                params.push((if kind == "artists" { "after" } else { "before" }, cursor));
             }
             if kind == "artists" {
-                params.push(("type".into(), json!("artist")));
+                params.push(("type", "artist".into()));
             }
         } else {
             page_offset = offset_value(offset)?;
-            params.push(("offset".into(), json!(page_offset)));
+            params.push(("offset", page_offset.to_string()));
         }
         if kind.starts_with("top_") {
-            params.push(("time_range".into(), json!("medium_term")));
+            params.push(("time_range", "medium_term".into()));
         }
-        let (this, offset_raw) = (self.clone(), offset.clone());
-        let key = format!("library:{kind}:{}", str_of_marked(offset));
+        let (this, asked) = (self.clone(), offset.as_str().map(str::to_owned));
+        let key = format!("library:{kind}:{offset}");
         let result = self
             .cached(
                 &key,
                 move || async move {
-                    let params: Vec<(&str, Value)> = params
-                        .iter()
-                        .map(|(k, v)| (k.as_str(), v.clone()))
-                        .collect();
-                    let mut data = this.spotify.request("GET", path, &params, None).await?;
-                    if kind == "artists" {
-                        data = or(oget(&data, "artists")?, &json!({})).clone();
-                    }
-                    let raw = iterate(or(oget(&data, "items")?, &json!([])))?;
-                    let profile = this.cache_get("profile");
-                    let mut user = profile.map_or(Value::Null, |(_, p)| get(&p, "id").clone());
-                    if kind == "playlists"
-                        && !truthy(&user)
-                        && raw
-                            .iter()
-                            .any(|e| e.is_object() && get(e, "type") == "playlist")
-                    {
-                        let loader = this.clone();
-                        let profile = this
-                            .cached("profile", move || loader.profile_load(), 3600.0)
-                            .await?;
-                        user = oget(&profile, "id")?.clone();
-                    }
-                    let wrapper = match kind {
-                        "albums" => Some("album"),
-                        "liked" | "recent" => Some("track"),
-                        "shows" => Some("show"),
-                        "episodes" => Some("episode"),
-                        _ => None,
+                    let api = &this.spotify;
+                    let page: Page<Entry> = match kind {
+                        "artists" => {
+                            let followed = api.get::<Followed>(path, &params).await?;
+                            let artists = followed.unwrap_or_default().artists.0;
+                            artists.unwrap_or_default().into()
+                        }
+                        "playlists" | "top_tracks" | "top_artists" => {
+                            let page = api.get::<Page<Object>>(path, &params).await?;
+                            page.unwrap_or_default().into()
+                        }
+                        _ => api.get(path, &params).await?.unwrap_or_default(),
+                    };
+                    let playlists = kind == "playlists"
+                        && page.entries().any(|(_, e)| {
+                            e.object().is_some_and(|o| *o.kind == Some(Kind::Playlist))
+                        });
+                    let user = match this.cache_get("profile").and_then(|(_, p)| id_of(&p)) {
+                        None if playlists => this.user_id().await?,
+                        known => known,
                     };
                     let mut items = vec![];
-                    for (index, entry) in raw.iter().enumerate() {
-                        if !entry.is_object() {
+                    for (index, entry) in page.entries() {
+                        let Some(object) = entry.object() else {
                             continue;
-                        }
-                        let mut item = media1(match wrapper {
-                            Some(w) => get(entry, w),
-                            None => entry,
-                        })?;
-                        if !truthy(&item) {
+                        };
+                        let Some(item) = object.item() else {
                             continue;
-                        }
-                        if [
-                            "albums",
-                            "liked",
-                            "shows",
-                            "episodes",
-                            "artists",
-                            "playlists",
-                        ]
-                        .contains(&kind)
-                        {
+                        };
+                        let mut item = json!(item);
+                        if !["recent", "top_tracks", "top_artists"].contains(&kind) {
                             item["saved"] = json!(true);
                         }
                         if kind == "liked" {
-                            item["position"] = json!(page_offset + index as i64);
+                            item["position"] = json!(page_offset + index);
                             item["source"] = json!("liked");
                         }
                         if kind == "recent" {
-                            item["playedAt"] = get(entry, "played_at").clone();
+                            item["playedAt"] = json!(*entry.played_at);
                         }
                         if kind == "playlists" {
-                            let owned =
-                                truthy(&user) && crate::py::eq(get(&item, "ownerId"), &user);
-                            item["editable"] = json!(truthy(get(&item, "collaborative")) || owned);
+                            item["editable"] = json!(editable(object, user.as_deref()));
                         }
                         items.push(item);
                     }
-                    let mut next = Value::Null;
-                    if truthy(oget(&data, "next")?) && !raw.is_empty() {
-                        if cursor_kind {
-                            let cursors = or(oget(&data, "cursors")?, &json!({})).clone();
-                            let candidate =
-                                oget(&cursors, if kind == "artists" { "after" } else { "before" })?
-                                    .clone();
-                            if truthy(&candidate)
-                                && !crate::py::eq(&candidate, &offset_raw)
-                                && let Ok(Some(cursor)) = cursor_value(
-                                    &json!(str_of_marked(&candidate)),
-                                    kind == "artists",
-                                )
-                            {
-                                next = json!(cursor);
-                            }
-                        } else {
-                            next = json!(page_offset + raw.len() as i64);
+                    let next = match page.more() {
+                        true if cursor_kind => {
+                            let cursors = page.cursors.0.unwrap_or_default();
+                            let artist = kind == "artists";
+                            let next = if artist {
+                                cursors.after
+                            } else {
+                                cursors.before
+                            };
+                            let next = next.0.filter(|next| Some(next) != asked.as_ref());
+                            json!(next.and_then(|next| cursor_value(&json!(next), artist).ok()?))
                         }
-                    }
-                    Ok(json!({"items": items, "next": next, "total": oget(&data, "total")?}))
+                        true => json!(page_offset + page.len()),
+                        false => Value::Null,
+                    };
+                    Ok(json!({"items": items, "next": next, "total": *page.total}))
                 },
                 60.0,
             )
             .await?;
         self.check_epoch(epoch)?;
         Ok(result)
+    }
+
+    /// The signed-in account's ID.
+    async fn user_id(self: &Rc<Self>) -> Result<Option<String>, Error> {
+        let loader = self.clone();
+        let load = move || loader.profile_load();
+        Ok(id_of(&self.cached("profile", load, 3600.0).await?))
     }
 
     pub async fn search(
@@ -315,7 +392,7 @@ impl Service {
     ) -> Result<Value, Error> {
         let epoch = self.catalog_identity();
         let offset = offset_value(offset)?;
-        let stripped = query.as_str().map(|q| crate::py::strip(q).to_owned());
+        let stripped = query.as_str().map(|q| q.trim().to_owned());
         let valid = kind.as_str().is_some_and(|k| KINDS.contains(&k))
             && stripped
                 .as_ref()
@@ -335,31 +412,22 @@ impl Service {
                 &format!("search:{query}:{kind}:{offset}"),
                 move || async move {
                     let params = [
-                        ("q", json!(q)),
-                        ("type", json!(k)),
-                        ("limit", json!(10)),
-                        ("offset", json!(offset)),
+                        ("q", q),
+                        ("type", k.clone()),
+                        ("limit", "10".into()),
+                        ("offset", offset.to_string()),
                     ];
-                    let response = this
+                    // one list for each kind searched, named in the plural
+                    let found = this
                         .spotify
-                        .request("GET", "/search", &params, None)
+                        .get::<HashMap<String, Maybe<Page<Object>>>>("/search", &params)
                         .await?;
-                    let data = or(oget(&response, &format!("{k}s"))?, &json!({})).clone();
-                    let raw = iterate(or(oget(&data, "items")?, &json!([])))?;
-                    let mut items = vec![];
-                    for entry in &raw {
-                        let item = media1(entry)?;
-                        if truthy(&item) {
-                            items.push(item);
-                        }
-                    }
-                    let end = offset + raw.len() as i64;
-                    let next = match truthy(oget(&data, "next")?) && !raw.is_empty() && end <= 1000
-                    {
-                        true => json!(end),
-                        false => Value::Null,
-                    };
-                    Ok(json!({"items": items, "next": next, "total": oget(&data, "total")?}))
+                    let page = found.unwrap_or_default().remove(&format!("{k}s"));
+                    let page = page.and_then(|page| page.0).unwrap_or_default();
+                    let items: Vec<_> = page.entries().filter_map(|(_, o)| o.item()).collect();
+                    let end = offset + page.len();
+                    let next = (page.more() && end <= 1000).then_some(end);
+                    Ok(json!({"items": items, "next": next, "total": *page.total}))
                 },
                 120.0,
             )
@@ -389,83 +457,68 @@ impl Service {
         Ok(result)
     }
 
-    async fn playlist_info(self: &Rc<Self>, id: &str, fresh: bool) -> Result<Value, Error> {
+    async fn playlist_info(self: &Rc<Self>, id: &str, fresh: bool) -> Result<PlaylistInfo, Error> {
         let (this, id) = (self.clone(), id.to_owned());
         let key = format!("playlist_info:{id}");
         let load = move || async move {
-            let fields = json!("id,uri,name,owner(id),collaborative,snapshot_id,items(total)");
-            let mut data = this
+            let fields = "id,uri,name,owner(id),collaborative,snapshot_id,items(total)";
+            let playlist: Object = this
                 .spotify
-                .request(
-                    "GET",
-                    &format!("/playlists/{id}"),
-                    &[("fields", fields)],
-                    None,
-                )
-                .await?;
+                .get(&format!("/playlists/{id}"), &[("fields", fields.into())])
+                .await?
+                .unwrap_or_default();
+            let mut total = playlist.count().and_then(serde_json::Number::as_i64);
+            let mut snapshot = playlist.snapshot_id.clone().0;
             let known = this
                 .playlist_versions
                 .borrow()
                 .iter()
                 .find(|(k, _)| *k == id)
                 .map(|(_, v)| v.clone());
-            if let Some((epoch, current, stale)) =
-                known.filter(|(e, _, _)| *e == this.spotify.epoch())
+            if let Some((_, current, stale)) = known.filter(|(e, _, _)| *e == this.spotify.epoch())
             {
-                let snapshot = oget(&data, "snapshot_id")?.clone();
-                let _ = epoch;
-                if stale.iter().any(|s| crate::py::eq(s, &snapshot)) {
+                if snapshot.as_ref().is_some_and(|s| stale.contains(s)) {
                     // Spotify's playlist metadata can keep an old snapshot long after item reads and changes show the
                     // new contents: keep our acknowledged version and take the count from the items.
                     let params = [
-                        ("offset", json!(0)),
-                        ("limit", json!(1)),
-                        (ITEM_TYPES.0, json!(ITEM_TYPES.1)),
+                        ("offset", "0".into()),
+                        ("limit", "1".into()),
+                        (ITEM_TYPES.0, ITEM_TYPES.1.into()),
                     ];
-                    let count = this
+                    let items: Option<Page<Entry>> = this
                         .spotify
-                        .request("GET", &format!("/playlists/{id}/items"), &params, None)
+                        .get(&format!("/playlists/{id}/items"), &params)
                         .await?;
-                    let total = get(&count, "total");
-                    let Some(total) = int(total).filter(|t| *t >= 0) else {
+                    let count = items.unwrap_or_default().total.0;
+                    total = count.and_then(|t| t.as_i64()).filter(|t| *t >= 0);
+                    if total.is_none() {
                         return Err(sp_retry(
                             "Spotify could not confirm this playlist's size. Refresh it before editing.",
                             "pending",
                             1,
                         ));
-                    };
-                    data = merged(
-                        &data,
-                        &[
-                            ("snapshot_id", json!(current)),
-                            ("items", json!({"total": total})),
-                        ],
-                    )?;
-                } else if !crate::py::eq(&snapshot, &json!(current)) {
-                    this.remember_playlist_version(&id, &snapshot, &json!(current));
+                    }
+                    snapshot = Some(current);
+                } else if snapshot.as_ref() != Some(&current) {
+                    this.remember_playlist_version(&id, snapshot.as_deref(), Some(&current));
                 }
             }
-            let loader = this.clone();
-            let profile = this
-                .cached("profile", move || loader.profile_load(), 3600.0)
-                .await?;
-            let user = oget(&profile, "id")?.clone();
-            let owner = or(oget(&data, "owner")?, &json!({})).clone();
-            let owned = truthy(&user) && crate::py::eq(oget(&owner, "id")?, &user);
-            let editable = truthy(oget(&data, "collaborative")?) || owned;
-            merged(&data, &[("editable", json!(editable))])
+            let user = this.user_id().await?;
+            Ok(json!(PlaylistInfo {
+                snapshot_id: snapshot,
+                total,
+                editable: editable(&playlist, user.as_deref()),
+            }))
         };
-        match fresh {
-            true => load().await,
-            false => self.cached(&key, load, 30.0).await,
-        }
+        let info = match fresh {
+            true => load().await?,
+            false => self.cached(&key, load, 30.0).await?,
+        };
+        serde_json::from_value(info).map_err(|e| Error::new("ValueError", e.to_string()))
     }
 
-    fn remember_playlist_version(&self, id: &str, snapshot: &Value, previous: &Value) {
-        let Some(snapshot) = snapshot
-            .as_str()
-            .filter(|s| !s.is_empty() && s.chars().count() <= 512)
-        else {
+    fn remember_playlist_version(&self, id: &str, snapshot: Option<&str>, previous: Option<&str>) {
+        let Some(snapshot) = snapshot.filter(|s| !s.is_empty() && s.chars().count() <= 512) else {
             return;
         };
         let epoch = self.spotify.epoch();
@@ -476,15 +529,11 @@ impl Service {
             .find(|(k, _)| k == id)
             .map(|(_, v)| v.clone());
         let known = known.filter(|(e, _, _)| *e == epoch);
-        let mut stale: Vec<Value> = known.as_ref().map_or(vec![], |(_, _, s)| s.clone());
-        if truthy(previous) && previous != snapshot && !stale.contains(previous) {
-            stale.push(previous.clone());
-        }
-        if let Some((_, current, _)) = &known
-            && current != snapshot
-            && !stale.contains(&json!(current))
-        {
-            stale.push(json!(current));
+        let (current, mut stale) = known.map_or((None, vec![]), |(_, c, s)| (Some(c), s));
+        for old in [previous, current.as_deref()].into_iter().flatten() {
+            if !old.is_empty() && !stale.iter().any(|s| s == old) {
+                stale.push(old.to_owned());
+            }
         }
         stale.retain(|v| v != snapshot);
         let start = stale.len().saturating_sub(64);
@@ -500,47 +549,39 @@ impl Service {
         }
     }
 
+    /// Up to 50 entries of a playlist from `index` on.
+    async fn playlist_page(&self, path: &str, index: i64) -> Result<Page<Entry>, Error> {
+        let params = [
+            ("offset", index.to_string()),
+            ("limit", "50".into()),
+            (ITEM_TYPES.0, ITEM_TYPES.1.into()),
+        ];
+        Ok(self.spotify.get(path, &params).await?.unwrap_or_default())
+    }
+
     async fn confirm_playlist_removal(&self, id: &str, uri: &str, epoch: u64) -> Result<(), Error> {
         let path = format!("/playlists/{id}/items");
         for delay in [0.0, 0.2, 0.5] {
             if delay > 0.0 {
                 tokio::time::sleep(Duration::from_secs_f64(delay)).await;
             }
-            let (mut index, mut present) = (0usize, false);
+            let mut index = 0;
             while index <= 100_000 {
-                let params = [
-                    ("offset", json!(index)),
-                    ("limit", json!(50)),
-                    (ITEM_TYPES.0, json!(ITEM_TYPES.1)),
-                ];
-                let data = self.spotify.request("GET", &path, &params, None).await?;
+                let page = self.playlist_page(&path, index).await?;
                 self.check_epoch(epoch)?;
-                let Some(raw) = data
-                    .as_object()
-                    .and_then(|d| d.get("items"))
-                    .and_then(Value::as_array)
-                else {
-                    return Err(sp(
-                        "Spotify accepted the removal, but it could not be confirmed. Refresh the playlist before trying again.",
-                        "unconfirmed",
-                    ));
-                };
-                if raw
-                    .iter()
-                    .any(|w| get(&entry_item(w), "uri") == uri && entry_item(w).is_object())
-                {
-                    present = true;
+                if page.items.is_none() {
+                    return Err(sp(REMOVAL_UNCONFIRMED, "unconfirmed"));
                 }
-                if present {
+                if page.entries().any(|(_, entry)| entry.uri() == Some(uri)) {
                     break;
                 }
-                if !truthy(get(&data, "next")) {
+                if page.next.text().is_none() {
                     return Ok(());
                 }
-                if raw.is_empty() {
+                if page.len() == 0 {
                     break;
                 }
-                index += raw.len();
+                index += page.len();
             }
         }
         Err(sp(
@@ -562,7 +603,6 @@ impl Service {
     ) -> Result<Value, Error> {
         let epoch = self.catalog_identity();
         let (id, offset) = (item_id(id)?, offset_value(offset)?);
-        crate::sp::hashable(kind)?;
         let path = match kind.as_str() {
             Some("album") => format!("/albums/{id}/tracks"),
             Some("playlist") => format!("/playlists/{id}/items"),
@@ -579,12 +619,12 @@ impl Service {
                 move || async move {
                     // The artist discography has its own ten-item cap; the other collections still take thirty-item
                     // pages, easier with a controller.
-                    let mut params: Vec<(&str, Value)> =
-                        vec![("limit", json!(if kind == "artist" { 10 } else { 30 })), ("offset", json!(offset))];
+                    let limit = if kind == "artist" { 10 } else { 30 };
+                    let mut params = vec![("limit", limit.to_string()), ("offset", offset.to_string())];
                     if kind == "artist" {
-                        params.push(("include_groups", json!("album,single,appears_on,compilation")));
+                        params.push(("include_groups", "album,single,appears_on,compilation".into()));
                     }
-                    let mut info = json!({});
+                    let mut info = None;
                     let context = match ["album", "playlist"].contains(&kind.as_str()) {
                         true => json!(format!("spotify:{kind}:{id}")),
                         false => Value::Null,
@@ -594,51 +634,50 @@ impl Service {
                     let hidden = json!({"items": [], "next": null, "total": null, "contextUri": context,
                                         "editable": false, "restricted": true});
                     if kind == "playlist" {
-                        params.push((ITEM_TYPES.0, json!(ITEM_TYPES.1)));
+                        params.push((ITEM_TYPES.0, ITEM_TYPES.1.into()));
                         match this.playlist_info(&id, false).await {
-                            Ok(found) => info = found,
+                            Ok(found) => info = Some(found),
                             Err(e) if is_sp(&e) && code(&e) == "pending" => return Err(e),
                             Err(e) if is_sp(&e) && this.denied(&e) => return Ok(hidden),
                             Err(e) if is_sp(&e) => {}
                             Err(e) => return Err(e),
                         }
-                        if truthy(&info) && !truthy(get(&info, "editable")) {
-                            return merged(&hidden, &[("snapshotId", get(&info, "snapshot_id").clone())]);
+                        if let Some(info) = info.as_ref().filter(|info| !info.editable) {
+                            let mut hidden = hidden;
+                            hidden["snapshotId"] = json!(info.snapshot_id);
+                            return Ok(hidden);
                         }
                     }
-                    let data = match this.spotify.request("GET", &path, &params, None).await {
-                        Ok(data) => data,
+                    let page = match kind == "playlist" {
+                        true => this.spotify.get(&path, &params).await,
+                        false => {
+                            let page = this.spotify.get::<Page<Object>>(&path, &params).await;
+                            page.map(|page| page.map(Page::<Entry>::from))
+                        }
+                    };
+                    let page = match page {
+                        Ok(page) => page.unwrap_or_default(),
                         Err(e) if kind == "playlist" && is_sp(&e) && this.denied(&e) => return Ok(hidden),
                         Err(e) => return Err(e),
                     };
-                    let raw = iterate(or(oget(&data, "items")?, &json!([])))?;
                     let mut values = vec![];
-                    for (index, entry) in raw.iter().enumerate() {
-                        if !entry.is_object() {
+                    for (index, entry) in page.entries() {
+                        let Some(item) = entry.object().and_then(Object::item) else {
                             continue;
-                        }
-                        let source = match kind == "playlist" {
-                            true => entry_item(entry),
-                            false => entry.clone(),
                         };
-                        let mut item = media1(&source)?;
-                        if truthy(&item) {
-                            item["position"] = json!(offset + index as i64);
-                            if !context.is_null() {
-                                item["contextUri"] = context.clone();
-                            }
-                            values.push(item);
+                        let mut item = json!(item);
+                        item["position"] = json!(offset + index);
+                        if !context.is_null() {
+                            item["contextUri"] = context.clone();
                         }
+                        values.push(item);
                     }
-                    let next = match truthy(oget(&data, "next")?) && !raw.is_empty() {
-                        true => json!(offset + raw.len() as i64),
-                        false => Value::Null,
-                    };
-                    let mut result = json!({"items": values, "next": next, "total": oget(&data, "total")?,
+                    let next = page.more().then_some(offset + page.len());
+                    let mut result = json!({"items": values, "next": next, "total": *page.total,
                                             "contextUri": context});
                     if kind == "playlist" {
-                        result["snapshotId"] = get(&info, "snapshot_id").clone();
-                        result["editable"] = info.get("editable").cloned().unwrap_or(json!(false));
+                        result["snapshotId"] = json!(info.as_ref().and_then(|i| i.snapshot_id.as_ref()));
+                        result["editable"] = json!(info.is_some_and(|info| info.editable));
                     }
                     Ok(result)
                 },
@@ -667,26 +706,17 @@ impl Service {
             .cached(
                 &format!("saved:{joined}"),
                 move || async move {
-                    let flags = this
-                        .spotify
-                        .request(
-                            "GET",
-                            "/me/library/contains",
-                            &[("uris", json!(values.join(",")))],
-                            None,
-                        )
+                    let uris = [("uris", values.join(","))];
+                    let api = &this.spotify;
+                    let flags = api
+                        .request("GET", "/me/library/contains", &uris, None)
                         .await?;
-                    let valid = flags.as_array().is_some_and(|f| {
-                        f.len() == values.len() && f.iter().all(Value::is_boolean)
-                    });
-                    if !valid {
+                    let flags = serde_json::from_value::<Vec<bool>>(flags).ok();
+                    let Some(flags) = flags.filter(|flags| flags.len() == values.len()) else {
                         return Err(spe("Spotify returned invalid library state."));
-                    }
-                    let states: Map<String, Value> = values
-                        .iter()
-                        .cloned()
-                        .zip(flags.as_array().expect("checked above").iter().cloned())
-                        .collect();
+                    };
+                    let flags = flags.into_iter().map(Value::Bool);
+                    let states: Map<String, Value> = values.into_iter().zip(flags).collect();
                     Ok(json!({"states": states}))
                 },
                 30.0,
@@ -706,7 +736,7 @@ impl Service {
         )?;
         let single = uri.starts_with("spotify:track:") || uri.starts_with("spotify:episode:");
         let context = get(value, "contextUri");
-        let mut body = if truthy(context) {
+        let mut body = if !(context.is_null() || context == "") {
             let context = uri_value(context, &["album", "playlist"])?;
             if !single {
                 return Err(spe("Choose a track from this collection."));
@@ -724,39 +754,31 @@ impl Service {
             // a page boundary still has a queue.
             while uris.len() < 100 && pages < 4 {
                 let params = [
-                    ("offset", json!(index)),
-                    ("limit", json!(50.min(100 - uris.len()))),
+                    ("offset", index.to_string()),
+                    ("limit", 50.min(100 - uris.len()).to_string()),
                 ];
-                let data = self
+                let page: Page<Entry> = self
                     .spotify
-                    .request("GET", "/me/tracks", &params, None)
-                    .await?;
+                    .get("/me/tracks", &params)
+                    .await?
+                    .unwrap_or_default();
                 self.check_epoch(epoch)?;
-                let raw = iterate(or(oget(&data, "items")?, &json!([])))?;
-                if pages == 0 {
-                    let first = raw.first();
-                    let matches = first.is_some_and(|f| {
-                        f.is_object() && get(or(get(f, "track"), &json!({})), "uri") == uri.as_str()
-                    });
-                    if !matches {
-                        return Err(sp(
-                            "Liked Songs changed. Refresh the list and choose the track again.",
-                            "conflict",
-                        ));
+                let first = page.entries().find(|(index, _)| *index == 0);
+                if pages == 0 && first.and_then(|(_, entry)| entry.uri()) != Some(uri.as_str()) {
+                    return Err(sp(
+                        "Liked Songs changed. Refresh the list and choose the track again.",
+                        "conflict",
+                    ));
+                }
+                for (_, entry) in page.entries() {
+                    let item = entry.object().and_then(Object::item);
+                    if let Some(item) = item.filter(|item| item.playable) {
+                        uris.push(uri_value(&json!(item.uri), &["track"])?);
                     }
                 }
-                for entry in &raw {
-                    let item = media1(match entry.is_object() {
-                        true => get(entry, "track"),
-                        false => &Value::Null,
-                    })?;
-                    if truthy(&item) && truthy(&item["playable"]) {
-                        uris.push(uri_value(&item["uri"], &["track"])?);
-                    }
-                }
-                index += raw.len() as i64;
+                index += page.len();
                 pages += 1;
-                if raw.is_empty() || !truthy(oget(&data, "next")?) {
+                if !page.more() {
                     break;
                 }
             }
@@ -780,7 +802,7 @@ impl Service {
             json!({"context_uri": uri})
         };
         if let Some(position) = map.get("positionMs") {
-            let Some(position) = int(position).filter(|p| (0..=604_800_000).contains(p)) else {
+            let Some(position) = position.as_i64().filter(|p| (0..=604_800_000).contains(p)) else {
                 return Err(spe("Invalid episode playback position."));
             };
             body["position_ms"] = json!(position);
@@ -801,7 +823,7 @@ impl Service {
             let public = value.get("public").cloned().unwrap_or(json!(false));
             let valid = name
                 .as_str()
-                .is_some_and(|n| (1..=100).contains(&crate::py::strip(n).chars().count()))
+                .is_some_and(|n| (1..=100).contains(&n.trim().chars().count()))
                 && description
                     .as_str()
                     .is_some_and(|d| d.chars().count() <= 300)
@@ -809,28 +831,25 @@ impl Service {
             if !valid {
                 return Err(spe("Enter a playlist name of 1–100 characters."));
             }
-            let body = json!({"name": crate::py::strip(name.as_str().expect("checked above")),
+            let body = json!({"name": name.as_str().expect("checked above").trim(),
                               "description": description, "public": public});
             let data = self
                 .spotify
                 .request("POST", "/me/playlists", &[], Some(&body))
                 .await?;
             self.check_epoch(epoch)?;
-            if data.is_object() && truthy(get(&data, "id")) {
-                let id = str_of_marked(get(&data, "id"));
-                self.remember_playlist_version(&id, get(&data, "snapshot_id"), &Value::Null);
+            // the playlist exists now, whatever the answer looks like
+            let made = Maybe::<Object>::read(data).0.unwrap_or_default();
+            if let Some(id) = made.id.text() {
+                self.remember_playlist_version(id, made.snapshot_id.as_deref(), None);
             }
             self.invalidate_after_command("library", &Value::Null);
-            let snapshot = match truthy(&data) {
-                true => oget(&data, "snapshot_id")?.clone(),
-                false => Value::Null,
-            };
-            return Ok(json!({"item": media1(&data)?, "snapshotId": snapshot}));
+            return Ok(json!({"item": made.item(), "snapshotId": *made.snapshot_id}));
         }
         let id = item_id(get(value, "id"))?;
         let info = self.playlist_info(&id, true).await?;
         self.check_epoch(epoch)?;
-        if !truthy(&info["editable"]) {
+        if !info.editable {
             return Err(sp(
                 "You can edit only your playlists or playlists you collaborate on.",
                 "restricted",
@@ -851,49 +870,31 @@ impl Service {
                 .collect::<Result<Vec<String>, Error>>()?;
             ("POST", json!({"uris": uris}))
         } else {
-            let snapshot = get(value, "snapshotId");
-            let valid = snapshot
-                .as_str()
-                .is_some_and(|s| (1..=512).contains(&s.chars().count()))
-                && crate::py::eq(snapshot, get(&info, "snapshot_id"));
-            if !valid {
+            let snapshot = get(value, "snapshotId").as_str().unwrap_or("").to_owned();
+            if !(1..=512).contains(&snapshot.chars().count())
+                || info.snapshot_id.as_ref() != Some(&snapshot)
+            {
                 return Err(sp(CHANGED, "conflict"));
             }
-            let snapshot = snapshot.as_str().expect("checked above").to_owned();
             let position = offset_value(get(value, "position"))?;
-            let items = or(get(&info, "items"), or(get(&info, "tracks"), &json!({}))).clone();
-            let total = oget(&items, "total")?;
-            let Some(total) = int(total).filter(|t| position < *t) else {
+            let Some(total) = info.total.filter(|total| position < *total) else {
                 return Err(sp(CHANGED, "conflict"));
             };
             if action == "remove" {
                 let uri = uri_value(get(value, "uri"), &["track", "episode"])?;
                 // The API documents removal by URI, which removes every occurrence: an ambiguous duplicate is refused
                 // rather than sending an undocumented positions property that may be ignored.
-                let (mut index, mut occurrences, mut selected) = (0i64, 0, Value::Null);
+                let (mut index, mut occurrences, mut selected) = (0, 0, false);
                 while index < total {
-                    let params = [
-                        ("offset", json!(index)),
-                        ("limit", json!(50)),
-                        (ITEM_TYPES.0, json!(ITEM_TYPES.1)),
-                    ];
-                    let entry = self.spotify.request("GET", &path, &params, None).await?;
+                    let page = self.playlist_page(&path, index).await?;
                     self.check_epoch(epoch)?;
-                    let raw = iterate(or(oget(&entry, "items")?, &json!([])))?;
-                    if raw.is_empty() {
+                    if page.len() == 0 {
                         return Err(sp(CHANGED, "conflict"));
                     }
-                    for (relative, wrapper) in raw.iter().enumerate() {
-                        let found = entry_item(wrapper);
-                        let found_uri = match found.is_object() {
-                            true => get(&found, "uri").clone(),
-                            false => Value::Null,
-                        };
-                        if found_uri == uri.as_str() {
+                    for (relative, entry) in page.entries() {
+                        if entry.uri() == Some(uri.as_str()) {
                             occurrences += 1;
-                        }
-                        if index + relative as i64 == position {
-                            selected = found_uri;
+                            selected |= index + relative == position;
                         }
                     }
                     if occurrences > 1 {
@@ -902,14 +903,11 @@ impl Service {
                             "unsupported",
                         ));
                     }
-                    index += raw.len() as i64;
+                    index += page.len();
                 }
                 let latest = self.playlist_info(&id, true).await?;
                 self.check_epoch(epoch)?;
-                if selected != uri.as_str()
-                    || occurrences != 1
-                    || get(&latest, "snapshot_id") != snapshot.as_str()
-                {
+                if !selected || occurrences != 1 || latest.snapshot_id.as_ref() != Some(&snapshot) {
                     return Err(sp(CHANGED, "conflict"));
                 }
                 let body = json!({"items": [{"uri": uri}], "snapshot_id": snapshot});
@@ -936,11 +934,9 @@ impl Service {
             .request(method, &path, &[], Some(&body))
             .await?;
         self.check_epoch(epoch)?;
-        let snapshot = match truthy(&data) {
-            true => oget(&data, "snapshot_id")?.clone(),
-            false => Value::Null,
-        };
-        self.remember_playlist_version(&id, &snapshot, get(&info, "snapshot_id"));
+        let changed = Maybe::<Object>::read(data).0.unwrap_or_default();
+        let snapshot = changed.snapshot_id.0;
+        self.remember_playlist_version(&id, snapshot.as_deref(), info.snapshot_id.as_deref());
         self.invalidate_after_command("library", &Value::Null);
         if let Some(uri) = removed
             && let Err(e) = self.confirm_playlist_removal(&id, &uri, epoch).await
@@ -949,7 +945,7 @@ impl Service {
                 return Err(e);
             }
             return Err(sp_retry(
-                "Spotify accepted the removal, but it could not be confirmed. Refresh the playlist before trying again.",
+                REMOVAL_UNCONFIRMED,
                 "unconfirmed",
                 retry_after(&e),
             ));
@@ -985,7 +981,7 @@ impl Service {
 
     pub async fn timer(self: &Rc<Self>, minutes: &Value) -> Result<Value, Error> {
         self.catalog_identity();
-        let Some(minutes) = int(minutes).filter(|m| (0..=240).contains(m)) else {
+        let Some(minutes) = minutes.as_i64().filter(|m| (0..=240).contains(m)) else {
             return Err(spe(
                 "Choose a sleep timer from 1 to 240 minutes, or 0 to cancel.",
             ));
@@ -1020,7 +1016,7 @@ impl Service {
         let this = self.clone();
         let result = crate::service::caught(async move {
             while !this.closed.get() && epoch == this.spotify.epoch() {
-                let remaining = int(&this.timer_status()["remaining"]).unwrap_or(0);
+                let remaining = this.timer_status()["remaining"].as_i64().unwrap_or(0);
                 if remaining <= 0 {
                     break;
                 }
@@ -1071,16 +1067,16 @@ mod tests {
 
     #[test]
     fn playlist_entries_read_item_then_track() {
-        assert_eq!(
-            entry_item(&json!({"item": null, "track": {"uri": "x"}})),
-            Value::Null
-        );
-        assert_eq!(
-            entry_item(&json!({"track": {"uri": "x"}})),
-            json!({"uri": "x"})
-        );
-        assert_eq!(entry_item(&json!(5)), Value::Null);
-        assert!(merged(&json!([1]), &[]).is_err());
+        let uri = |entry: Value| {
+            let entry = Maybe::<Entry>::read(entry).0?;
+            entry.uri().map(str::to_owned)
+        };
+        let (x, y) = (json!({"uri": "x"}), json!({"uri": "y"}));
+        assert_eq!(uri(json!({"item": x, "track": y})), Some("x".into()));
+        assert_eq!(uri(json!({"track": y})), Some("y".into()));
+        assert_eq!(uri(json!({"item": null, "track": y})), Some("y".into()));
+        assert_eq!(uri(json!({"item": null, "track": null})), None);
+        assert_eq!(uri(json!(5)), None);
     }
 
     fn service(dir: &crate::testing::Scratch) -> Rc<Service> {
@@ -1200,7 +1196,7 @@ mod tests {
         let removed = || (200, json!({"snapshot_id": "v2"}));
         let sent = || {
             vec![format!(
-                r#"DELETE /playlists/{LIST}/items {{"items": [{{"uri": "{SONG}"}}], "snapshot_id": "v1"}}"#
+                r#"DELETE /playlists/{LIST}/items {{"items":[{{"uri":"{SONG}"}}],"snapshot_id":"v1"}}"#
             )]
         };
         let gone = songs("item", &[OTHER]);

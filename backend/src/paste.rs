@@ -280,7 +280,7 @@ impl PhonePaste {
                 )
             }
             false => (
-                crate::spotify::dumps_ascii(&body).into_bytes(),
+                crate::sp::dumps_ascii(&body).into_bytes(),
                 "default-src 'none'; frame-ancestors 'none'".to_owned(),
                 "application/json",
             ),

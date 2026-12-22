@@ -12,16 +12,19 @@ use std::time::Duration;
 
 use crate::py::truthy;
 use dk::Error;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::audio::AudioMixer;
-use crate::media::{device, local_media, media1, or, playback, uri_value};
+use crate::media::{
+    ConnectDevice, Entity, Image, List, LocalState, Maybe, Object, PlayerState, image, uri_value,
+};
 use crate::paste::PhonePaste;
 use crate::router::{Kind, Player};
 use crate::soloist::Event;
-use crate::sp::{code, get, int, is_sp, mono, now_ms, real, retry_after, sp, spe, trunc};
+use crate::sp::{code, get, int, is_sp, mono, now_ms, or, real, retry_after, sp, spe, trunc};
 use crate::spotify::Spotify;
 
 const DEVICE_SELECTION_TIMEOUT: f64 = 20.0;
@@ -139,7 +142,37 @@ type Identity = (u64, u64, String);
 type QuickError = ((u64, u64), Error, f64);
 /// A playlist's acknowledged version: the account epoch, the current snapshot and the stale ones Spotify may still
 /// report.
-pub(crate) type PlaylistVersion = (u64, String, Vec<Value>);
+pub(crate) type PlaylistVersion = (u64, String, Vec<String>);
+
+/// `GET /me`.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Profile {
+    id: Maybe<String>,
+    display_name: Maybe<String>,
+    images: List<Image>,
+}
+
+/// `GET /me/player/devices`.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Devices {
+    devices: List<ConnectDevice>,
+}
+
+/// `GET /me/player/queue`.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Queue {
+    queue: List<Object>,
+}
+
+/// An entry of the local player's queue.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Upcoming {
+    item: Maybe<Entity>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Quick {
@@ -1283,8 +1316,12 @@ impl Service {
         if matches {
             *self.local_device_id.borrow_mut() = id.clone();
         }
-        let device_id = or(&self.local_device_id.borrow(), &json!(self.local_device())).clone();
-        let state = crate::media::local_playback(&data, &device_id)?;
+        let device_id = self.local_device_id.borrow().clone();
+        let device_id = device_id.as_str().filter(|id| !id.is_empty());
+        let local = Maybe::<LocalState>::read(data.clone())
+            .0
+            .unwrap_or_default();
+        let state = json!(local.playback(device_id.unwrap_or(self.local_device())));
         let pending = self.accepted_playback.borrow().clone();
         if let Some(pending) = &pending
             && pending.epoch == self.spotify.epoch()
@@ -1302,34 +1339,32 @@ impl Service {
 
     pub(crate) async fn profile_load(self: Rc<Self>) -> Result<Value, Error> {
         let epoch = self.spotify.epoch();
-        let data = self.spotify.request("GET", "/me", &[], None).await?;
+        let profile: Profile = self.spotify.get("/me", &[]).await?.unwrap_or_default();
         self.check_epoch(epoch)?;
         self.cloud_ready_at.set(Some(mono()));
         let saved = self.spotify.store.get("catalog_account_id");
-        let id = crate::sp::oget(&data, "id")?.clone();
-        if truthy(&id) && !crate::py::eq(&id, &saved) {
+        if let Some(id) = profile.id.text()
+            && saved != id
+        {
             if truthy(&saved) {
                 self.clear_personal_data().await?;
             }
             self.spotify
                 .store
-                .update(&[("catalog_account_id", id.clone())])?;
+                .update(&[("catalog_account_id", json!(id))])?;
         }
-        let name = or(get(&data, "display_name"), &json!("Spotify listener")).clone();
-        Ok(json!({"id": id, "name": name, "image": crate::media::image(&data)?}))
+        let name = profile.display_name.text().unwrap_or("Spotify listener");
+        Ok(json!({"id": *profile.id, "name": name, "image": image(&profile.images)}))
     }
 
+    /// What Spotify says plays, null while nothing does.
     async fn remote_playback(&self) -> Result<Value, Error> {
-        let data = self
+        let types = [("additional_types", "track,episode".into())];
+        let state = self
             .spotify
-            .request(
-                "GET",
-                "/me/player",
-                &[("additional_types", json!("track,episode"))],
-                None,
-            )
+            .get::<PlayerState>("/me/player", &types)
             .await?;
-        playback(&data)
+        Ok(json!(state.map(|state| state.playback())))
     }
 
     async fn playback_load(self: Rc<Self>) -> Result<Value, Error> {
@@ -1784,20 +1819,13 @@ impl Service {
             .cached(
                 "devices",
                 move || async move {
-                    let data = this
+                    let found = this
                         .spotify
-                        .request("GET", "/me/player/devices", &[], None)
+                        .get::<Devices>("/me/player/devices", &[])
                         .await?;
-                    let list = match data.as_object() {
-                        Some(map) => map.get("devices").cloned().unwrap_or(json!([])),
-                        None => return Err(crate::sp::attribute_error(&data, "get")),
-                    };
-                    let items: Vec<Value> = crate::media::iterate(&list)?
-                        .iter()
-                        .map(device)
-                        .filter(truthy)
-                        .collect();
-                    Ok(Value::Array(items))
+                    let found = found.unwrap_or_default().devices;
+                    let devices: Vec<_> = found.each().filter_map(ConnectDevice::device).collect();
+                    Ok(json!(devices))
                 },
                 3.0,
             )
@@ -1841,37 +1869,19 @@ impl Service {
         if truthy(&self.owned_playback(&Value::Null, false)?)
             && let Some(queue) = self.player.local_queue()
         {
-            let mut items = vec![];
-            for entry in crate::media::iterate(&queue)? {
-                if entry.is_object() {
-                    let item = local_media(get(&entry, "item"))?;
-                    if truthy(&item) {
-                        items.push(item);
-                    }
-                }
-            }
-            return Ok(Value::Array(items));
+            let queue = List::<Upcoming>::read(queue);
+            let entities = queue.each().filter_map(|entry| entry.item.as_ref());
+            return Ok(json!(entities.filter_map(Entity::item).collect::<Vec<_>>()));
         }
         let this = self.clone();
         self.cached(
             "queue",
             move || async move {
-                let data = this
-                    .spotify
-                    .request("GET", "/me/player/queue", &[], None)
-                    .await?;
-                let list = match crate::sp::or_empty(&data) {
-                    Some(map) => map.get("queue").cloned().unwrap_or(json!([])),
-                    None => return Err(crate::sp::attribute_error(&data, "get")),
-                };
-                let mut items = vec![];
-                for entry in crate::media::iterate(&list)? {
-                    let item = media1(&entry)?;
-                    if truthy(&item) {
-                        items.push(item);
-                    }
-                }
-                Ok(Value::Array(items))
+                let queue = this.spotify.get::<Queue>("/me/player/queue", &[]).await?;
+                let queue = queue.unwrap_or_default().queue;
+                Ok(json!(
+                    queue.each().filter_map(Object::item).collect::<Vec<_>>()
+                ))
             },
             8.0,
         )
@@ -1909,13 +1919,13 @@ impl Service {
         let epoch = self.spotify.epoch();
         let name = command.as_str().unwrap_or("");
         let (mut method, mut path) = ("PUT", "/me/player/".to_owned());
-        let mut params: Vec<(String, Value)> = vec![];
+        let mut params: Vec<(&str, String)> = vec![];
         let mut body: Option<Value> = None;
         let mut state = Value::Null;
         let mut active = Value::Null;
         if crate::sp::one_of(command, &["save", "unsave"]) {
             path = "/me/library".into();
-            params.push(("uris".into(), json!(uri_value(value, crate::media::KINDS)?)));
+            params.push(("uris", uri_value(value, crate::media::KINDS)?));
             method = if name == "save" { "PUT" } else { "DELETE" };
         } else {
             // Each action goes to the device the last confirmed snapshot showed.
@@ -1936,8 +1946,11 @@ impl Service {
                     "no_device",
                 ));
             }
-            if active["id"] != self.local_device() {
-                params.push(("device_id".into(), active["id"].clone()));
+            if let Some(id) = active["id"]
+                .as_str()
+                .filter(|id| *id != self.local_device())
+            {
+                params.push(("device_id", id.to_owned()));
             }
             match name {
                 "pause" | "resume" | "next" | "previous" => {
@@ -1960,10 +1973,7 @@ impl Service {
                 "queue" => {
                     method = "POST";
                     path += "queue";
-                    params.push((
-                        "uri".into(),
-                        json!(uri_value(value, &["track", "episode"])?),
-                    ));
+                    params.push(("uri", uri_value(value, &["track", "episode"])?));
                 }
                 "volume" | "seek" => {
                     let max = match name == "volume" {
@@ -1993,18 +2003,15 @@ impl Service {
                     } else {
                         "position_ms"
                     };
-                    params.push((key.into(), json!(trunc(value))));
+                    params.push((key, trunc(value).to_string()));
                 }
                 "shuffle" if value.is_boolean() => {
                     path += "shuffle";
-                    params.push((
-                        "state".into(),
-                        json!(value.as_bool().expect("a bool").to_string()),
-                    ));
+                    params.push(("state", value.to_string()));
                 }
                 "repeat" if crate::sp::one_of(value, &["off", "context", "track"]) => {
                     path += "repeat";
-                    params.push(("state".into(), value.clone()));
+                    params.push(("state", value.as_str().expect("checked above").to_owned()));
                 }
                 _ => return Err(spe("Unsupported playback command.")),
             }
@@ -2026,17 +2033,15 @@ impl Service {
                         }
                         let remote = self.remote_playback().await?;
                         let mapped = self.owned_playback(&remote, false)?;
-                        let mapped_id = field(field(&mapped, "device"), "id").clone();
-                        if mapped_id.is_null() || mapped_id == self.local_device() {
+                        let mapped_id = field(field(&mapped, "device"), "id").as_str();
+                        let Some(id) = mapped_id.filter(|id| *id != self.local_device()) else {
                             return Err(sp(
                                 "Spotify has not identified the local playback device yet. Refresh playback and retry.",
                                 "no_device",
                             ));
-                        }
-                        match params.iter_mut().find(|(k, _)| k == "device_id") {
-                            Some(entry) => entry.1 = mapped_id,
-                            None => params.insert(0, ("device_id".into(), mapped_id)),
-                        }
+                        };
+                        // the local player's own name was left out of the parameters above
+                        params.insert(0, ("device_id", id.to_owned()));
                     }
                 }
                 Err(e) => return Err(e), // never replay an unconfirmed local write through the cloud
@@ -2044,10 +2049,6 @@ impl Service {
         }
         if !used_local {
             self.check_epoch(epoch)?;
-            let params: Vec<(&str, Value)> = params
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.clone()))
-                .collect();
             self.spotify
                 .request(method, &path, &params, body.as_ref())
                 .await?;
@@ -2204,8 +2205,17 @@ mod tests {
                "device": {"id": "phone", "name": "Phone", "is_active": true, "volume_percent": 80}})
     }
 
+    fn remote(data: &Value) -> Value {
+        json!(
+            Maybe::<PlayerState>::read(data.clone())
+                .0
+                .unwrap()
+                .playback()
+        )
+    }
+
     fn show(service: &Service, data: &Value) {
-        service.cache_set("playback", (mono() + 10.0, playback(data).unwrap()));
+        service.cache_set("playback", (mono() + 10.0, remote(data)));
     }
 
     async fn play_here(service: &Service, server: &Server) {
@@ -2250,7 +2260,7 @@ mod tests {
             // after the grace Spotify is believed again
             let accepted = || service.accepted_playback.borrow_mut();
             accepted().as_mut().unwrap().until = 0.0;
-            let state = playback(&on_phone()).unwrap();
+            let state = remote(&on_phone());
             let read = service.reconcile_playback(&state, service.generation.get());
             assert_eq!(read["playing"], json!(true));
         });
@@ -2424,7 +2434,7 @@ mod tests {
             mixer.set_volume(&json!(40)).await.unwrap();
             let refused = service.audio(&json!("balance"), &json!(80)).await;
             assert_eq!(refused.unwrap_err().message(), BALANCE_HERE_ONLY);
-            let phone = playback(&on_phone()).unwrap();
+            let phone = remote(&on_phone());
             let identity = service.identity();
             service.sync_balance(&phone, identity).await.unwrap();
             assert_eq!(pipewire.gain(10), 1.0);
@@ -2467,7 +2477,7 @@ mod tests {
             assert_eq!(state["deviceSelection"]["pending"], json!(false));
             assert_eq!(state["deviceSelection"]["error"], Value::Null);
         });
-        let sent = r#"PUT /me/player {"device_ids": ["tv"], "play": false}"#;
+        let sent = r#"PUT /me/player {"device_ids":["tv"],"play":false}"#;
         assert_eq!(fake.writes(), [sent]);
     }
 

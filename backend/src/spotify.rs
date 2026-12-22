@@ -10,9 +10,10 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::py::truthy;
+use crate::py::{str_of_marked, truthy};
 use dk::Error;
 use dk::net::{NetError, Options, Redirects, Response};
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
@@ -101,20 +102,50 @@ pub fn py_int(text: &str) -> Option<i64> {
     Some(value.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
 }
 
-/// `json.dumps(body)`: Python's defaults, `", "`, `": "` and non-ASCII as `\uXXXX`.
-pub fn dumps_ascii(value: &Value) -> String {
-    let mut out = String::new();
-    for c in dk::json::dumps(value, None).chars() {
-        if c.is_ascii() {
-            out.push(c);
-        } else {
-            let mut units = [0u16; 2];
-            for unit in c.encode_utf16(&mut units) {
-                out.push_str(&format!("\\u{unit:04x}"));
-            }
-        }
+/// The JSON of an answer.
+fn json_of(body: &[u8]) -> Result<Value, serde_json::Error> {
+    let body = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
+    serde_json::from_slice(body).or_else(|_| serde_json::from_slice(&whole_characters(body)))
+}
+
+/// The JSON with each half of a character (`"\ud83d"` without its other half: a description cut inside an emoji) as
+/// U+FFFD. serde_json refuses such a text, and one description would cost the whole page.
+fn whole_characters(body: &[u8]) -> Vec<u8> {
+    let unit = |at: usize| {
+        let digits = body.get(at..at + 6)?.strip_prefix(b"\\u")?;
+        u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+    };
+    let (mut out, mut at) = (Vec::with_capacity(body.len()), 0);
+    while at < body.len() {
+        let (size, half) = match (unit(at), unit(at + 6)) {
+            (Some(0xd800..=0xdbff), Some(0xdc00..=0xdfff)) => (12, false),
+            (Some(0xd800..=0xdfff), _) => (6, true),
+            _ if body[at] == b'\\' => (2, false),
+            _ => (1, false),
+        };
+        let end = body.len().min(at + size);
+        out.extend_from_slice(if half { b"\\ufffd" } else { &body[at..end] });
+        at = end;
     }
     out
+}
+
+/// An answer of the Web API as `T`, or None for an empty one (204 while nothing plays). A `T` made of `Maybe` fields
+/// takes every object, whatever Spotify leaves out or adds.
+pub fn read<T: DeserializeOwned>(data: Value) -> Result<Option<T>, Error> {
+    match data {
+        Value::Null => Ok(None),
+        Value::Object(map) if map.is_empty() => Ok(None),
+        // serde would also fill a struct from an array, by position
+        Value::Object(_) => serde_json::from_value(data)
+            .map(Some)
+            .map_err(|_| invalid_answer()),
+        _ => Err(invalid_answer()),
+    }
+}
+
+fn invalid_answer() -> Error {
+    spe("Spotify returned an invalid response. Please try again.")
 }
 
 /// The answer of the transport: status, headers and the JSON (null for none or for a Web API write).
@@ -197,7 +228,7 @@ fn read_answer(
     if !(200..300).contains(&status) {
         // Error bodies can echo OAuth values, so only the machine-readable code is kept.
         let raw = &response.body[..response.body.len().min(8192)];
-        let data = crate::sp::loads_bytes(raw).unwrap_or_else(|_| json!({}));
+        let data = json_of(raw).unwrap_or_else(|_| json!({}));
         return Ok(Answer {
             status,
             headers,
@@ -224,11 +255,9 @@ fn read_answer(
             data: Value::Null,
         });
     }
-    let raw = crate::sp::strip_bytes(&response.body);
-    let data = match raw.is_empty() {
+    let data = match response.body.trim_ascii().is_empty() {
         true => Value::Null,
-        false => crate::sp::loads_bytes(&response.body)
-            .map_err(|_| spe("Spotify returned an invalid response. Please try again."))?,
+        false => json_of(&response.body).map_err(|_| invalid_answer())?,
     };
     Ok(Answer {
         status,
@@ -730,9 +759,9 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
 
     async fn refresh(&self, epoch: u64, client: &Value, old: &Value) -> Result<String, Error> {
         let body = crate::sp::urlencode(&[
-            ("grant_type".to_owned(), json!("refresh_token")),
-            ("refresh_token".to_owned(), old.clone()),
-            ("client_id".to_owned(), client.clone()),
+            ("grant_type", "refresh_token".into()),
+            ("refresh_token", str_of_marked(old)),
+            ("client_id", str_of_marked(client)),
         ]);
         let answer = http(
             "POST",
@@ -810,10 +839,9 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
     fn check(&self, answer: &Answer, data: &Value) -> Result<(), Error> {
         match answer.status {
             429 => {
-                let delay = answer
-                    .header("retry-after")
-                    .map_or(Some(60), py_int)
-                    .map_or(60, |d| d.clamp(1, 86400));
+                let delay = answer.header("retry-after");
+                let delay = delay.and_then(|d| d.trim().parse().ok());
+                let delay: i64 = delay.unwrap_or(60).clamp(1, 86400);
                 self.backoff_until.set(mono() + delay as f64);
                 Err(sp_retry(
                     format!("Spotify's request limit was reached. Try again in {delay} seconds."),
@@ -849,12 +877,21 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
         }
     }
 
-    /// `request(method, path, params, body)` of the Web API: the JSON answer.
+    /// What the Web API has at `path`, or None for an empty answer.
+    pub async fn get<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        params: &[(&str, String)],
+    ) -> Result<Option<T>, Error> {
+        read(self.request("GET", path, params, None).await?)
+    }
+
+    /// One request of the Web API and its JSON answer.
     pub async fn request(
         &self,
         method: &str,
         path: &str,
-        params: &[(&str, Value)],
+        params: &[(&str, String)],
         body: Option<&Value>,
     ) -> Result<Value, Error> {
         if !path.starts_with('/') || path.contains('?') || path.contains("..") {
@@ -862,15 +899,11 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
         }
         self.check_backoff()?;
         let epoch = self.epoch.get();
-        let params: Vec<(String, Value)> = params
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), v.clone()))
-            .collect();
         let url = match params.is_empty() {
             true => format!("{API}{path}"),
-            false => format!("{API}{path}?{}", crate::sp::urlencode(&params)),
+            false => format!("{API}{path}?{}", crate::sp::urlencode(params)),
         };
-        let payload = body.map(dumps_ascii);
+        let payload = body.map(Value::to_string);
         for attempt in 0..2 {
             let token = self.token().await?;
             let authorization = format!("Bearer {token}");
@@ -1237,10 +1270,6 @@ pub(crate) mod tests {
         assert_eq!(py_int("_1"), None);
         assert_eq!(py_int("1_"), None);
         assert_eq!(py_int("x"), None);
-        assert_eq!(
-            dumps_ascii(&json!({"n": "ć😀", "a": [1, 2.5]})),
-            r#"{"n": "\u0107\ud83d\ude00", "a": [1, 2.5]}"#
-        );
     }
 
     /// How many seconds the saved access token still works.
@@ -1574,6 +1603,23 @@ pub(crate) mod tests {
             assert_eq!(refused.header("Retry-After"), Some("7"));
             let page = read("GET", "/me", status, "<html>").unwrap();
             assert_eq!((page.status, page.data), (status, json!({})));
+        }
+    }
+
+    #[test]
+    fn half_of_a_character_costs_only_itself() {
+        let body = r#"{"a": "x\ud83d", "b": "\ude00\\ud83d", "c": "\ud83d\ude00\ud83dz", "d": "ż\n\u0107"}"#;
+        assert_eq!(
+            read("GET", "/me", 200, body).unwrap().data,
+            json!({"a": "x\u{fffd}", "b": "\u{fffd}\\ud83d", "c": "😀\u{fffd}z", "d": "ż\nć"})
+        );
+        for broken in [
+            r#"{"a": "\ud83"#,
+            r#"{"a": "\ud83d"#,
+            r#"{"a": "\"#,
+            r#"["\uzzzz"]"#,
+        ] {
+            assert!(read("GET", "/me", 200, broken).is_err(), "{broken}");
         }
     }
 

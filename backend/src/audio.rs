@@ -149,7 +149,7 @@ fn dumps_sorted(value: &Value) -> String {
             other => other.clone(),
         }
     }
-    crate::spotify::dumps_ascii(&sorted(value))
+    crate::sp::dumps_ascii(&sorted(value))
 }
 
 /// A stream the balance may change.
@@ -638,7 +638,7 @@ impl AudioMixer {
     fn save(&self, settings: &[(&str, Value)]) -> Result<(), Error> {
         let ledger = self.ledger();
         if self.records.borrow().len() > MAX_RECORDS
-            || crate::spotify::dumps_ascii(&ledger).len() > MAX_LEDGER_BYTES
+            || crate::sp::dumps_ascii(&ledger).len() > MAX_LEDGER_BYTES
         {
             return Err(audio(
                 "Too many audio streams to control safely. Close unused audio applications and retry.",

@@ -304,13 +304,13 @@ fn write_compact(out: &mut String, value: &Value) {
                 if i > 0 {
                     out.push(',');
                 }
-                out.push_str(&crate::spotify::dumps_ascii(&Value::String(k.clone())));
+                out.push_str(&crate::sp::dumps_ascii(&Value::String(k.clone())));
                 out.push(':');
                 write_compact(out, v);
             }
             out.push('}');
         }
-        other => out.push_str(&crate::spotify::dumps_ascii(other)),
+        other => out.push_str(&crate::sp::dumps_ascii(other)),
     }
 }
 

@@ -238,7 +238,9 @@ pub fn convert_state(props: &Value, name: &Value, revision: i64, received: f64) 
     let meta = Value::Object(meta);
     let uri = track_uri(get(&meta, "xesam:url"));
     let duration = thousandths(get(&meta, "mpris:length"));
-    let artists = crate::media::iterate(crate::media::or(get(&meta, "xesam:artist"), &json!([])))
+    let artists = get(&meta, "xesam:artist")
+        .as_array()
+        .cloned()
         .unwrap_or_default();
     let cover = match get(&meta, "mpris:artUrl").as_str() {
         Some(url) if url.starts_with("https://") => json!([{"url": url}]),
@@ -630,8 +632,8 @@ impl FlatpakPlayer {
     }
 
     pub fn observe_remote(&self, state: &Value) -> Result<(), Error> {
-        let active = crate::media::or(
-            crate::sp::oget(crate::media::or(state, &json!({})), "device")?,
+        let active = crate::sp::or(
+            crate::sp::oget(crate::sp::or(state, &json!({})), "device")?,
             &json!({}),
         )
         .clone();
@@ -639,14 +641,14 @@ impl FlatpakPlayer {
             return Ok(());
         }
         let props = self.props.borrow().clone();
-        let meta = crate::media::or(get(&props, "Metadata"), &json!({})).clone();
+        let meta = crate::sp::or(get(&props, "Metadata"), &json!({})).clone();
         let uri = track_uri(crate::sp::oget(&meta, "xesam:url")?);
         let active_id = get(&active, "id").clone();
         let connect = self.connect_id.borrow().clone();
         // Bind the desktop's Connect ID only when its real output and its current Connect track agree; never by a
         // display name, nor by Soloist's audio.
         let matches = || -> Result<bool, Error> {
-            let track = crate::media::or(crate::sp::oget(state, "track")?, &json!({})).clone();
+            let track = crate::sp::or(crate::sp::oget(state, "track")?, &json!({})).clone();
             let position = finite(get(&props, "Position")).unwrap_or(0.0) / 1000.0;
             Ok(truthy(get(state, "playing"))
                 && uri.is_some()
@@ -1321,8 +1323,8 @@ mod tests {
                     let duration = item["decorations"]["playback"]["duration_ms"].as_f64().unwrap();
                     prop_assert!(duration == 0.0 || position as f64 <= duration);
                 }
-                let shown = crate::media::local_playback(&state, &json!(LOCAL)).unwrap();
-                prop_assert_eq!(shown["track"].is_null(), item.is_null());
+                let shown = crate::media::Maybe::<crate::media::LocalState>::read(state.clone());
+                prop_assert_eq!(shown.0.unwrap().playback(LOCAL).track.is_none(), item.is_null());
             }
         }
 

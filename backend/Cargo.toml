@@ -20,6 +20,7 @@ publish = false
 deckykit = { git = "https://github.com/Rayekkk/DeckyKit-RS", tag = "v0.4.1", version = "=0.4.1", features = ["update"] }
 base64 = { version = "0.22", default-features = false, features = ["alloc"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha1 = { version = "0.11", default-features = false }
 sha2 = { version = "0.11", default-features = false }

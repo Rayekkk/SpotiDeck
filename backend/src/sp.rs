@@ -135,6 +135,11 @@ pub fn get<'a>(map: &'a Value, key: &str) -> &'a Value {
     map.get(key).unwrap_or(&NULL)
 }
 
+/// `a or b`.
+pub fn or<'a>(a: &'a Value, b: &'a Value) -> &'a Value {
+    if crate::py::truthy(a) { a } else { b }
+}
+
 /// `(data or {})`: the object, or an empty one for anything falsy; `None` for a truthy non-object (Python would fail
 /// on `.get`), which callers treat as Python's AttributeError.
 pub fn or_empty(value: &Value) -> Option<&Map<String, Value>> {
@@ -174,17 +179,6 @@ pub fn type_name(value: &Value) -> &'static str {
         Value::String(_) => "str",
         Value::Array(_) => "list",
         Value::Object(_) => "dict",
-    }
-}
-
-/// A dict or set lookup of `value`: lists and dicts cannot be keys (`TypeError: unhashable type`).
-pub fn hashable(value: &Value) -> Result<(), Error> {
-    match value {
-        Value::Array(_) | Value::Object(_) => Err(type_error(format!(
-            "unhashable type: '{}'",
-            type_name(value)
-        ))),
-        _ => Ok(()),
     }
 }
 
@@ -237,6 +231,22 @@ pub fn loads_bytes(raw: &[u8]) -> Result<Value, String> {
     crate::py::json::loads(text).map_err(|f| f.text())
 }
 
+/// `json.dumps(value)`: Python's defaults, `", "`, `": "` and non-ASCII as `\uXXXX`.
+pub fn dumps_ascii(value: &Value) -> String {
+    let mut out = String::new();
+    for c in dk::json::dumps(value, None).chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            let mut units = [0u16; 2];
+            for unit in c.encode_utf16(&mut units) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    out
+}
+
 /// `bytes.strip()`: ASCII whitespace.
 pub fn strip_bytes(raw: &[u8]) -> &[u8] {
     let ws = |b: &u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
@@ -260,17 +270,11 @@ pub fn quote_plus(text: &str) -> String {
     out
 }
 
-/// `urllib.parse.urlencode(params)`: each value as `str(value)`.
-pub fn urlencode(params: &[(String, Value)]) -> String {
+/// `urllib.parse.urlencode(params)`.
+pub fn urlencode(params: &[(&str, String)]) -> String {
     params
         .iter()
-        .map(|(k, v)| {
-            format!(
-                "{}={}",
-                quote_plus(k),
-                quote_plus(&crate::py::str_of_marked(v))
-            )
-        })
+        .map(|(k, v)| format!("{}={}", quote_plus(k), quote_plus(v)))
         .collect::<Vec<_>>()
         .join("&")
 }
@@ -411,9 +415,9 @@ pub(crate) mod tests {
     #[test]
     fn urls_are_built_and_read_like_pythons() {
         let params = vec![
-            ("q".to_owned(), json!("a b/ć")),
-            ("limit".to_owned(), json!(10)),
-            ("s".to_owned(), json!("track,episode")),
+            ("q", "a b/ć".to_owned()),
+            ("limit", "10".to_owned()),
+            ("s", "track,episode".to_owned()),
         ];
         assert_eq!(
             urlencode(&params),
@@ -454,7 +458,6 @@ pub(crate) mod tests {
     fn values_behave_like_pythons() {
         assert_eq!(int(&json!(true)), None);
         assert_eq!(int(&json!(3)), Some(3));
-        assert!(hashable(&json!([1])).is_err());
         assert_eq!(
             oget(&json!(5), "a").unwrap_err().message(),
             "'int' object has no attribute 'get'"
@@ -462,6 +465,10 @@ pub(crate) mod tests {
         assert_eq!(oget(&json!(null), "a").unwrap(), &Value::Null);
         assert_eq!(strip_bytes(b" \n{}\t"), b"{}");
         assert_eq!(token_urlsafe(32).len(), 43);
+        assert_eq!(
+            dumps_ascii(&json!({"n": "ć😀", "a": [1, 2.5]})),
+            r#"{"n": "\u0107\ud83d\ude00", "a": [1, 2.5]}"#
+        );
     }
 
     /// Generated tests give the same inputs on every run, so a failure comes back without a saved seed file;
@@ -556,7 +563,7 @@ pub(crate) mod tests {
                     None => expected.push((name.clone(), vec![value.clone()])),
                 }
             }
-            let params: Vec<_> = params.into_iter().map(|(n, v)| (n, json!(v))).collect();
+            let params: Vec<_> = params.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
             let query = format!("flag&&{}&blank=&%zz", urlencode(&params));
             prop_assert_eq!(parse_qs(&query), expected);
         }
