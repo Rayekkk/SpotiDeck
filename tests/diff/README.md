@@ -99,6 +99,8 @@ Known differences from 2.1.0, not in the cases:
 - An action, a kind, a command or a value that the panel never sends (an unknown name, a number where a text belongs, a
   volume or a number of minutes as text) is an unexpected error and reaches no method; 2.1.0 refused most of them with a
   text of their own. A pin's title or subtitle that is no text counts as missing.
+- A field without a value that only some lists have (`contextUri`, `snapshotId`), and a new playlist's `item` that
+  cannot be read, are left out of the answer; 2.1.0 sent null, which the panel reads the same way.
 - `play` without an address (`uri` missing or null) is an unexpected error; 2.1.0 took it for "resume" on the local
   player.
 - Only a saved `player_enabled` that is `true` counts as on; 2.1.0 also took `1` or a text.
