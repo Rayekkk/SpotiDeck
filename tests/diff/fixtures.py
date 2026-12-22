@@ -32,7 +32,16 @@ PLAYLIST = "37i9dQZF1DXcBWIGoYBM5M"
 TRACK = "4uLU6hMCjMI75M1A2tKUQC"
 TRACK2 = "0VjIjW4GlUZAMYd2vXMi3b"
 EPISODE = "512ojhOuo1ktJprKbVcKyQ"
-ROLES = ["pw-dump", "pw-cli", "flatpak", "busctl", "systemctl", "browser", "phone", "set"]
+ROLES = ["pw-dump", "pw-cli", "flatpak", "busctl", "systemctl", "browser", "phone", "set", "change", "quit-app",
+         "kill-soloist", "freeze"]
+# Spotify's Flatpak app: `bwrap` with a root of its own. It ends by itself when the sandbox goes away.
+APP_C = r"""
+#include <unistd.h>
+int main(void) {
+    for (int i = 0; i < 3000 && access("/.flatpak-info", F_OK) == 0; i++) usleep(100000);
+    return 0;
+}
+"""
 SOLOIST_C = r"""
 #include <unistd.h>
 int main(int argc, char **argv) {
@@ -99,6 +108,15 @@ def soloist_download(folder):
         info.size, info.mtime = len(notice), 0
         tar.addfile(info, io.BytesIO(notice))
     (folder / "soloist.tar.gz").write_bytes(data.getvalue())
+
+
+def flatpak_app(folder):
+    if (folder / "bwrap").exists():
+        return
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "app.c").write_text(APP_C)
+    subprocess.run(["gcc", "-static", "-O2", "-o", str(folder / "bwrap"), str(folder / "app.c")], check=True)
+    (folder / ".flatpak-info").write_text("[Application]\nname=com.spotify.Client\n")
 
 
 def media(kind, id, name, **extra):
@@ -199,6 +217,7 @@ def home(name, scenario, *, graph=None, account_file=None, files=(), installed=F
     for leftover in ("ca-key.pem", "server.csr", "ext.cnf", "ca.srl"):
         (world / "tls" / leftover).unlink(missing_ok=True)
     shutil.copy2(BUILD / "soloist" / "soloist.tar.gz", world / "soloist.tar.gz")
+    shutil.copytree(BUILD / "desktop", world / "app")
     write(world / "scenario.json", json.dumps(scenario, indent=1, sort_keys=True))
     write(world / "pipewire.json", json.dumps(graph if graph is not None else pipewire(False), indent=1))
     settings = folder / "homebrew" / "settings" / NAME
@@ -334,7 +353,7 @@ def soloist_case():
              call("command", "volume", 30), call("command", "seek", 5000), call("command", "shuffle", True),
              call("command", "queue", uri), call("command", "pause"), call("audio", "mode", "balance"),
              call("audio", "balance", 30), {"sleep": 0.5}, call("get_state"),
-             {"exec": ["pkill", "-KILL", "-f", "fakeworld.py soloist --device-name"]}, {"sleep": 4}, call("get_state"),
+             {"exec": ["kill-soloist"]}, {"sleep": 4}, call("get_state"),
              call("player", "key", "soloist-key-9999"),
              call("player", "stop"), {"sleep": 1}, call("get_state"), call("player", "start"), {"sleep": 6},
              call("get_state"),
@@ -364,6 +383,100 @@ def flatpak_case():
     case("flatpak", steps)
 
 
+def world(file, path, value):
+    return {"exec": ["change", file, path, json.dumps(value)]}
+
+
+def plays_on(id, name):
+    """What the Web API says when `name` plays the local player's song."""
+    return world("scenario.json", "routes/GET ~me~player", {"body": {**playback(id), "device": device(id, name, True)}})
+
+
+def local_case():
+    """Soloist playing: its queue and devices, what only the Web API can do (refused until Spotify knows the player's
+    device, then sent to it), commands it rejects, never answers or hangs up on, the playback moved to another device
+    and back, and its end for good."""
+    uri = f"spotify:track:{TRACK}"
+    album = {"uri": uri, "contextUri": f"spotify:album:{ALBUM}", "position": 0}
+    steps = [call("player", "start"), {"sleep": 4}, call("get_state"), call("command", "resume"), call("get_state"),
+             call("devices"), call("queue"), call("command", "repeat", "context"), call("command", "repeat", "track"),
+             call("command", "repeat", "off"), call("command", "shuffle", False), call("command", "next"),
+             call("command", "previous"), call("command", "volume", 0), call("command", "seek", 123456),
+             call("command", "volume", 101), call("command", "seek", "5"),
+             call("command", "play", album), call("command", "queue", f"spotify:episode:{EPISODE}"),
+             plays_on("solo1", "SpotiDeck"), call("command", "play", album),
+             call("command", "queue", f"spotify:episode:{EPISODE}"), {"sleep": 2}, call("get_state"), {"sleep": 2},
+             call("get_state"), call("devices"), call("command", "play", {"uri": uri}),
+             world("scenario.json", "soloist_answers", {"pause": "reject", "skip_next": "ignore",
+                                                        "skip_prev": "hang up"}),
+             call("command", "pause"), call("get_state"), call("command", "next"), call("get_state"), {"sleep": 2},
+             call("get_state"), call("command", "previous"), {"sleep": 2}, call("get_state"),
+             world("scenario.json", "soloist_answers", {}), call("command", "pause"),
+             call("command", "transfer", "dev2"), plays_on("dev2", "Phone"), {"sleep": 2}, call("get_state"),
+             call("devices"), call("queue"), call("command", "volume", 20),
+             call("command", "transfer", "local:soloist"), plays_on("solo1", "SpotiDeck"), {"sleep": 2},
+             call("get_state"), call("devices"), world("scenario.json", "soloist", {"exit": 10}),
+             {"exec": ["kill-soloist"]}, call("command", "pause"), {"sleep": 4}, call("get_state"), call("devices"),
+             call("queue"), {"lifecycle": "unload"}]
+    home("local", scenario(), graph=pipewire(), installed=True,
+         account_file=account(soloist_key="soloist-key-1234", soloist_paired=True))
+    case("local", steps, ignore_keys=[*IGNORE_KEYS, "revision"])
+
+
+def app_case():
+    """Spotify's Flatpak app playing (MPRIS): linked to its Connect device, every command, what only the Web API can
+    do, the balance, the playback moved away and back, a command it does not confirm, a silent bus, the app closed by
+    its user, started again and stopped."""
+    uri = f"spotify:track:{TRACK}"
+    steps = [call("player", "engine", "flatpak"), call("player", "start"), {"sleep": 3}, call("get_state"),
+             call("devices"), call("command", "resume"), {"sleep": 1.5}, call("get_state"), call("queue"),
+             plays_on("app1", "Living room"), {"sleep": 11}, call("get_state"), {"sleep": 1}, call("get_state"),
+             call("devices"), call("command", "volume", 30), call("command", "volume", 7),
+             call("command", "shuffle", True), call("command", "repeat", "context"),
+             call("command", "repeat", "track"), call("command", "repeat", "off"), call("command", "seek", 5000),
+             call("command", "next"), call("get_state"), call("command", "previous"), call("command", "pause"),
+             call("get_state"), call("command", "resume"), call("command", "queue", uri),
+             call("command", "play", {"uri": uri}), call("audio", "mode", "balance"), call("audio", "balance", 30),
+             {"sleep": 1}, call("get_state"), call("audio", "mode", "separate"),
+             call("command", "transfer", "dev2"), plays_on("dev2", "Phone"), {"sleep": 2}, call("get_state"),
+             call("devices"), call("command", "transfer", "app1"), plays_on("app1", "Living room"), {"sleep": 2},
+             call("get_state"), world("mpris.json", "refuses", ["Pause"]), call("command", "pause"),
+             call("get_state"), world("mpris.json", "silent", True), {"sleep": 2}, call("get_state"),
+             call("command", "next"), world("mpris.json", "silent", False), {"sleep": 2}, call("get_state"),
+             call("player", "open"), {"exec": ["quit-app"]}, {"sleep": 2}, call("get_state"), call("devices"),
+             call("command", "next"), call("player", "start"), {"sleep": 3}, call("get_state"),
+             call("player", "stop"), call("get_state"), {"lifecycle": "unload"}]
+    home("app", scenario(flatpak_installed=True, flatpak_app=True), graph=pipewire(), account_file=account())
+    case("app", steps, ignore_keys=[*IGNORE_KEYS, "revision"])
+
+
+def switch_case():
+    """The engine changed while one plays: Soloist, the Flatpak app, Soloist again; the balance stays on."""
+    steps = [call("player", "start"), {"sleep": 4}, call("command", "resume"), call("audio", "mode", "balance"),
+             call("audio", "balance", 40), call("get_state"), call("player", "engine", "flatpak"), {"sleep": 3},
+             call("get_state"), call("command", "resume"), {"sleep": 1.5}, call("get_state"), call("devices"),
+             call("command", "volume", 45), call("player", "engine", "soloist"), {"sleep": 5}, call("get_state"),
+             call("command", "resume"), call("devices"), call("queue"), call("player", "engine", "flatpak"),
+             call("command", "pause"), {"sleep": 3}, call("get_state"), call("disconnect"), call("get_state"),
+             {"lifecycle": "unload"}]
+    home("switch", scenario(flatpak_installed=True, flatpak_app=True), graph=pipewire(), installed=True,
+         account_file=account(soloist_key="soloist-key-1234"))
+    case("switch", steps, ignore_keys=[*IGNORE_KEYS, "revision"])
+
+
+def suspend_case():
+    """The backend standing still while Soloist, then the Flatpak app plays: the state from before is not shown and
+    commands go on after it."""
+    steps = [call("player", "start"), {"sleep": 4}, call("command", "resume"), call("get_state"),
+             {"sleep": 1}, {"exec": ["freeze", "34"]}, call("get_state"), {"sleep": 3}, call("get_state"), call("command", "volume", 35),
+             call("command", "pause"), call("get_state"), call("player", "engine", "flatpak"), {"sleep": 3},
+             call("command", "resume"), {"sleep": 1.5}, call("get_state"), {"sleep": 1},
+             {"exec": ["freeze", "8"]}, {"sleep": 2}, call("get_state"), call("command", "volume", 35), {"lifecycle": "unload"}, {"exec": ["quit-app"]}]
+    home("suspend", scenario(flatpak_installed=True, flatpak_app=True), graph=pipewire(), installed=True,
+         account_file=account(soloist_key="soloist-key-1234"))
+    case("suspend", steps, ignore_keys=[*IGNORE_KEYS, "revision"])
+
+
 def broken_case():
     """A damaged account file with no good copy (signed out), and one of a newer version with extra keys."""
     home("broken", scenario(), account_file="{not json")
@@ -377,8 +490,9 @@ def main():
     BUILD.mkdir(exist_ok=True)
     certificates(BUILD / "tls")
     soloist_download(BUILD / "soloist")
+    flatpak_app(BUILD / "desktop")
     for build in (rpc_case, account_case, errors_case, signin_case, soloist_case, audio_case, flatpak_case,
-                  broken_case):
+                  local_case, app_case, switch_case, suspend_case, broken_case):
         build()
     print("cases written to", BUILD)
 

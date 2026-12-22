@@ -12,10 +12,15 @@
 - `soloist ...` (through the ELF stand-in `soloist`, built by fixtures.py): `--version`, `setup-api-key` and the player
   itself, a WebSocket server speaking Soloist's protocol; it plays nothing. Its commands go to `soloist.log`.
 - `pw-dump`, `pw-cli`: the PipeWire graph in `<home>/.fakeworld/pipewire.json` (`--monitor` follows its changes).
-- `flatpak`, `busctl`, `systemctl`: Spotify's Flatpak app, never installed or running unless the scenario says so.
+- `flatpak`, `busctl`, `systemctl`: Spotify's Flatpak app, installed when the scenario says so (`flatpak_installed`) and
+  able to run (`flatpak_app`): a process with its own root (`.fakeworld/app`), its instance folder under
+  /run/user/<uid>/.flatpak, and the MPRIS properties in `<home>/.fakeworld/mpris.json`. It plays nothing.
 - `browser <step answer>`, `phone <step answer>`: a person signing in on the handheld's browser and pasting from a
   phone (run by side.py's `exec` steps with an earlier answer on stdin); they print only what is the same each run.
-- `set <key> <json>`: changes the scenario.
+- `set <key> <json>`: changes the scenario; `change <file> <path> <json>`: one value in another file of the world, such
+  as `change scenario.json routes/GET ~me~player null` (`~` is a slash within a key).
+- `quit-app`: the Flatpak app closed by its user. `kill-soloist`: Soloist killed. `freeze <seconds>`: the backend stands
+  still, as in a suspend.
 
 Program runs that change something are logged to diff.py's program log; reads (pw-dump, busctl reads) are not, as
 their number depends on polling.
@@ -30,6 +35,7 @@ import signal
 import socket
 import ssl
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -297,6 +303,11 @@ def soloist_session(connection, player, scenario):
                 ws_send(connection, {"type": "queue_changed", "previous": [], "upcoming": [{"item": {
                     "uri": "spotify:track:0000000000000000000002", "entity_type": "track",
                     "decorations": {"identity": {"name": "Next Song"}}}}]})
+            elif (answer := load("scenario.json", {}).get("soloist_answers", {}).get(command)) is not None:
+                if answer == "hang up":
+                    return
+                if answer == "reject":
+                    ws_send(connection, {"type": "error", "message": "rejected"})
             else:
                 if command == "activate":
                     player["active"] = True
@@ -357,24 +368,106 @@ def pw_cli(args):
 
 # ---- Flatpak ------------------------------------------------------------------------------------------------------
 
+INSTANCE = Path(f"/run/user/{os.getuid()}/.flatpak/1234567")
+TRACKS = {"4uLU6hMCjMI75M1A2tKUQC": "Song", "0VjIjW4GlUZAMYd2vXMi3b": "Two"}
+
+
+def metadata(track):
+    return {"mpris:trackid": f"/com/spotify/track/{track}", "mpris:length": 200000000,
+            "mpris:artUrl": "https://i.scdn.co/image/a", "xesam:title": TRACKS[track], "xesam:artist": ["Artist"],
+            "xesam:url": f"https://open.spotify.com/track/{track}"}
+
+
 def flatpak(args):
     log_program(["flatpak"] + args)
+    scenario = load("scenario.json", {})
     if args[:1] == ["info"]:
-        return 0 if load("scenario.json", {}).get("flatpak_installed") else 1
+        return 0 if scenario.get("flatpak_installed") else 1
+    if args[:1] == ["run"] and scenario.get("flatpak_app"):
+        world = load("mpris.json", {"starts": 0})
+        save("mpris.json", {"starts": world["starts"] + 1, "PlaybackStatus": "Paused", "LoopStatus": "None",
+                            "Shuffle": False, "Volume": 0.5, "Position": 1000000, "CanControl": True, "CanPlay": True,
+                            "CanPause": True, "CanSeek": True, "CanGoNext": True, "CanGoPrevious": True,
+                            "Metadata": metadata("4uLU6hMCjMI75M1A2tKUQC"), **scenario.get("mpris", {})})
+        silent = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+        app = subprocess.Popen(["unshare", "--user", "--map-current-user", "--root", str(WORLD / "app"), "/bwrap"],
+                               start_new_session=True, **silent)
+        while Path(f"/proc/{app.pid}/comm").read_text().strip() != "bwrap":
+            time.sleep(0.01)
+        INSTANCE.mkdir(parents=True, exist_ok=True)
+        (INSTANCE / "info").write_text("[Application]\nname=com.spotify.Client\n")
+        (INSTANCE / "pid").write_text(f"{app.pid}\n")
+    if args[:1] == ["kill"] and args[1:] == [INSTANCE.name]:
+        quit_app([])
     return 0
 
 
+def quit_app(_args):
+    (INSTANCE / "pid").rename(INSTANCE / "ended")
+    os.utime(INSTANCE / "ended")
+    os.kill(int((INSTANCE / "ended").read_text()), signal.SIGKILL)
+    return 0
+
+
+def app_pid():
+    """The app's pid, also in the second after its end: a look at it in progress goes on, as it does by chance."""
+    if (INSTANCE / "pid").exists():
+        return int((INSTANCE / "pid").read_text())
+    ended = INSTANCE / "ended"
+    return int(ended.read_text()) if ended.exists() and time.time() - ended.stat().st_mtime < 1 else None
+
+
+def kill_soloist(_args):
+    os.kill(int((HOME / "homebrew/data/SpotiDeck/session/soloist.pid").read_text()), signal.SIGKILL)
+    return 0
+
+
+def typed(value):
+    """A property as busctl --json=short prints it."""
+    kinds = {bool: "b", int: "x", float: "d", str: "s", list: "as", dict: "a{sv}"}
+    data = {k: typed(v) for k, v in value.items()} if isinstance(value, dict) else value
+    return {"type": kinds[type(value)], "data": data}
+
+
 def busctl(args):
-    method = args[7] if len(args) > 7 else ""
+    destination, _object, _interface, method, *values = args[4:]
     if method not in ("GetNameOwner", "GetAll", "GetConnectionUnixProcessID"):
         log_program(["busctl"] + args)
-    print("Call failed: The name is not activatable", file=sys.stderr)
-    return 1
+    world = load("mpris.json", {})
+    owner = f":1.{world.get('starts', 0)}"
+    pid = app_pid()
+    if pid is None or destination not in ("org.freedesktop.DBus", owner) or world.get("silent"):
+        print("Call failed: The name is not activatable", file=sys.stderr)
+        return 1
+    if method == "GetNameOwner":
+        print(json.dumps({"type": "s", "data": [owner]}))
+    elif method == "GetConnectionUnixProcessID":
+        print(json.dumps({"type": "u", "data": [pid]}))
+    elif method == "GetAll":
+        shown = {k: typed(v) for k, v in world.items() if k not in ("starts", "refuses")}
+        print(json.dumps({"type": "a{sv}", "data": [shown]}))
+    elif method in world.get("refuses", []):
+        print("Call failed: Connection timed out", file=sys.stderr)
+        return 1
+    else:
+        track, other = TRACKS
+        changes = {"Play": {"PlaybackStatus": "Playing"}, "Pause": {"PlaybackStatus": "Paused"},
+                   "Next": {"Metadata": metadata(other)}, "Previous": {"Metadata": metadata(track)}, "Raise": {}}
+        if method == "Set":
+            _signature, _interface, name, kind, text = values
+            read = {"d": float, "b": lambda t: t == "true", "s": str}
+            changes["Set"] = {name: read[kind](text)}
+        if method == "SetPosition":
+            changes["SetPosition"] = {"Position": int(values[2])}
+        save("mpris.json", {**world, **changes[method]})
+    return 0
 
 
 def systemctl(args):
     log_program(["systemctl"] + args)
     print("PATH=/usr/bin")
+    if load("scenario.json", {}).get("flatpak_app"):
+        print("DISPLAY=:0")
     return 0
 
 
@@ -447,8 +540,35 @@ def set_scenario(args):
     return 0
 
 
+def change(args):
+    whole = load(args[0])
+    *path, last = [key.replace("~", "/") for key in args[1].split("/")]
+    at = whole
+    for key in path:
+        at = at[int(key) if isinstance(at, list) else key]
+    at[int(last) if isinstance(at, list) else last] = json.loads(args[2])
+    save(args[0], whole)
+    print("changed", args[1])
+    return 0
+
+
+def freeze(args):
+    """Stops the backend, a child of side.py as this program is, and lets it go on after args[0] seconds."""
+    siblings = [p for p in Path(f"/proc/{os.getppid()}/task").glob("*/children")]
+    pids = [int(pid) for p in siblings for pid in p.read_text().split()]
+    backend = [pid for pid in pids if Path(f"/proc/{pid}/comm").read_text().strip() == "backend"]
+    for pid in backend:
+        os.kill(pid, signal.SIGSTOP)
+    time.sleep(float(args[0]))
+    for pid in backend:
+        os.kill(pid, signal.SIGCONT)
+    print("frozen", len(backend))
+    return 0
+
+
 ROLES = {"pw-dump": pw_dump, "pw-cli": pw_cli, "flatpak": flatpak, "busctl": busctl, "systemctl": systemctl,
-         "soloist": soloist, "browser": browser, "phone": phone, "set": set_scenario}
+         "soloist": soloist, "browser": browser, "phone": phone, "set": set_scenario,
+         "change": change, "quit-app": quit_app, "kill-soloist": kill_soloist, "freeze": freeze}
 
 if __name__ == "__main__":
     role = os.path.basename(sys.argv[0])

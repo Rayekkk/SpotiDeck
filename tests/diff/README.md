@@ -42,6 +42,16 @@ timing, not behaviour.
   (the restore record written before every change and cleared after); a record left by a crash.
 - `flatpak`: Spotify's Flatpak app chosen: installed but not running (no MPRIS on the bus), started, opened, its
   refusals (key, install, update, a transfer to it), stopped, Soloist chosen again.
+- `local`: Soloist playing here: its queue, the devices, every command to it, those that go through Spotify's Web API
+  (a queue change, playback of an album) before and after Spotify names this device; a command it refuses, one it does
+  not answer and one that ends its connection; playback moved to another device and back; Soloist gone for good (its
+  build has expired) with the music going on elsewhere.
+- `app`: Spotify's Flatpak app running with MPRIS: linked to its Connect device, every command to it, the balance,
+  playback moved to another device and back, a command it does not confirm, a silent bus, the app closed and started
+  again.
+- `switch`: Soloist to the Flatpak app and back while music plays, in the balance mode, then signing out.
+- `suspend`: the backend stopped for longer than a state of Soloist counts as current, then for a few seconds with the
+  Flatpak app: the state is read again and commands work.
 - `broken`, `newer`: a damaged account file with no good copy (signed out, then written anew); an account file of a
   newer version with extra keys (kept), then uninstall.
 
@@ -51,10 +61,9 @@ sign-in address (its random state and code challenge; the PKCE verifier is check
 Soloist's pid and port files. `run.py --masked` compares every file again whole with these left out.
 
 Also checked outside the cases: the Rust backend killed with SIGKILL while Soloist runs leaves no Soloist behind (the
-child gets SIGTERM from the kernel). Not in a case (it needs the real app or depends on timing): the Flatpak app
-running with MPRIS (its playback, volume and audio graph), Soloist's sign-in recovery after a stuck login, a sleep
-timer that runs out, the 30 s reassertion of other apps' volume, the updater (shared `dk::update`, compared in DeckyLS's
-cases). These are tested on the device or covered by the unit tests.
+child gets SIGTERM from the kernel). Not in a case (it needs the real app or depends on timing): Soloist's sign-in
+recovery after a stuck login, a sleep timer that runs out, the 30 s reassertion of other apps' volume, the updater
+(shared `dk::update`, compared in DeckyLS's cases). These are tested on the device or covered by the unit tests.
 
 Known differences from 2.1.0, not in the cases:
 
