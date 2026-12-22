@@ -115,7 +115,7 @@ impl Spotideck {
             }
             _ => {}
         }
-        player_off(&store)?;
+        player_off(&store);
         let player = Player::new(store.clone(), &runtime);
         let owner = player.clone();
         let mixer = AudioMixer::new(store.clone(), Box::new(move || owner.owned_pid()));
@@ -189,19 +189,18 @@ impl Spotideck {
 }
 
 /// After a start the player is off. Never an error on a full disk, which would keep the whole plugin from starting.
-fn player_off(store: &Store) -> Result<(), Error> {
+fn player_off(store: &Store) {
     // A saved Start choice from an older version is not consent to take over Spotify Connect on the next boot
     // or loader restart.
     if crate::py::truthy(&store.get("player_enabled")) {
-        store.keep(&[("player_enabled", json!(false))])?;
+        store.keep(&[("player_enabled", json!(false))]);
     }
     // Balance lowers other apps only while Spotify plays here.
     if store.get("audio_mode") == "balance"
         && store.get_or("audio_other_volume", json!(100)) != json!(100)
     {
-        store.keep(&[("audio_other_volume", json!(100))])?;
+        store.keep(&[("audio_other_volume", json!(100))]);
     }
-    Ok(())
 }
 
 fn uid() -> String {
@@ -542,9 +541,8 @@ mod tests {
             ])
             .unwrap();
         dk::fs::fault::fail_after_bytes(0, dk::fs::fault::ENOSPC);
-        let started = player_off(&store);
+        player_off(&store);
         dk::fs::fault::clear();
-        started.unwrap();
         assert_eq!(store.get("player_enabled"), json!(false));
         assert_eq!(store.get("audio_other_volume"), json!(100));
     }

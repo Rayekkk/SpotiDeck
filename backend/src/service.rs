@@ -990,9 +990,11 @@ impl Service {
         player["selecting"] = json!(self.auto_select_running());
         player["selectionError"] = json!(*self.auto_select_error.borrow());
         let store = &self.spotify.store;
-        let client = or(&store.get("setup_client_id"), &store.get("client_id")).clone();
+        let client = store
+            .text("setup_client_id")
+            .or_else(|| store.text("client_id"));
         let mut result = json!({"connected": self.spotify.connected(), "connecting": self.spotify.pending(),
-            "authError": *self.spotify.auth_error.borrow(), "clientId": or(&client, &json!("")),
+            "authError": *self.spotify.auth_error.borrow(), "clientId": client.unwrap_or_default(),
             "pasting": self.paste().status(),
             "profile": null, "playback": null, "playbackError": null, "player": player,
             "audio": self.audio_status(), "deviceSelection": self.device_selection_status(), "home": self.home});

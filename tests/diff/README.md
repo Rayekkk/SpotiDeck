@@ -104,6 +104,8 @@ Known differences from 2.1.0, not in the cases:
 - Playback accepted from a command is compared with the last snapshot by value; 2.1.0 compared the same object.
 - A new refresh token that cannot be saved is used anyway and written later (at most every 30 s, and at the unload); one
   that arrives after a new sign-in was opened, or after its caller gave up, is kept. 2.1.0 lost it in all three cases.
+- What has already happened (a new refresh token, a started player) is saved also when the settings are at their limit of
+  64 KB; 2.1.0 refused it, and lost the token.
 - A start that cannot save "the player is off" goes on and saves it later; 2.1.0 did not start.
 - Until a changed gain of another app is confirmed, its restore record also holds the gain before it (`previous`,
   `previousMute`; 2.1.0 skips them when it reads the file), so a failed or interrupted change is still restored. 2.1.0

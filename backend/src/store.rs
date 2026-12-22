@@ -3,8 +3,8 @@
 // Copyright (c) 2026 Rayek
 
 //! The account settings (tokens, Client ID, Soloist key) as a secret `dk::fs` store: written atomically with a
-//! last-good copy, 0600 in a 0700 folder of this user, never through a symbolic link (2.x's `storage.py`, the same
-//! file and format, so an account signed in with 2.x stays signed in).
+//! last-good copy, 0600 in a 0700 folder of this user, never through a symbolic link. The file and its format are those
+//! of 2.x, so an account signed in there stays signed in; keys this version does not know stay in it.
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -47,7 +47,7 @@ impl Store {
     pub fn new(directory: &Path) -> Result<Self, Error> {
         if directory.is_symlink() {
             return Err(Error::new(
-                "ValueError",
+                dk::fs::UNSAFE_PATH,
                 "The settings directory must not be a symbolic link.",
             ));
         }
@@ -84,33 +84,44 @@ impl Store {
         })
     }
 
-    /// `store.data.get(key)`.
+    /// The value of `key`, null for none.
     pub fn get(&self, key: &str) -> Value {
         self.data.borrow().get(key).cloned().unwrap_or(Value::Null)
     }
 
-    /// `store.data.get(key, default)`.
+    /// The text of `key`, None also for an empty one or a value that is no text (a damaged file).
+    pub fn text(&self, key: &str) -> Option<String> {
+        let data = self.data.borrow();
+        let text = data.get(key)?.as_str()?;
+        (!text.is_empty()).then(|| text.to_owned())
+    }
+
+    /// The value of `key`, `default` for none.
     pub fn get_or(&self, key: &str, default: Value) -> Value {
         self.data.borrow().get(key).cloned().unwrap_or(default)
     }
 
-    /// `store.update(**values)`: everything or nothing is saved.
+    /// Everything or nothing is saved.
     pub fn update(&self, values: &[(&str, Value)]) -> Result<(), Error> {
-        let updated = self.with(values)?;
+        let updated = self.with(values);
+        if dk::json::dumps(&Value::Object(updated.clone()), None).len() > MAX_BYTES {
+            return Err(Error::other("Cannot save account settings."));
+        }
         self.write(&updated)?;
         *self.data.borrow_mut() = updated;
         Ok(())
     }
 
     /// `update` for what has already happened, such as a new refresh token that ended the old one or a started player:
-    /// used from now on even when it cannot be saved yet, and written again later (`save_kept`, or any `update`).
-    pub fn keep(&self, values: &[(&str, Value)]) -> Result<(), Error> {
-        *self.data.borrow_mut() = self.with(values)?;
+    /// used from now on even when it cannot be saved yet, and written again later (`save_kept`, or any `update`). Not
+    /// held to MAX_BYTES: the file has room for more, and a refusal would lose the token.
+    pub fn keep(&self, values: &[(&str, Value)]) {
+        let updated = self.with(values);
+        *self.data.borrow_mut() = updated;
         if self.unsaved.get().is_none() {
             self.unsaved.set(Some(0.0));
         }
         self.save_kept(true);
-        Ok(())
     }
 
     /// Writes what `keep` could not save: every RETRY_SECONDS at most, or `now`.
@@ -130,19 +141,12 @@ impl Store {
         }
     }
 
-    fn with(&self, values: &[(&str, Value)]) -> Result<Map<String, Value>, Error> {
+    fn with(&self, values: &[(&str, Value)]) -> Map<String, Value> {
         let mut updated = self.data.borrow().clone();
         for (key, value) in values {
             updated.insert((*key).to_owned(), value.clone());
         }
-        let whole = Value::Object(updated);
-        if dk::json::dumps(&whole, None).len() > MAX_BYTES {
-            return Err(Error::new("ValueError", "Cannot save account settings."));
-        }
-        match whole {
-            Value::Object(updated) => Ok(updated),
-            _ => unreachable!("made above"),
-        }
+        updated
     }
 
     fn write(&self, data: &Map<String, Value>) -> Result<(), Error> {
@@ -152,10 +156,10 @@ impl Store {
     }
 }
 
-/// `directory.mkdir(parents=True, exist_ok=True, mode=0o700)`.
+/// Makes the folder for this user only (0700), and its parents.
 pub(crate) fn create_private(directory: &Path) -> Result<(), Error> {
     if let Some(parent) = directory.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let _ = std::fs::create_dir_all(parent); // Python's parents: the umask's mode
+        let _ = std::fs::create_dir_all(parent); // with the umask's mode
     }
     #[cfg_attr(not(unix), allow(unused_mut, reason = "the mode is set on Unix only"))]
     let mut builder = std::fs::DirBuilder::new();
@@ -218,6 +222,40 @@ mod tests {
         assert!(store.update(&[("k", more)]).is_err());
         assert_eq!(store.get("k"), most);
         assert_eq!(Store::new(dir.path()).unwrap().get("k"), most);
+    }
+
+    #[test]
+    fn a_new_token_is_kept_also_in_full_settings() {
+        let dir = Scratch::new();
+        let store = Store::new(dir.path()).unwrap();
+        let around = dk::json::dumps(&json!({"refresh_token": "old", "k": ""}), None).len();
+        let most = json!("x".repeat(MAX_BYTES - around));
+        store
+            .update(&[("refresh_token", json!("old")), ("k", most)])
+            .unwrap();
+        store.keep(&[("refresh_token", json!("longer"))]);
+        assert_eq!(store.text("refresh_token"), Some("longer".into()));
+        let again = Store::new(dir.path()).unwrap();
+        assert_eq!(again.text("refresh_token"), Some("longer".into()));
+        assert!(again.update(&[("other", json!(1))]).is_err());
+        again.update(&[("k", Value::Null)]).unwrap(); // there is a way out
+    }
+
+    #[test]
+    fn a_text_is_read_only_from_a_text() {
+        let dir = Scratch::new();
+        let store = Store::new(dir.path()).unwrap();
+        for (value, text) in [
+            (json!("a"), Some("a")),
+            (json!(""), None),
+            (json!(5), None),
+            (json!(["a"]), None),
+            (Value::Null, None),
+        ] {
+            store.update(&[("k", value)]).unwrap();
+            assert_eq!(store.text("k").as_deref(), text);
+        }
+        assert_eq!(store.text("none"), None);
     }
 
     #[test]
@@ -296,7 +334,7 @@ mod tests {
         let store = Store::new(dir.path()).unwrap();
         let saved = || Store::new(dir.path()).unwrap().get("refresh_token");
         dk::fs::fault::fail_after_bytes(0, dk::fs::fault::ENOSPC);
-        store.keep(&[("refresh_token", json!("new"))]).unwrap();
+        store.keep(&[("refresh_token", json!("new"))]);
         for _ in 0..2 {
             let wait = store.unsaved.get().unwrap() - mono();
             assert!(wait > 20.0 && wait <= RETRY_SECONDS, "{wait}");

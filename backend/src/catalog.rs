@@ -451,7 +451,7 @@ impl Service {
                 // A full disk must not cost the results: the history is saved later.
                 self.spotify
                     .store
-                    .keep(&[("search_history", Value::Array(updated))])?;
+                    .keep(&[("search_history", Value::Array(updated))]);
             }
         }
         Ok(result)

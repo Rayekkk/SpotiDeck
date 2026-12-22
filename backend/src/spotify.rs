@@ -756,7 +756,7 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
                 ("access_token", Value::Null),
                 ("refresh_token", Value::Null),
                 ("expires_at", json!(0)),
-            ])?;
+            ]);
             if answer.data.get("error") == Some(&json!("invalid_client")) {
                 return Err(sp(
                     "Spotify no longer accepts this app's Client ID. Check the app in the Spotify dashboard, then connect again.",
@@ -792,7 +792,7 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
                 "expires_at",
                 crate::sp::num_f(wall() + *expires_in.as_ref().unwrap_or(&0) as f64),
             ),
-        ])?;
+        ]);
         expires_in.map(|_| ())
     }
 
@@ -893,7 +893,7 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
                 return Err(sp("Your account changed. Please try again.", "auth"));
             }
             if answer.status == 401 && attempt == 0 {
-                self.store.keep(&[("expires_at", json!(0))])?;
+                self.store.keep(&[("expires_at", json!(0))]);
                 continue;
             }
             self.check(&answer, &answer.data)?;
@@ -1100,7 +1100,7 @@ pub(crate) mod tests {
             dk::fs::fault::clear();
             assert_eq!(on_disk(dir.path()), json!("old"));
             // The next refresh sends the new one, and its save writes both.
-            spotify.store.keep(&[("expires_at", json!(0))]).unwrap();
+            spotify.store.keep(&[("expires_at", json!(0))]);
             assert_eq!(on_disk(dir.path()), json!("new"));
             assert_eq!(spotify.token().await.unwrap(), "a2");
         });

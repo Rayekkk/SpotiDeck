@@ -871,7 +871,7 @@ impl FlatpakPlayer {
             *self.monitor.borrow_mut() = Some(tokio::task::spawn_local(this.watch()));
         }
         if persist {
-            self.store.keep(&[("player_enabled", json!(true))])?;
+            self.store.keep(&[("player_enabled", json!(true))]);
         }
         Ok(())
     }
@@ -897,7 +897,7 @@ impl FlatpakPlayer {
             }
         }
         if persist {
-            self.store.keep(&[("player_enabled", json!(false))])?;
+            self.store.keep(&[("player_enabled", json!(false))]);
         }
         *self.owner.borrow_mut() = None;
         *self.props.borrow_mut() = Mpris::default();
