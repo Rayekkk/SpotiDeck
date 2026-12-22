@@ -59,8 +59,9 @@ timing, not behaviour. Two runs at once need a `TMPDIR` each: the sandbox is mad
   the file written after a refresh, a pin and a search.
 - `damaged`: 32 account files, each with one field of another type, empty or missing.
 - `tokens`: the refresh of the access token: a new refresh token, an access token that ends early or is never taken,
-  every refusal (400, 401, 403, 404, 429, 500, 503), no network and its return, three reads at once, a sign-out and a
-  new sign-in (then cancelled) during a refresh. The account file and its copy are compared after each.
+  every refusal (400, 401, 403, 404, 429, 500, 503; with and without a reason, and one that is no JSON), no network and
+  its return, three reads at once, a sign-out and a new sign-in (then cancelled) during a refresh. The account file and
+  its copy are compared after each.
 - `disk`: a full disk (a small one of its own) during a refresh, a preference, a sign-out and a sign-in, then free
   again. 2.1.0 lost the new refresh token here: compare it with an earlier Rust build instead.
 
@@ -102,10 +103,13 @@ Known differences from 2.1.0, not in the cases:
   2.1.0 named Python's exception class there.
 - A small number reads `0.000032` in the account file and in what `pw-cli` gets, not `3.2e-05`: the same value.
 - Playback accepted from a command is compared with the last snapshot by value; 2.1.0 compared the same object.
-- A new refresh token that cannot be saved is used anyway and written later (every 30 s until it
-  is saved, and at the unload); one
-  that arrives after a new sign-in was opened, after its caller gave up, or within 2 s of the unload (which waits for
-  it, 3.5 s at most with everything else) is kept. 2.1.0 lost it in all four cases.
+- A new refresh token that cannot be saved is used anyway and written later (every 30 s until it is saved, and at the
+  unload); one that arrives after a new sign-in was opened, after its caller gave up, or within 2 s of the unload (which
+  waits for it, 3.5 s at most with everything else) is kept. 2.1.0 lost it in all four cases.
+- A refused refresh signs out only when Spotify says that the sign-in is not valid any more (400 or 401 with
+  `invalid_grant` or `invalid_client`). After any other 400 or 401, also one with a body that cannot be read, the account
+  stays, the panel shows `Spotify could not renew your sign-in. Please try again in a moment.` and the next refresh is
+  sent after 15 s at the earliest; 2.1.0 signed out.
 - What has already happened (a new refresh token, a started player) is saved also when the settings are at their limit of
   64 KB; 2.1.0 refused it, and lost the token.
 - Fields of the sign-in server's answers count as missing when they have another type: a `refresh_token` that is null,

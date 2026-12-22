@@ -20,13 +20,15 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::media::Maybe;
-use crate::sp::{code, mono, now_ms, sp, sp_retry, spe, urlencode, wall};
+use crate::sp::{code, mono, now_ms, retry_after, sp, sp_retry, spe, urlencode, wall};
 use crate::store::Store;
 
 pub const API: &str = "https://api.spotify.com/v1";
 const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
 const HOSTS: &[&str] = &["api.spotify.com", "accounts.spotify.com"];
 const REFRESH_FAILURE_COOLDOWN: f64 = 2.0;
+/// The pause after a refresh that Spotify refused without saying that the sign-in has ended: it may last.
+const REFRESH_REFUSED_SECONDS: i64 = 15;
 pub const REDIRECT: &str = "http://127.0.0.1:43891/callback";
 const REDIRECT_HOST: &str = "127.0.0.1:43891";
 const SIGN_IN_SECONDS: u64 = 300;
@@ -699,7 +701,7 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
             // Waiting reads share one failed attempt; later reads retry after a short pause.
             *self.refresh_failure.borrow_mut() = Some(RefreshFailure {
                 identity: (epoch, account),
-                until: mono() + REFRESH_FAILURE_COOLDOWN,
+                until: mono() + REFRESH_FAILURE_COOLDOWN.max(retry_after(error) as f64),
                 error: error.clone(),
             });
         }
@@ -725,19 +727,29 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
         }
         let answer = answer?;
         if answer.status == 400 || answer.status == 401 {
+            let ended = match answer.data["error"].as_str() {
+                Some("invalid_client") => {
+                    "Spotify no longer accepts this app's Client ID. Check the app in the Spotify dashboard, then connect again."
+                }
+                // Spotify ends a sign-in after six months, or the account removed the app's access.
+                Some("invalid_grant") => {
+                    "Your Spotify sign-in expired or was revoked. Connect again in Settings."
+                }
+                // deliberate: anything else may pass, so the account stays
+                _ => {
+                    return Err(sp_retry(
+                        "Spotify could not renew your sign-in. Please try again in a moment.",
+                        "spotify_error",
+                        REFRESH_REFUSED_SECONDS,
+                    ));
+                }
+            };
             self.store.keep(&[
                 ("access_token", Value::Null),
                 ("refresh_token", Value::Null),
                 ("expires_at", json!(0)),
             ]);
-            // invalid_grant: Spotify ends a sign-in after six months, or the account removed the app's access.
-            let why = match answer.data["error"].as_str() {
-                Some("invalid_client") => {
-                    "Spotify no longer accepts this app's Client ID. Check the app in the Spotify dashboard, then connect again."
-                }
-                _ => "Your Spotify sign-in expired or was revoked. Connect again in Settings.",
-            };
-            return Err(sp(why, "auth"));
+            return Err(sp(ended, "auth"));
         }
         self.check(&answer)?;
         let access = tokens.access_token.text().map(str::to_owned);
@@ -1728,6 +1740,80 @@ pub(crate) mod tests {
         });
         assert!(!spotify.connected());
         assert_eq!(on_disk(dir.path()), Value::Null);
+    }
+
+    #[test]
+    fn only_a_sign_in_that_spotify_calls_invalid_signs_out() {
+        let refused = |status, body: &str| {
+            let response = Response {
+                status,
+                headers: vec![],
+                body: body.into(),
+            };
+            let answer = read_answer("POST", TOKEN_URL, Ok(response)).unwrap();
+            (answer.status, answer.data)
+        };
+        for (status, body, why) in [
+            (
+                400,
+                r#"{"error": "invalid_grant"}"#,
+                "expired or was revoked",
+            ),
+            (
+                401,
+                r#"{"error": "invalid_grant"}"#,
+                "expired or was revoked",
+            ),
+            (
+                400,
+                r#"{"error": "invalid_client"}"#,
+                "this app's Client ID",
+            ),
+            (
+                401,
+                r#"{"error": "invalid_client"}"#,
+                "this app's Client ID",
+            ),
+        ] {
+            let dir = crate::testing::Scratch::new();
+            let (spotify, _) = signed_in(dir.path(), 9, &[refused(status, body)]);
+            crate::testing::block_local(async {
+                let e = spotify.token().await.unwrap_err();
+                assert!(e.message().contains(why), "{status} {body}");
+                assert_eq!(crate::sp::code(&e), "auth");
+            });
+            assert!(!spotify.connected(), "{status} {body}");
+            assert_eq!(on_disk(dir.path()), Value::Null, "{status} {body}");
+        }
+        for (status, body) in [
+            (400, r#"{"error": "invalid_request"}"#),
+            (400, r#"{"error": {"message": "invalid_grant"}}"#),
+            (400, "{}"),
+            (400, "[]"),
+            (401, ""),
+            (400, "<html>invalid_grant</html>"),
+            (401, r#"{"error": "invalid_gr"#),
+        ] {
+            let dir = crate::testing::Scratch::new();
+            let answers = [refused(status, body), rotated()];
+            let (spotify, fake) = signed_in(dir.path(), 9, &answers);
+            crate::testing::block_local(async {
+                for _ in 0..3 {
+                    let e = spotify.token().await.unwrap_err();
+                    assert!(e.message().contains("could not renew"), "{status} {body}");
+                    assert_eq!(crate::sp::code(&e), "spotify_error");
+                }
+                // one attempt, and the next one after a pause
+                assert_eq!(fake.sent.borrow().len(), 1);
+                let pause = spotify.refresh_failure.borrow().as_ref().unwrap().until - mono();
+                assert!((14.0..=15.0).contains(&pause), "{pause}");
+                assert!(spotify.connected(), "{status} {body}");
+                assert_eq!(on_disk(dir.path()), json!("old"), "{status} {body}");
+
+                *spotify.refresh_failure.borrow_mut() = None; // the pause is over
+                assert_eq!(spotify.token().await.unwrap(), "a1", "{status} {body}");
+            });
+        }
     }
 
     #[test]

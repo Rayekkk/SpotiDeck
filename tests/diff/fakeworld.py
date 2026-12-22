@@ -168,8 +168,9 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return None
         if scenario.get("token_status"):
+            raw = scenario["token_raw"].encode() if "token_raw" in scenario else None
             return self.answer(scenario["token_status"], scenario.get("token_body", {"error": "invalid_grant"}),
-                               scenario.get("token_headers"))
+                               scenario.get("token_headers"), raw)
         if grant == "authorization_code":
             challenge = STATE["codes"].pop(form.get("code"), None)
             verifier = form.get("code_verifier", "")

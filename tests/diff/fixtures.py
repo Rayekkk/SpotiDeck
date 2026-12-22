@@ -543,6 +543,11 @@ def tokens_case():
         headers = {"Retry-After": "7"} if status == 429 else {}
         steps += [*start(saved(**account()), token_status=status, token_body=body, token_headers=headers), read, read,
                   call("get_state"), shown]
+    # refusals that do not say the sign-in has ended; each is tried again after its pause
+    for status, body in ((400, '{"error": "invalid_request"}'), (400, '{"error": {"message": "invalid_grant"}}'),
+                         (401, ""), (401, "{}"), (400, "<html>invalid_grant</html>")):
+        steps += [*start(saved(**account()), token_status=status, token_raw=body), read, read, call("get_state"), shown,
+                  {"exec": ["set", "token_status", "0"]}, {"sleep": 15.1}, read, shown]
     steps += [*start(saved(**account()), token_drop=True), read, read, shown, {"exec": ["set", "token_drop", "false"]},
               {"sleep": 2.1}, read, shown]
     slow = {"rotate": True, "token_delay": 1}
