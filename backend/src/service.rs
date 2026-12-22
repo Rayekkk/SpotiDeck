@@ -31,6 +31,10 @@ const AUTO_SELECT_TIMEOUT: f64 = 120.0;
 const AUTO_SELECT_POLL: f64 = 0.5;
 const AUTO_SELECT_SETTLE: f64 = 1.0;
 const AUTO_SELECT_RETRIES: [f64; 5] = [0.5, 1.0, 2.0, 4.0, 8.0];
+/// The unload ends within this: the shim waits 4 s for it.
+const UNLOAD_SECONDS: f64 = 3.5;
+/// The most of it that waits for a refresh of the sign-in.
+const REFRESH_SECONDS: f64 = 2.0;
 const LOCAL_SOURCES: [&str; 2] = ["soloist", "flatpak"];
 const BALANCE_HERE_ONLY: &str = "Balance works when Spotify plays on this handheld.";
 
@@ -2039,8 +2043,10 @@ impl Service {
     }
 
     /// End everything for the unload: background work is cancelled, the sign-in and phone servers close, Soloist
-    /// ends and the other apps' volume is restored while it exits. Settings and the account stay.
+    /// ends and the other apps' volume is restored while it exits; what time is left goes to a refresh of the sign-in
+    /// that waits for its answer. Settings and the account stay.
     pub async fn abandon(&self) {
+        let end = mono() + UNLOAD_SECONDS;
         self.closed.set(true);
         *self.device_selection.borrow_mut() = None;
         self.auto_select_generation
@@ -2076,6 +2082,8 @@ impl Service {
                     as std::pin::Pin<Box<dyn Future<Output = ()>>>
             });
         self.player.abandon(meanwhile).await;
+        let left = (end - mono()).min(REFRESH_SECONDS);
+        self.spotify.finish_refresh(left).await;
     }
 
     pub async fn close(&self) {
@@ -2129,7 +2137,7 @@ mod tests {
     use super::*;
     use crate::audio::tests::{PipeWire, over, stream};
     use crate::soloist::tests::{Server, TRACK};
-    use crate::spotify::tests::{Fake, online};
+    use crate::spotify::tests::{Fake, on_disk, online, rotated, signed_in};
 
     fn service(dir: &crate::testing::Scratch, answers: &[(u16, Value)]) -> (Rc<Service>, Rc<Fake>) {
         let (spotify, fake) = online(dir.path(), answers);
@@ -2429,6 +2437,57 @@ mod tests {
         });
         let sent = r#"PUT /me/player {"device_ids":["tv"],"play":false}"#;
         assert_eq!(fake.writes(), [sent]);
+    }
+
+    /// A service in Balance mode with one quieter game, a player that does not exit by itself, and a refresh of the
+    /// sign-in that Spotify was asked for.
+    async fn refreshing(
+        dir: &crate::testing::Scratch,
+    ) -> (Rc<Service>, Rc<Fake>, Rc<PipeWire>, JoinHandle<()>) {
+        let (spotify, fake) = signed_in(dir.path(), 0, &[rotated()]);
+        let store = spotify.store.clone();
+        let player = Player::new(store.clone(), &dir.path().join("player"));
+        let (mixer, pipewire) = over(store, vec![stream(10, 100, "Game", 1.0)]);
+        mixer.set_volume(&json!(40)).await.unwrap();
+        *player.soloist.process.borrow_mut() = Some(crate::player::tests::process());
+        let service = Service::new(spotify.clone(), player, Some(mixer), String::new());
+        let read = tokio::task::spawn_local(async move {
+            spotify.get::<Value>("/me", &[]).await.unwrap_err();
+        });
+        fake.asked.notified().await;
+        (service, fake, pipewire, read)
+    }
+
+    #[test]
+    fn a_refresh_answered_during_the_unload_is_saved() {
+        let dir = crate::testing::Scratch::new();
+        crate::testing::block_local(async {
+            let (service, fake, pipewire, read) = refreshing(&dir).await;
+            let answer = async {
+                tokio::time::sleep(secs(1.5)).await; // after the player's end
+                assert_eq!(pipewire.gain(10), 1.0);
+                fake.gate.add_permits(1);
+            };
+            tokio::join!(service.abandon(), answer);
+            assert_eq!(on_disk(dir.path()), json!("new"));
+            read.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn the_unload_ends_in_time_without_an_answer() {
+        let dir = crate::testing::Scratch::new();
+        crate::testing::block_local(async {
+            let (service, _, pipewire, _) = refreshing(&dir).await;
+            // the restore takes nearly all of its two seconds
+            let slow = |_: &[&str]| std::thread::sleep(secs(1.9));
+            *pipewire.before.borrow_mut() = Some(Box::new(slow));
+            let start = mono();
+            service.abandon().await;
+            let took = mono() - start;
+            assert!((3.0..4.0).contains(&took), "{took}");
+            assert_eq!(pipewire.gain(10), 1.0);
+        });
     }
 
     /// Start and Stop of both players, with programs of the test's own in place of Soloist and Flatpak.

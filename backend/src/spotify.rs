@@ -287,7 +287,10 @@ async fn ask_tokens(form: &[(&str, String)]) -> Result<Answer, Error> {
 pub struct Spotify {
     me: std::rc::Weak<Self>,
     pub store: Rc<Store>,
+    /// Held during a refresh, until its answer is saved.
     token_lock: Mutex<()>,
+    /// The plugin is being unloaded: no new refresh.
+    closing: Cell<bool>,
     auth_lock: Mutex<()>,
     epoch: Cell<u64>,
     pending: RefCell<Option<Pending>>,
@@ -307,6 +310,7 @@ impl Spotify {
             me: me.clone(),
             store,
             token_lock: Mutex::new(()),
+            closing: Cell::new(false),
             auth_lock: Mutex::new(()),
             epoch: Cell::new(0),
             pending: RefCell::new(None),
@@ -453,6 +457,7 @@ impl Spotify {
 
     /// `close()` without awaiting, for Decky's unload: the sign-in server stops listening now.
     pub fn abandon(&self) {
+        self.closing.set(true);
         self.store.save_kept(true);
         self.epoch.set(self.epoch.get() + 1);
         *self.pending.borrow_mut() = None;
@@ -463,6 +468,13 @@ impl Spotify {
         if let Some(expiry) = self.expiry.borrow_mut().take() {
             expiry.abort();
         }
+    }
+
+    /// Waits, for `seconds` at most, until a refresh in progress has saved its answer: a new refresh token has ended the
+    /// one in the file, and without it the next start would be signed out.
+    pub async fn finish_refresh(&self, seconds: f64) {
+        let most = Duration::from_secs_f64(seconds.max(0.0));
+        let _ = tokio::time::timeout(most, self.token_lock.lock()).await;
     }
 
     fn serve(self: &Rc<Self>, stream: tokio::net::TcpStream) {
@@ -656,6 +668,9 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
 
     async fn token_steps(&self) -> Result<String, Error> {
         let _token = self.token_lock.lock().await;
+        if self.closing.get() {
+            return Err(account_changed()); // it waited behind a refresh that the unload waits for too
+        }
         let Some(account) = self.account() else {
             return Err(sp("Connect your Spotify account to continue.", "auth"));
         };
@@ -942,7 +957,7 @@ pub(crate) mod tests {
     const ID: &str = "0123456789abcdef0123456789abcdef";
 
     /// Signed in with the refresh token "old" and an access token that ran out; `answers` follow.
-    fn signed_in(
+    pub fn signed_in(
         dir: &std::path::Path,
         open: usize,
         answers: &[(u16, Value)],
@@ -980,7 +995,7 @@ pub(crate) mod tests {
         (spotify, fake)
     }
 
-    fn rotated() -> (u16, Value) {
+    pub fn rotated() -> (u16, Value) {
         (
             200,
             json!({"access_token": "a1", "refresh_token": "new", "expires_in": 3600}),
@@ -988,7 +1003,7 @@ pub(crate) mod tests {
     }
 
     /// What a restart would read.
-    fn on_disk(dir: &std::path::Path) -> Value {
+    pub fn on_disk(dir: &std::path::Path) -> Value {
         Store::new(&dir.join("settings"))
             .unwrap()
             .get("refresh_token")
@@ -1037,6 +1052,27 @@ pub(crate) mod tests {
             spotify.abandon();
         });
         assert_eq!(on_disk(dir.path()), json!("new"));
+    }
+
+    #[test]
+    fn the_unload_sends_no_refresh_of_a_waiting_read() {
+        let dir = crate::testing::Scratch::new();
+        let (spotify, fake) = signed_in(dir.path(), 0, &[(500, json!({}))]);
+        crate::testing::block_local(async {
+            let read = || {
+                let this = spotify.clone();
+                tokio::task::spawn_local(async move { this.token().await })
+            };
+            let (first, second) = (read(), read());
+            fake.asked.notified().await;
+            spotify.abandon();
+            fake.gate.add_permits(9);
+            spotify.finish_refresh(5.0).await;
+            first.await.unwrap().unwrap_err();
+            second.await.unwrap().unwrap_err();
+        });
+        assert_eq!(fake.sent.borrow().len(), 1);
+        assert_eq!(on_disk(dir.path()), json!("old"));
     }
 
     #[test]

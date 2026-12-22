@@ -1246,12 +1246,12 @@ pub(crate) mod tests {
         /// How often the whole graph was read.
         dumps: Cell<usize>,
         /// Sees every `pw-cli` call before it changes anything.
-        before: RefCell<Option<BeforeWrite>>,
+        pub before: RefCell<Option<BeforeWrite>>,
         /// Told about every change at once.
         monitor: RefCell<Option<Rc<GraphMonitor>>>,
     }
 
-    type BeforeWrite = Box<dyn Fn(&[&str])>;
+    pub type BeforeWrite = Box<dyn Fn(&[&str])>;
 
     pub fn stream(id: u64, serial: u64, name: &str, volume: f64) -> Value {
         json!({"type": "PipeWire:Interface:Node", "id": id, "info": {

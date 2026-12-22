@@ -103,7 +103,8 @@ Known differences from 2.1.0, not in the cases:
 - A small number reads `0.000032` in the account file and in what `pw-cli` gets, not `3.2e-05`: the same value.
 - Playback accepted from a command is compared with the last snapshot by value; 2.1.0 compared the same object.
 - A new refresh token that cannot be saved is used anyway and written later (at most every 30 s, and at the unload); one
-  that arrives after a new sign-in was opened, or after its caller gave up, is kept. 2.1.0 lost it in all three cases.
+  that arrives after a new sign-in was opened, after its caller gave up, or within 2 s of the unload (which waits for
+  it, 3.5 s at most with everything else) is kept. 2.1.0 lost it in all four cases.
 - What has already happened (a new refresh token, a started player) is saved also when the settings are at their limit of
   64 KB; 2.1.0 refused it, and lost the token.
 - Fields of the sign-in server's answers count as missing when they have another type: a `refresh_token` that is null,
