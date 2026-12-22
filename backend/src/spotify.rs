@@ -2,7 +2,7 @@
 // Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 // Copyright (c) 2026 Rayek
 
-//! Spotify's Web API and sign-in (2.x's `spotify.py`): PKCE in the handheld's browser with the callback on
+//! Spotify's Web API and sign-in: PKCE in the handheld's browser with the callback on
 //! `http://127.0.0.1:43891/callback`, the refresh token kept in the account file, a shared 429 back-off, and every
 //! Spotify error as a sentence for the panel. Nothing of a token, a callback or a response body reaches a log.
 
@@ -10,16 +10,17 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::py::{str_of, truthy};
 use dk::Error;
 use dk::net::{NetError, Options, Redirects, Response};
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-use crate::sp::{get, mono, now_ms, quote_plus, sp, sp_retry, spe, wall};
+use crate::media::Maybe;
+use crate::sp::{code, mono, now_ms, sp, sp_retry, spe, urlencode, wall};
 use crate::store::Store;
 
 pub const API: &str = "https://api.spotify.com/v1";
@@ -49,7 +50,7 @@ pub fn callback_error(code: &str) -> &'static str {
 
 /// A sentence for a refused code exchange, from the OAuth error code only (the description can echo values).
 pub fn token_error(data: &Value) -> &'static str {
-    match data.get("error").and_then(Value::as_str) {
+    match data["error"].as_str() {
         Some("invalid_client") => {
             "Spotify does not recognize this Client ID. Copy it again from your app in the Spotify dashboard."
         }
@@ -63,11 +64,11 @@ pub fn token_error(data: &Value) -> &'static str {
 /// A sentence for a Web API 403, or None: Premium for playback, the app's user list in Development mode,
 /// a command that does not fit what is playing.
 pub fn denial(data: &Value) -> Option<&'static str> {
-    let error = data.get("error")?.as_object()?;
-    if error.get("reason") == Some(&json!("PREMIUM_REQUIRED")) {
+    let error = &data["error"];
+    if error["reason"] == "PREMIUM_REQUIRED" {
         return Some("Spotify Premium is required to control playback.");
     }
-    let message = error.get("message")?.as_str()?.to_lowercase();
+    let message = error["message"].as_str()?.to_lowercase();
     // "User not registered in the Developer Dashboard", earlier "... the user may not be registered."
     if message.contains("not registered") || message.contains("not be registered") {
         return Some(
@@ -79,27 +80,6 @@ pub fn denial(data: &Value) -> Option<&'static str> {
         return Some("Spotify cannot do this right now. Check what is playing and try again.");
     }
     None
-}
-
-/// `int(text)` as Python reads a header: surrounding whitespace, a sign, digits with single underscores.
-pub fn py_int(text: &str) -> Option<i64> {
-    let t = text.trim_matches(|c: char| c.is_ascii_whitespace() || crate::py::is_space(c));
-    let (negative, digits) = match t.as_bytes().first() {
-        Some(b'-') => (true, &t[1..]),
-        Some(b'+') => (false, &t[1..]),
-        _ => (false, t),
-    };
-    if digits.is_empty()
-        || digits.starts_with('_')
-        || digits.ends_with('_')
-        || digits.contains("__")
-        || !digits.bytes().all(|b| b.is_ascii_digit() || b == b'_')
-    {
-        return None;
-    }
-    let value: i128 = digits.replace('_', "").parse().ok()?;
-    let value = if negative { -value } else { value };
-    Some(value.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
 }
 
 /// An answer of the Web API as `T`, or None for an empty one (204 while nothing plays). A `T` made of `Maybe` fields
@@ -136,7 +116,8 @@ impl Answer {
     }
 }
 
-/// `http(method, url, headers, payload)`: errors as data; never a body, token or URL in a log.
+/// One request: a refusal of the server is an answer, an error only what brings none. Never a body, token or URL in a
+/// log.
 pub async fn http(
     method: &str,
     url: &str,
@@ -173,7 +154,9 @@ fn read_answer(
 ) -> Result<Answer, Error> {
     let response = match response {
         Ok(response) => response,
-        Err(e) if e.kind == "TooLarge" => return Err(spe("Spotify returned too much data.")),
+        Err(e) if e.kind == dk::net::TOO_LARGE => {
+            return Err(spe("Spotify returned too much data."));
+        }
         Err(e) if dk::net::is_certificate_error(&e) => {
             return Err(sp(
                 "Spotify's secure connection could not be verified. Check your handheld's date and system certificates.",
@@ -181,7 +164,7 @@ fn read_answer(
             ));
         }
         Err(e) if e.message.contains("redirected") => {
-            // urllib with a handler that refuses redirects answers the 3xx itself: no JSON body is kept
+            // dk has no kind for it, only this text
             return Ok(Answer {
                 status: e.status.unwrap_or(302),
                 headers: vec![],
@@ -238,6 +221,38 @@ fn read_answer(
     })
 }
 
+/// What the sign-in server sends for a code or a refresh token. No Debug here and below: no token gets into a log.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Tokens {
+    access_token: Maybe<String>,
+    refresh_token: Maybe<String>,
+    expires_in: Maybe<f64>,
+    scope: Maybe<String>,
+}
+
+impl Tokens {
+    /// Those of an accepted request; any other answer holds none.
+    fn read(answer: &Answer) -> Self {
+        let data = answer.data.clone();
+        let accepted = (200..300).contains(&answer.status);
+        let tokens = accepted.then(|| read(data).ok().flatten());
+        tokens.flatten().unwrap_or_default()
+    }
+
+    /// When the access token ends: in an hour if the answer does not say.
+    fn expires_at(&self) -> Value {
+        json!(wall() + self.expires_in.unwrap_or(3600.0))
+    }
+}
+
+/// The signed-in account: what a refresh of its access token needs.
+#[derive(Clone, PartialEq)]
+struct Account {
+    client_id: String,
+    refresh_token: String,
+}
+
 struct Pending {
     state: String,
     verifier: String,
@@ -246,11 +261,27 @@ struct Pending {
     epoch: u64,
 }
 
+/// The last refresh that failed; it counts only for the account and epoch it was made with.
 struct RefreshFailure {
-    identity: (u64, Value, Value),
+    identity: (u64, Account),
     until: f64,
-    message: String,
-    code: String,
+    error: Error,
+}
+
+fn account_changed() -> Error {
+    sp("Your account changed. Please try again.", "auth")
+}
+
+/// One request to the sign-in server.
+async fn ask_tokens(form: &[(&str, String)]) -> Result<Answer, Error> {
+    let headers = [("Content-Type", "application/x-www-form-urlencoded")];
+    http(
+        "POST",
+        TOKEN_URL,
+        &headers,
+        Some(urlencode(form).as_bytes()),
+    )
+    .await
 }
 
 pub struct Spotify {
@@ -302,21 +333,25 @@ impl Spotify {
         self.pending.borrow().is_some()
     }
 
+    fn account(&self) -> Option<Account> {
+        Some(Account {
+            client_id: self.store.text("client_id")?,
+            refresh_token: self.store.text("refresh_token")?,
+        })
+    }
+
     pub fn connected(&self) -> bool {
-        truthy(&self.store.get("refresh_token"))
+        self.account().is_some()
     }
 
     pub fn needs_reauthorization(&self) -> bool {
-        let granted = match self.store.get("granted_scopes") {
-            Value::String(s) => s,
-            _ => String::new(),
-        };
+        let granted = self.store.text("granted_scopes").unwrap_or_default();
         let granted: Vec<&str> = granted.split_whitespace().collect();
         self.connected() && !SCOPES.split(' ').all(|s| granted.contains(&s))
     }
 
     pub async fn begin_auth(self: &Rc<Self>, client_id: &Value) -> Result<Value, Error> {
-        let client_id = match client_id.as_str().map(crate::py::strip) {
+        let client_id = match client_id.as_str().map(str::trim) {
             Some(id) if crate::sp::is_client_id(id) => id.to_owned(),
             _ => {
                 return Err(sp(
@@ -328,7 +363,6 @@ impl Spotify {
         let _auth = self.auth_lock.lock().await;
         self.cancel_auth().await;
         self.epoch.set(self.epoch.get() + 1);
-        *self.refresh_failure.borrow_mut() = None;
         let verifier = crate::sp::token_urlsafe(64);
         let state = crate::sp::token_urlsafe(32);
         *self.pending.borrow_mut() = Some(Pending {
@@ -371,20 +405,16 @@ impl Spotify {
         use sha2::Digest;
         let challenge = crate::sp::b64url(&sha2::Sha256::digest(verifier.as_bytes()));
         let params = [
-            ("response_type", "code"),
-            ("client_id", client_id.as_str()),
-            ("redirect_uri", REDIRECT),
-            ("scope", SCOPES),
-            ("state", state.as_str()),
-            ("code_challenge_method", "S256"),
-            ("code_challenge", challenge.as_str()),
+            ("response_type", "code".to_owned()),
+            ("client_id", client_id),
+            ("redirect_uri", REDIRECT.to_owned()),
+            ("scope", SCOPES.to_owned()),
+            ("state", state),
+            ("code_challenge_method", "S256".to_owned()),
+            ("code_challenge", challenge),
         ];
-        let query: Vec<String> = params
-            .iter()
-            .map(|(k, v)| format!("{}={}", quote_plus(k), quote_plus(v)))
-            .collect();
         Ok(
-            json!({"url": format!("https://accounts.spotify.com/authorize?{}", query.join("&")),
+            json!({"url": format!("https://accounts.spotify.com/authorize?{}", urlencode(&params)),
                   "redirect": REDIRECT, "expiresAt": now_ms() + 300_000}),
         )
     }
@@ -413,7 +443,6 @@ impl Spotify {
     /// Close owned callback connections and the server during unload.
     pub async fn close(&self) {
         self.epoch.set(self.epoch.get() + 1);
-        *self.refresh_failure.borrow_mut() = None;
         self.cancel_auth().await;
         let tasks: Vec<_> = self.callbacks.borrow_mut().drain(..).collect();
         for (_, task) in tasks {
@@ -422,7 +451,7 @@ impl Spotify {
         }
     }
 
-    /// `close()` without awaiting, for the unload: the sign-in server stops listening now.
+    /// `close()` without awaiting, for Decky's unload: the sign-in server stops listening now.
     pub fn abandon(&self) {
         self.store.save_kept(true);
         self.epoch.set(self.epoch.get() + 1);
@@ -461,11 +490,11 @@ impl Spotify {
                         "Connected to Spotify. You can close this page and return to Decky.".into();
                 }
                 Ok(false) => {}
-                Err(e) if crate::sp::is_sp(&e) => {
+                Err(e) if e.is_refusal() => {
                     message = e.message().to_owned();
                     *self.auth_error.borrow_mut() = Some(message.clone());
                 }
-                Err(_) => {} // a bug or a store that cannot be written: the generic page, as 2.x
+                Err(_) => {} // a bug or a store that cannot be written: the generic page
             }
         }
         let body = format!(
@@ -506,7 +535,7 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
         let hosts: Vec<&str> = lines
             .filter_map(|line| line.split_once(':'))
             .filter(|(name, _)| name.eq_ignore_ascii_case("host"))
-            .map(|(_, value)| crate::py::strip(value))
+            .map(|(_, value)| value.trim())
             .collect();
         let valid = method == "GET"
             && matches!(protocol, "HTTP/1.0" | "HTTP/1.1")
@@ -532,10 +561,8 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
         let (scheme, netloc, path, query, fragment) = crate::sp::urlsplit(url);
         let params = crate::sp::parse_qs(&query);
         let value = |name: &str| {
-            params
-                .iter()
-                .find(|(n, _)| n == name)
-                .map(|(_, v)| v.clone())
+            let (_, values) = params.iter().find(|(n, _)| n == name)?;
+            values.first().map(String::as_str)
         };
         let _auth = self.auth_lock.lock().await;
         if (scheme.as_str(), netloc.as_str(), path.as_str()) != ("http", REDIRECT_HOST, "/callback")
@@ -543,7 +570,7 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
         {
             return Err(invalid());
         }
-        let state = value("state").map(|v| v[0].clone()).unwrap_or_default();
+        let state = value("state").unwrap_or_default();
         let fits = self.pending.borrow().as_ref().is_some_and(|p| {
             mono() <= p.expires && crate::sp::compare_digest(state.as_bytes(), p.state.as_bytes())
         });
@@ -558,58 +585,39 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
         }
         let pending = self.pending.borrow_mut().take().expect("checked above"); // one use, also when refused
         self.cancel_auth().await;
-        let code = value("code");
-        if value("error").is_some() || code.is_none() {
-            let error = value("error").map(|v| v[0].clone()).unwrap_or_default();
-            let text = callback_error(&error).to_owned();
-            *self.auth_error.borrow_mut() = Some(text.clone());
-            return Err(sp(text, "auth"));
-        }
-        let body = [
-            ("grant_type", "authorization_code"),
-            ("code", code.expect("checked above")[0].as_str()),
-            ("redirect_uri", REDIRECT),
-            ("client_id", pending.client_id.as_str()),
-            ("code_verifier", pending.verifier.as_str()),
-        ]
-        .iter()
-        .map(|(k, v)| format!("{}={}", quote_plus(k), quote_plus(v)))
-        .collect::<Vec<_>>()
-        .join("&");
-        let answer = http(
-            "POST",
-            TOKEN_URL,
-            &[("Content-Type", "application/x-www-form-urlencoded")],
-            Some(body.as_bytes()),
-        )
-        .await?;
-        let data = &answer.data;
-        let text_of = |key: &str| {
-            data.get(key)
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
+        let refused = |why: &str| {
+            *self.auth_error.borrow_mut() = Some(why.to_owned());
+            sp(why, "auth")
         };
-        if answer.status != 200
-            || !data.is_object()
-            || text_of("refresh_token").is_none()
-            || text_of("access_token").is_none()
-        {
-            let text = token_error(data).to_owned();
-            *self.auth_error.borrow_mut() = Some(text.clone());
-            return Err(sp(text, "auth"));
-        }
+        let code = match (value("code"), value("error")) {
+            (Some(code), None) => code.to_owned(),
+            (_, error) => return Err(refused(callback_error(error.unwrap_or_default()))),
+        };
+        let answer = ask_tokens(&[
+            ("grant_type", "authorization_code".into()),
+            ("code", code),
+            ("redirect_uri", REDIRECT.into()),
+            ("client_id", pending.client_id.clone()),
+            ("code_verifier", pending.verifier),
+        ])
+        .await?;
+        let tokens = Tokens::read(&answer);
+        let (Some(access), Some(refresh)) =
+            (tokens.access_token.text(), tokens.refresh_token.text())
+        else {
+            return Err(refused(token_error(&answer.data)));
+        };
         if self.epoch.get() != pending.epoch {
             return Err(sp("This sign-in session was cancelled.", "auth"));
         }
-        let expires_in = py_int_value(data.get("expires_in").unwrap_or(&json!(3600)))?;
         self.store.update(&[
             ("client_id", json!(pending.client_id)),
-            ("access_token", data["access_token"].clone()),
-            ("refresh_token", data["refresh_token"].clone()),
-            ("expires_at", crate::sp::num_f(wall() + expires_in as f64)),
+            ("access_token", json!(access)),
+            ("refresh_token", json!(refresh)),
+            ("expires_at", tokens.expires_at()),
             (
                 "granted_scopes",
-                data.get("scope").cloned().unwrap_or(json!(SCOPES)),
+                json!(tokens.scope.as_deref().unwrap_or(SCOPES)),
             ),
             ("setup_client_id", Value::Null),
         ])?;
@@ -617,13 +625,11 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
         self.epoch.set(self.epoch.get() + 1);
         *self.auth_error.borrow_mut() = None;
         self.backoff_until.set(0.0);
-        *self.refresh_failure.borrow_mut() = None;
         Ok(())
     }
 
     pub async fn disconnect(&self) -> Result<(), Error> {
         self.epoch.set(self.epoch.get() + 1);
-        *self.refresh_failure.borrow_mut() = None;
         self.cancel_auth().await;
         {
             let _token = self.token_lock.lock().await;
@@ -650,150 +656,93 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
 
     async fn token_steps(&self) -> Result<String, Error> {
         let _token = self.token_lock.lock().await;
-        let identity = (
-            self.epoch.get(),
-            self.store.get("client_id"),
-            self.store.get("refresh_token"),
-        );
-        let stale = self
-            .refresh_failure
-            .borrow()
-            .as_ref()
-            .is_some_and(|f| f.identity != identity);
-        if stale {
-            *self.refresh_failure.borrow_mut() = None;
-        }
-        if !truthy(&self.store.get("refresh_token")) {
+        let Some(account) = self.account() else {
             return Err(sp("Connect your Spotify account to continue.", "auth"));
-        }
+        };
         self.store.save_kept(false);
         // A refresh before this one can set Retry-After while this caller waited for the lock.
         self.check_backoff()?;
-        let access = self.store.get("access_token");
-        let expires_at = self.store.get_or("expires_at", json!(0));
-        if truthy(&access) {
-            let expires = match &expires_at {
-                Value::Bool(b) => Some(f64::from(u8::from(*b))),
-                other => crate::sp::real(other),
-            };
-            let fresh = match expires {
-                Some(at) => at > wall() + 45.0,
-                None => return Err(compare_error(&expires_at)),
-            };
-            if fresh {
-                return bearer(&access);
-            }
-        }
-        let failure = self
-            .refresh_failure
-            .borrow()
-            .as_ref()
-            .map(|f| (f.until, f.message.clone(), f.code.clone()));
-        if let Some((until, message, code)) = failure {
-            if mono() < until {
-                return Err(sp(message, &code));
-            }
-            *self.refresh_failure.borrow_mut() = None;
+        let expires_at = Maybe::<f64>::read(self.store.get("expires_at"));
+        if let Some(access) = self.store.text("access_token")
+            && expires_at.is_some_and(|at| at > wall() + 45.0)
+        {
+            return Ok(access);
         }
         let epoch = self.epoch.get();
-        let result = self.refresh(epoch, &identity.1, &identity.2).await;
-        match result {
-            Ok(token) => {
-                *self.refresh_failure.borrow_mut() = None;
-                Ok(token)
-            }
-            Err(e) => {
-                if epoch != self.epoch.get() {
-                    return Err(sp("Your account changed. Please try again.", "auth"));
-                }
-                let current = (
-                    self.epoch.get(),
-                    self.store.get("client_id"),
-                    self.store.get("refresh_token"),
-                );
-                if crate::sp::is_sp(&e)
-                    && truthy(&current.2)
-                    && crate::sp::code(&e) != "rate_limit"
-                    && identity == current
-                {
-                    // Waiting reads share one failed attempt; later reads retry after a short pause.
-                    *self.refresh_failure.borrow_mut() = Some(RefreshFailure {
-                        identity,
-                        until: mono() + REFRESH_FAILURE_COOLDOWN,
-                        message: e.message().to_owned(),
-                        code: crate::sp::code(&e).to_owned(),
-                    });
-                }
-                Err(e)
-            }
+        let identity = (epoch, account);
+        if let Some(failure) = self.refresh_failure.borrow().as_ref()
+            && failure.identity == identity
+            && mono() < failure.until
+        {
+            return Err(failure.error.clone());
         }
+        let result = self.refresh(epoch, &identity.1).await;
+        if let Err(error) = &result
+            && code(error) != "rate_limit"
+            && epoch == self.epoch.get()
+            && let Some(account) = self.account()
+        {
+            // Waiting reads share one failed attempt; later reads retry after a short pause.
+            *self.refresh_failure.borrow_mut() = Some(RefreshFailure {
+                identity: (epoch, account),
+                until: mono() + REFRESH_FAILURE_COOLDOWN,
+                error: error.clone(),
+            });
+        }
+        result
     }
 
-    async fn refresh(&self, epoch: u64, client: &Value, old: &Value) -> Result<String, Error> {
-        let body = crate::sp::urlencode(&[
+    /// A new access token, kept before anyone uses it.
+    async fn refresh(&self, epoch: u64, account: &Account) -> Result<String, Error> {
+        let answer = ask_tokens(&[
             ("grant_type", "refresh_token".into()),
-            ("refresh_token", str_of(old)),
-            ("client_id", str_of(client)),
-        ]);
-        let answer = http(
-            "POST",
-            TOKEN_URL,
-            &[("Content-Type", "application/x-www-form-urlencoded")],
-            Some(body.as_bytes()),
-        )
-        .await?;
-        if epoch != self.epoch.get() {
-            // A sign-in was opened meanwhile. It may still be cancelled: the account then goes on with the new token.
-            let same =
-                self.store.get("client_id") == *client && self.store.get("refresh_token") == *old;
-            if same && answer.status == 200 && truthy(get(&answer.data, "refresh_token")) {
-                self.keep_tokens(&answer.data)?;
-            }
-            return Err(sp("Your account changed. Please try again.", "auth"));
+            ("refresh_token", account.refresh_token.clone()),
+            ("client_id", account.client_id.clone()),
+        ])
+        .await;
+        let tokens = answer.as_ref().map(Tokens::read).unwrap_or_default();
+        // First of all, whatever else is wrong with the answer: a new refresh token has ended the old one. Also when a
+        // sign-in was opened meanwhile: it may still be cancelled, and the account then goes on.
+        if self.account().as_ref() == Some(account) {
+            self.keep_tokens(&tokens);
         }
+        if epoch != self.epoch.get() {
+            return Err(account_changed());
+        }
+        let answer = answer?;
         if answer.status == 400 || answer.status == 401 {
             self.store.keep(&[
                 ("access_token", Value::Null),
                 ("refresh_token", Value::Null),
                 ("expires_at", json!(0)),
             ]);
-            if answer.data.get("error") == Some(&json!("invalid_client")) {
-                return Err(sp(
-                    "Spotify no longer accepts this app's Client ID. Check the app in the Spotify dashboard, then connect again.",
-                    "auth",
-                ));
-            }
             // invalid_grant: Spotify ends a sign-in after six months, or the account removed the app's access.
-            return Err(sp(
-                "Your Spotify sign-in expired or was revoked. Connect again in Settings.",
-                "auth",
-            ));
+            let why = match answer.data["error"].as_str() {
+                Some("invalid_client") => {
+                    "Spotify no longer accepts this app's Client ID. Check the app in the Spotify dashboard, then connect again."
+                }
+                _ => "Your Spotify sign-in expired or was revoked. Connect again in Settings.",
+            };
+            return Err(sp(why, "auth"));
         }
-        self.check(&answer, &Value::Null)?;
-        let data = &answer.data;
-        if !data.is_object() || !truthy(get(data, "access_token")) {
-            return Err(sp("Spotify returned an invalid sign-in response.", "auth"));
-        }
-        self.keep_tokens(data)?;
-        bearer(&data["access_token"])
+        self.check(&answer)?;
+        let access = tokens.access_token.text().map(str::to_owned);
+        access.ok_or_else(|| sp("Spotify returned an invalid sign-in response.", "auth"))
     }
 
-    fn keep_tokens(&self, data: &Value) -> Result<(), Error> {
-        let refresh = data
-            .get("refresh_token")
-            .cloned()
-            .unwrap_or_else(|| self.store.get("refresh_token"));
-        // The refresh token first, whatever else is wrong with the answer.
-        let expires_in = py_int_value(data.get("expires_in").unwrap_or(&json!(3600)));
-        self.store.keep(&[
-            ("access_token", get(data, "access_token").clone()),
-            ("refresh_token", refresh),
-            (
-                "expires_at",
-                crate::sp::num_f(wall() + *expires_in.as_ref().unwrap_or(&0) as f64),
-            ),
-        ]);
-        expires_in.map(|_| ())
+    /// Without a new refresh token the old one goes on.
+    fn keep_tokens(&self, tokens: &Tokens) {
+        let mut new = vec![];
+        if let Some(refresh) = tokens.refresh_token.text() {
+            new.push(("refresh_token", json!(refresh)));
+        }
+        if let Some(access) = tokens.access_token.text() {
+            new.push(("access_token", json!(access)));
+            new.push(("expires_at", tokens.expires_at()));
+        }
+        if !new.is_empty() {
+            self.store.keep(&new);
+        }
     }
 
     fn check_backoff(&self) -> Result<(), Error> {
@@ -808,7 +757,7 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
         Ok(())
     }
 
-    fn check(&self, answer: &Answer, data: &Value) -> Result<(), Error> {
+    fn check(&self, answer: &Answer) -> Result<(), Error> {
         match answer.status {
             429 => {
                 let delay = answer.header("retry-after");
@@ -822,7 +771,7 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
                 ))
             }
             403 => {
-                if let Some(detail) = denial(data) {
+                if let Some(detail) = denial(&answer.data) {
                     return Err(sp(detail, "restricted"));
                 }
                 if self.needs_reauthorization() {
@@ -867,13 +816,13 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
         body: Option<&Value>,
     ) -> Result<Value, Error> {
         if !path.starts_with('/') || path.contains('?') || path.contains("..") {
-            return Err(Error::new("ValueError", "Invalid API path"));
+            return Err(Error::other("Invalid API path"));
         }
         self.check_backoff()?;
         let epoch = self.epoch.get();
         let url = match params.is_empty() {
             true => format!("{API}{path}"),
-            false => format!("{API}{path}?{}", crate::sp::urlencode(params)),
+            false => format!("{API}{path}?{}", urlencode(params)),
         };
         let payload = body.map(Value::to_string);
         for attempt in 0..2 {
@@ -890,58 +839,21 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
             )
             .await?;
             if epoch != self.epoch.get() {
-                return Err(sp("Your account changed. Please try again.", "auth"));
+                return Err(account_changed());
             }
             if answer.status == 401 && attempt == 0 {
                 self.store.keep(&[("expires_at", json!(0))]);
                 continue;
             }
-            self.check(&answer, &answer.data)?;
+            self.check(&answer)?;
             return Ok(answer.data);
         }
         unreachable!("the second attempt returns")
     }
 }
 
-/// `int(value)` of a JSON value (`expires_in`): an int, a float truncated, a numeric str; anything else is Python's
-/// error.
-fn py_int_value(value: &Value) -> Result<i64, Error> {
-    match value {
-        Value::String(s) => py_int(s).ok_or_else(|| {
-            Error::new(
-                "ValueError",
-                format!("invalid literal for int() with base 10: {s:?}"),
-            )
-        }),
-        Value::Number(_) | Value::Bool(_) => Ok(crate::sp::trunc(value)),
-        other => Err(crate::sp::type_error(format!(
-            "int() argument must be a string, a bytes-like object or a real number, not '{}'",
-            crate::sp::type_name(other)
-        ))),
-    }
-}
-
-/// The token for `"Bearer " + token`: Python refuses to add anything but a str.
-fn bearer(token: &Value) -> Result<String, Error> {
-    match token {
-        Value::String(s) => Ok(s.clone()),
-        other => Err(crate::sp::type_error(format!(
-            "can only concatenate str (not \"{}\") to str",
-            crate::sp::type_name(other)
-        ))),
-    }
-}
-
-/// `expires_at > time.time() + 45` with a value that is not a number.
-fn compare_error(value: &Value) -> Error {
-    crate::sp::type_error(format!(
-        "'>' not supported between instances of '{}' and 'float'",
-        crate::sp::type_name(value)
-    ))
-}
-
 /// The request head (up to and with the blank line), or None for a read error, an early end or a head longer than
-/// `limit` (asyncio's `readuntil` with that limit).
+/// `limit`.
 async fn read_head(stream: &mut tokio::net::TcpStream, limit: usize) -> Option<Vec<u8>> {
     let mut data = vec![];
     let mut buf = [0u8; 4096];
@@ -1209,7 +1121,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn errors_read_like_2x() {
+    fn a_refusal_is_a_sentence() {
         assert_eq!(
             denial(&json!({"error": {"reason": "PREMIUM_REQUIRED"}})),
             Some("Spotify Premium is required to control playback.")
@@ -1233,12 +1145,6 @@ pub(crate) mod tests {
                 .next(),
             Some("This sign-in expired or was already used")
         );
-        assert_eq!(py_int(" 1_0 "), Some(10));
-        assert_eq!(py_int("\u{a0}+7\u{2003}"), Some(7));
-        assert_eq!(py_int("1__0"), None);
-        assert_eq!(py_int("_1"), None);
-        assert_eq!(py_int("1_"), None);
-        assert_eq!(py_int("x"), None);
     }
 
     /// How many seconds the saved access token still works.
@@ -1469,20 +1375,91 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_token_about_to_run_out_is_replaced_only_by_a_whole_one() {
+    fn a_token_about_to_run_out_is_replaced_and_a_new_refresh_token_is_never_lost() {
         let dir = crate::testing::Scratch::new();
         let answers = [(200, json!({"refresh_token": "half"})), rotated()];
-        let (spotify, _) = online(dir.path(), &answers);
+        let (spotify, fake) = online(dir.path(), &answers);
         let soon = json!(wall() + 20.0);
         spotify.store.update(&[("expires_at", soon)]).unwrap();
         crate::testing::block_local(async {
             let e = spotify.token().await.unwrap_err();
             assert_eq!(crate::sp::code(&e), "auth");
-            assert_eq!(on_disk(dir.path()), json!("old"));
+            assert_eq!(on_disk(dir.path()), json!("half")); // the old one may have ended
+            assert!(spotify.token().await.is_err()); // the same failure: nothing is asked again
+            assert_eq!(fake.sent.borrow().len(), 1);
             *spotify.refresh_failure.borrow_mut() = None; // its pause is over
             assert_eq!(spotify.token().await.unwrap(), "a1");
         });
+        assert!(fake.sent.borrow()[1].contains("refresh_token=half"));
         assert!((3500.0..=3600.0).contains(&token_lasts(&spotify)));
+    }
+
+    #[test]
+    fn an_odd_answer_to_a_refresh_never_signs_out() {
+        let whole = json!({"access_token": "a1", "expires_in": 60});
+        let with = |key: &str, value: &Value| {
+            let mut answer = whole.clone();
+            answer[key] = value.clone();
+            answer
+        };
+        let odd = [json!(null), json!(""), json!(5), json!({"a": 1}), json!([])];
+        for value in &odd {
+            for (answer, lasts, good) in [
+                (with("refresh_token", value), 60.0, true),
+                (
+                    with("expires_in", value),
+                    if value == 5 { 5.0 } else { 3600.0 },
+                    true,
+                ),
+                (with("access_token", value), 0.0, false),
+                (value.clone(), 0.0, false),
+            ] {
+                let dir = crate::testing::Scratch::new();
+                let (spotify, _) = signed_in(dir.path(), 9, &[(200, answer.clone())]);
+                let read = crate::testing::block_local(async { spotify.token().await });
+                assert_eq!(read.is_ok(), good, "{answer}");
+                assert!(spotify.connected(), "{answer}");
+                assert_eq!(on_disk(dir.path()), json!("old"), "{answer}");
+                if good {
+                    let left = token_lasts(&spotify);
+                    assert!((lasts - 5.0..=lasts).contains(&left), "{answer} {left}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_damaged_field_of_the_account_costs_a_refresh_and_not_the_sign_in() {
+        for (field, value) in [
+            ("access_token", json!(5)),
+            ("access_token", Value::Null),
+            ("expires_at", Value::Null),
+            ("expires_at", json!("soon")),
+            ("expires_at", json!([1])),
+        ] {
+            let dir = crate::testing::Scratch::new();
+            let (spotify, fake) = online(dir.path(), &[rotated()]);
+            spotify.store.update(&[(field, value.clone())]).unwrap();
+            crate::testing::block_local(async {
+                assert_eq!(spotify.token().await.unwrap(), "a1", "{field} {value}");
+            });
+            assert_eq!(fake.sent.borrow().len(), 1);
+            assert_eq!(on_disk(dir.path()), json!("new"));
+        }
+        // half of an account is none, and what is left of it stays
+        for field in ["client_id", "refresh_token"] {
+            for value in [Value::Null, json!(5), json!("")] {
+                let dir = crate::testing::Scratch::new();
+                let (spotify, fake) = online(dir.path(), &[]);
+                spotify.store.update(&[(field, value.clone())]).unwrap();
+                assert!(!spotify.connected() && !spotify.needs_reauthorization());
+                let read = crate::testing::block_local(async { spotify.token().await });
+                let e = read.unwrap_err();
+                assert_eq!(e.message(), "Connect your Spotify account to continue.");
+                assert!(fake.sent.borrow().is_empty());
+                assert_eq!(spotify.store.text("access_token"), Some("access".into()));
+            }
+        }
     }
 
     #[test]
@@ -1541,18 +1518,18 @@ pub(crate) mod tests {
             )
         };
         let error = |kind, message, tls| failed(kind, message, None, tls).err().unwrap();
-        let size = error("TooLarge", "the answer is too large", false);
+        let size = error(dk::net::TOO_LARGE, "the answer is too large", false);
         assert_eq!(size.message(), "Spotify returned too much data.");
         assert_eq!(
-            crate::sp::code(&error("NetError", "could not connect", true)),
+            crate::sp::code(&error(dk::net::NET_ERROR, "could not connect", true)),
             "tls"
         );
         assert_eq!(
-            crate::sp::code(&error("NetError", "could not connect", false)),
+            crate::sp::code(&error(dk::net::NET_ERROR, "could not connect", false)),
             "offline"
         );
         let redirect = "the server redirected the request, which is not allowed here";
-        let answer = failed("NetError", redirect, Some(307), false).unwrap();
+        let answer = failed(dk::net::NET_ERROR, redirect, Some(307), false).unwrap();
         assert_eq!((answer.status, answer.data), (307, json!({})));
     }
 
@@ -1630,7 +1607,7 @@ pub(crate) mod tests {
         crate::testing::block_local(async {
             for path in ["me", "/me?market=PL", "/playlists/../me"] {
                 let e = spotify.request("GET", path, &[], None).await.unwrap_err();
-                assert_eq!(e.name(), "ValueError", "{path}");
+                assert_eq!(e.message(), "Invalid API path", "{path}");
             }
             assert!(fake.sent.borrow().is_empty());
 
@@ -1744,17 +1721,6 @@ pub(crate) mod tests {
         #![proptest_config(generated())]
 
         #[test]
-        fn header_numbers_are_read_in_any_form(n in any::<i64>(), text in any::<String>(), near in "[-+_0-9 ]{0,8}") {
-            prop_assert_eq!(py_int(&format!(" {n}\t")), Some(n));
-            for text in [text, near] {
-                if let Some(n) = py_int(&text) {
-                    prop_assert_eq!(py_int(&n.to_string()), Some(n));
-                    prop_assert!(text.bytes().any(|b| b.is_ascii_digit()));
-                }
-            }
-        }
-
-        #[test]
         fn a_refusal_is_explained_whatever_else_it_holds(any in any_json()) {
             let _ = (denial(&any), denial(&json!({"error": any})), token_error(&any));
             let premium = json!({"error": {"reason": "PREMIUM_REQUIRED", "message": any}});
@@ -1811,7 +1777,7 @@ pub(crate) mod tests {
         ) {
             let dir = crate::testing::Scratch::new();
             let (spotify, fake) = signed_in(dir.path(), 9, &[(200, answer.clone())]);
-            let url = format!("http://{REDIRECT_HOST}/callback?state=the-state&code={}", quote_plus(&code));
+            let url = format!("http://{REDIRECT_HOST}/callback?state=the-state&code={}", crate::sp::quote_plus(&code));
             let finished = crate::testing::block_local(async {
                 open_sign_in(&spotify);
                 spotify.finish_auth(&url).await

@@ -9,6 +9,8 @@
 
 ### 🐛 Fixed
 
+- **Sign-in:** an incomplete answer from Spotify when it renews your sign-in no longer signs you out, and one damaged
+  value in the saved account no longer stops the library until you connect again.
 - **Library, search, queue and devices:** one entry Spotify sends in an unexpected form no longer keeps the whole list
   from opening, and an artist without a name is no longer shown as `None`.
 

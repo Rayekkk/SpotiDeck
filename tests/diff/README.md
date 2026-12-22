@@ -106,6 +106,17 @@ Known differences from 2.1.0, not in the cases:
   that arrives after a new sign-in was opened, or after its caller gave up, is kept. 2.1.0 lost it in all three cases.
 - What has already happened (a new refresh token, a started player) is saved also when the settings are at their limit of
   64 KB; 2.1.0 refused it, and lost the token.
+- Fields of the sign-in server's answers count as missing when they have another type: a `refresh_token` that is null,
+  empty or no text leaves the old one in place (2.1.0 put it there, which signed out), without a usable `expires_in` the
+  access token counts for an hour, without a usable `scope` the requested ones do. A new refresh token is saved also when
+  the answer has no access token; 2.1.0 went on with the old one, which Spotify may have ended. A 2xx answer is as good
+  as 200, and a 403 is explained by its body like one of the Web API.
+- Damaged fields of the account file (the case `damaged`): without a Client ID or a refresh token that is a text the
+  account counts as signed out and Spotify is not asked, and nothing is removed from the file; 2.1.0 sent what was there
+  (`None`, `5`), a refusal that signs out. An `expires_at` that is no number means a refresh; 2.1.0 had an unexpected
+  error in every request until the next sign-in. A saved `clientId` that is no text is not shown.
+- A Client ID typed or pasted, and a header of the browser or the phone, keep U+001C to U+001F at their ends, which
+  Python takes for spaces; such an ID is refused.
 - A start that cannot save "the player is off" goes on and saves it later; 2.1.0 did not start.
 - Until a changed gain of another app is confirmed, its restore record also holds the gain before it (`previous`,
   `previousMute`; 2.1.0 skips them when it reads the file), so a failed or interrupted change is still restored. 2.1.0

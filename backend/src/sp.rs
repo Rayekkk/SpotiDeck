@@ -56,11 +56,6 @@ pub fn retry_after(e: &Error) -> i64 {
     }
 }
 
-/// A `TypeError` with Python's text.
-pub fn type_error(message: impl Into<String>) -> Error {
-    Error::new("TypeError", message)
-}
-
 /// `time.monotonic()`.
 pub fn mono() -> f64 {
     static START: OnceLock<Instant> = OnceLock::new();
@@ -126,19 +121,6 @@ pub fn get<'a>(map: &'a Value, key: &str) -> &'a Value {
 /// `a or b`.
 pub fn or<'a>(a: &'a Value, b: &'a Value) -> &'a Value {
     if crate::py::truthy(a) { a } else { b }
-}
-
-/// `type(value).__name__`.
-pub fn type_name(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "NoneType",
-        Value::Bool(_) => "bool",
-        Value::Number(n) if n.is_f64() => "float",
-        Value::Number(_) => "int",
-        Value::String(_) => "str",
-        Value::Array(_) => "list",
-        Value::Object(_) => "dict",
-    }
 }
 
 /// `value in ("a", "b")`: only an equal str matches.
@@ -421,7 +403,7 @@ pub(crate) mod tests {
             (code(&e), retry_after(&e), e.is_refusal()),
             ("rate_limit", 5, true)
         );
-        assert_eq!(code(&Error::new("ValueError", "x")), "");
+        assert_eq!(code(&Error::other("x")), "");
         assert_eq!(code(&spe("x")), "spotify_error");
     }
 
