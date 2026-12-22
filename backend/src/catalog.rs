@@ -1296,6 +1296,25 @@ mod tests {
     }
 
     #[test]
+    fn an_odd_entry_takes_its_place_but_not_the_list() {
+        let dir = crate::testing::Scratch::new();
+        let song =
+            json!({"type": "track", "uri": SONG, "name": "Song", "artists": 7, "album": "gone"});
+        let page = json!({"items": [null, 5, {"track": null}, {"track": {"type": "ad"}}, {"track": song}],
+                          "next": "https://next", "total": 90});
+        let (service, _) = signed_in(&dir, &[(200, page), (200, json!([]))]);
+        crate::testing::block_local(async {
+            let liked = service.library(&json!("liked"), &json!(30)).await.unwrap();
+            assert_eq!(liked["items"].as_array().unwrap().len(), 1, "{liked}");
+            assert_eq!(liked["items"][0]["position"], 34);
+            assert_eq!((&liked["next"], &liked["total"]), (&json!(35), &json!(90)));
+            let error = service.library(&json!("albums"), &json!(0)).await;
+            let error = error.unwrap_err();
+            assert!(error.message().contains("invalid response"), "{error:?}");
+        });
+    }
+
+    #[test]
     fn a_repeated_search_moves_up_in_the_history_whatever_its_case() {
         let dir = crate::testing::Scratch::new();
         let nothing = || {
