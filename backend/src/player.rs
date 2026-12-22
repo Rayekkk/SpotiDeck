@@ -18,6 +18,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::media::{Item, LocalState};
+use crate::router::{Build, Engine, Status};
 use crate::soloist::{Command, Event, SoloistClient, commands};
 use crate::sp::{mono, sp, today};
 use crate::store::{Store, create_private};
@@ -340,26 +341,39 @@ impl Soloist {
             .is_some_and(|p| p.returncode().is_none())
     }
 
-    pub fn status(&self) -> Value {
+    pub fn status(&self) -> Status {
         let today = today();
         let until = self.valid_until.get();
         let expired = self.build_expired.get() || until.is_some_and(|u| today > u);
         let local = self.local.borrow().clone();
-        json!({"installed": self.installed(),
-        "buildValidUntil": until.map(crate::sp::iso_date),
-        "buildExpired": expired,
-        "buildExpiring": expired || until.is_some_and(|u| u - today <= WARN_DAYS),
-        "running": self.running(),
-        "hasKey": crate::py::truthy(&self.store.get("soloist_key")),
-        "error": *self.error.borrow(),
-        "paired": self.store.get("soloist_paired") == json!(true),
-        "supported": self.supported,
-        "wsConnected": local.as_ref().is_some_and(|l| l.connected.get()),
-        "ready": local.as_ref().is_some_and(|l| l.connected.get() && l.logged_in.get()),
-        "active": self.local_active(),
-        "recovering": self.recovering.get() || local.as_ref().is_some_and(|l| {
-            l.task_running() == Some(true) && !l.connected.get()
-        })})
+        let connected = local.as_ref().is_some_and(|l| l.connected.get());
+        let reconnecting = |l: &Rc<SoloistClient>| l.task_running() == Some(true) && !connected;
+        Status {
+            engine: Engine::Soloist,
+            supported: self.supported,
+            installed: self.installed(),
+            build: Some(Build {
+                build_valid_until: until.map(crate::sp::iso_date),
+                build_expired: expired,
+                build_expiring: expired || until.is_some_and(|u| u - today <= WARN_DAYS),
+            }),
+            has_key: self.key().is_some(),
+            paired: self.store.get("soloist_paired") == json!(true),
+            linked: None,
+            running: self.running(),
+            ws_connected: connected,
+            ready: connected && local.as_ref().is_some_and(|l| l.logged_in.get()),
+            active: self.local_active(),
+            recovering: self.recovering.get() || local.as_ref().is_some_and(reconnecting),
+            error: self.error.borrow().clone(),
+        }
+    }
+
+    fn key(&self) -> Option<String> {
+        let key = self.store.get("soloist_key");
+        key.as_str()
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned)
     }
 
     pub fn local_active(&self) -> bool {
@@ -1273,7 +1287,7 @@ pub(crate) mod tests {
         crate::testing::block_local(player.forget_session()).unwrap();
         assert!(!home.join("session").exists() && home.join("player").exists());
         assert_eq!(store.get("soloist_key"), Value::Null);
-        assert_eq!(player.status()["paired"], json!(false));
+        assert_eq!(json!(player.status())["paired"], json!(false));
     }
 
     proptest! {
@@ -1465,7 +1479,7 @@ pub(crate) mod tests {
         let dir = Scratch::new();
         let player = player(&dir);
         let shown = || {
-            let status = player.status();
+            let status = json!(player.status());
             (
                 status["buildExpiring"] == json!(true),
                 status["buildExpired"] == json!(true),
@@ -2047,7 +2061,7 @@ mod program_tests {
             let setup = format!("setup-api-key --data-dir {}\n", path("p/session"));
             assert_eq!(fake.read("setup-args"), setup);
             assert!(fake.player.running());
-            assert!(!fake.player.status().to_string().contains(KEY));
+            assert!(!json!(fake.player.status()).to_string().contains(KEY));
             fake.stop().await;
 
             // a build without setup-api-key
@@ -2124,7 +2138,7 @@ mod program_tests {
                 fake.player.build_expired.set(false);
                 fake.write("version", script);
                 soon(fake.player.initialize()).await;
-                let status = fake.player.status();
+                let status = json!(fake.player.status());
                 assert_eq!(status["buildValidUntil"], until, "{script}");
                 // the date itself is checked against today elsewhere
                 let refused = fake.player.build_expired.get();
@@ -2140,7 +2154,7 @@ mod program_tests {
             let mut player = Soloist::new(store, &fake.dir.path().join("p"));
             Rc::get_mut(&mut player).unwrap().supported = false;
             soon(player.initialize()).await;
-            assert_eq!(player.status()["buildValidUntil"], Value::Null);
+            assert_eq!(json!(player.status())["buildValidUntil"], Value::Null);
             assert!(soon(player.start(false)).await.is_err());
             assert_eq!(fake.starts(), 0);
         });
@@ -2162,14 +2176,14 @@ mod program_tests {
             player.store.update(&[("soloist_key", json!(KEY))]).unwrap();
             let (binary, kept) = (&player.binary, fake.dir.path().join("kept"));
             std::fs::rename(binary, &kept).unwrap();
-            assert_eq!(player.status()["installed"], json!(false));
+            assert_eq!(json!(player.status())["installed"], json!(false));
             refused("not installed").await;
             symlink(&kept, binary).unwrap();
-            assert_eq!(player.status()["installed"], json!(false));
+            assert_eq!(json!(player.status())["installed"], json!(false));
             refused("a link to a program").await;
             std::fs::remove_file(binary).unwrap();
             std::fs::rename(&kept, binary).unwrap();
-            assert_eq!(player.status()["installed"], json!(true));
+            assert_eq!(json!(player.status())["installed"], json!(true));
 
             // a link to a folder beside it
             let session = fake.dir.path().join("p/session");
@@ -2203,8 +2217,8 @@ mod program_tests {
             let mut began = tokio::time::Instant::now();
             for (done, delay) in [1, 3, 10].into_iter().enumerate() {
                 until("a crash", || player.attempts.get() == done + 1).await;
-                assert_eq!(player.status()["recovering"], json!(true));
-                assert_eq!(player.status()["error"], json!(STOPPED));
+                assert_eq!(json!(player.status())["recovering"], json!(true));
+                assert_eq!(json!(player.status())["error"], json!(STOPPED));
                 let delay = Duration::from_secs(delay);
                 let early = began + delay - Duration::from_millis(20);
                 tokio::time::pause();
@@ -2225,8 +2239,8 @@ mod program_tests {
             })
             .await;
             fake.watched().await;
-            assert_eq!(player.status()["recovering"], json!(false));
-            assert_eq!(player.status()["error"], json!(STOPPED));
+            assert_eq!(json!(player.status())["recovering"], json!(false));
+            assert_eq!(json!(player.status())["error"], json!(STOPPED));
             assert!(!player.recovery_pending());
             skip(60.0).await;
             assert_eq!(fake.starts(), 4);
@@ -2264,15 +2278,15 @@ mod program_tests {
                 fake.watched().await;
                 let expired = script == "exit 10";
                 let message = if expired { EXPIRED } else { STOPPED };
-                let status = player.status();
+                let status = json!(player.status());
                 assert_eq!(status["error"], json!(message), "{what}");
                 assert_eq!(status["buildExpired"], json!(expired), "{what}");
                 assert_eq!(status["recovering"], json!(again), "{what}");
                 assert_eq!(player.recovery_pending(), again, "{what}");
                 // Stop, also during the pause before a new start
                 fake.stop().await;
-                assert_eq!(player.status()["recovering"], json!(false), "{what}");
-                assert_eq!(player.status()["error"], Value::Null, "{what}");
+                assert_eq!(json!(player.status())["recovering"], json!(false), "{what}");
+                assert_eq!(json!(player.status())["error"], Value::Null, "{what}");
                 skip(20.0).await;
                 assert!(!player.recovery_pending(), "{what}");
                 assert_eq!(fake.starts(), n + 1, "{what}");
@@ -2290,7 +2304,7 @@ mod program_tests {
             player.wanted.set(false);
             fake.watched().await;
             assert!(player.recovery.borrow().is_none());
-            assert_eq!(player.status()["error"], Value::Null);
+            assert_eq!(json!(player.status())["error"], Value::Null);
             // replaced when it ends
             fake.start().await;
             player.generation.set(player.generation.get() + 1);
@@ -2328,7 +2342,7 @@ mod program_tests {
             skip(1.0).await;
             until("the failure", || !player.recovering.get()).await;
             let error = "The local player could not recover. Start it again from Settings.";
-            assert_eq!(player.status()["error"], json!(error));
+            assert_eq!(json!(player.status())["error"], json!(error));
             assert_eq!(fake.starts(), 1);
         });
     }
@@ -2396,7 +2410,7 @@ mod program_tests {
             fake.start().await;
             for round in 1..=3 {
                 fake.connected().await;
-                assert_eq!(fake.player.status()["paired"], json!(true));
+                assert_eq!(json!(fake.player.status())["paired"], json!(true));
                 let local = fake.local();
                 local.event(&json!({"type": "auth_state", "logged_in": false}));
                 fake.player.started_at.set(mono() - 60.0);
@@ -2463,7 +2477,7 @@ mod program_tests {
                 let unpaired = [("soloist_paired", json!(false))];
                 player.store.update(&unpaired).unwrap();
                 local.on_login.borrow().as_ref().unwrap()();
-                player.status()["paired"] == json!(true)
+                json!(player.status())["paired"] == json!(true)
             };
             assert!(signs_in());
             player.generation.set(player.generation.get() + 1);
@@ -2476,7 +2490,7 @@ mod program_tests {
             assert!(!signs_in(), "another client");
             *player.local.borrow_mut() = Some(local.clone());
             assert!(signs_in());
-            assert_eq!(player.status()["error"], Value::Null);
+            assert_eq!(json!(player.status())["error"], Value::Null);
             fake.stop().await;
         });
     }

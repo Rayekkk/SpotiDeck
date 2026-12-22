@@ -29,6 +29,47 @@ pub enum Engine {
     Flatpak,
 }
 
+impl Engine {
+    fn read(name: &Value) -> Option<Self> {
+        match name.as_str()? {
+            "soloist" => Some(Self::Soloist),
+            "flatpak" => Some(Self::Flatpak),
+            _ => None,
+        }
+    }
+}
+
+/// The chosen player as the panel shows it.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    pub engine: Engine,
+    pub supported: bool,
+    pub installed: bool,
+    #[serde(flatten)]
+    pub build: Option<Build>,
+    pub has_key: bool,
+    pub paired: bool,
+    /// Whether the Flatpak app's Connect device is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linked: Option<bool>,
+    pub running: bool,
+    pub ws_connected: bool,
+    pub ready: bool,
+    pub active: bool,
+    pub recovering: bool,
+    pub error: Option<String>,
+}
+
+/// How long the installed Soloist works.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Build {
+    pub build_valid_until: Option<String>,
+    pub build_expired: bool,
+    pub build_expiring: bool,
+}
+
 pub struct Player {
     store: Rc<Store>,
     pub soloist: Rc<Soloist>,
@@ -39,10 +80,7 @@ pub struct Player {
 
 impl Player {
     pub fn new(store: Rc<Store>, directory: &Path) -> Rc<Self> {
-        let kind = match store.get("player_engine") == json!("flatpak") {
-            true => Engine::Flatpak,
-            false => Engine::Soloist,
-        };
+        let kind = Engine::read(&store.get("player_engine")).unwrap_or_default();
         Rc::new(Self {
             soloist: Soloist::new(store.clone(), directory),
             flatpak: FlatpakPlayer::new(store.clone()),
@@ -63,13 +101,11 @@ impl Player {
         }
     }
 
-    pub fn status(&self) -> Value {
-        let mut status = match self.kind.get() {
+    pub fn status(&self) -> Status {
+        match self.kind.get() {
             Engine::Flatpak => self.flatpak.status(),
             Engine::Soloist => self.soloist.status(),
-        };
-        status["engine"] = json!(self.kind.get());
-        status
+        }
     }
 
     pub fn set_error(&self, value: Option<String>) {
@@ -79,7 +115,7 @@ impl Player {
         }
     }
 
-    /// `getattr(player.process, "pid", None)`: Soloist's child; the Flatpak app is not ours.
+    /// Soloist's child; the Flatpak app is not ours.
     pub fn owned_pid(&self) -> Option<u64> {
         match self.kind.get() {
             Engine::Soloist => self
@@ -139,7 +175,7 @@ impl Player {
         }
     }
 
-    /// Whether this engine can retry a stuck sign-in (`recover_login`, Soloist only).
+    /// Whether this engine can retry a stuck sign-in.
     pub fn can_recover_login(&self) -> bool {
         self.kind.get() == Engine::Soloist
     }
@@ -204,11 +240,8 @@ impl Player {
     }
 
     pub async fn set_engine(&self, kind: &Value) -> Result<(), Error> {
-        let kind = match kind.as_str() {
-            Some("soloist") => Engine::Soloist,
-            Some("flatpak") => Engine::Flatpak,
-            _ => return Err(sp("Choose Soloist or Spotify Flatpak.", "invalid")),
-        };
+        let kind = Engine::read(kind)
+            .ok_or_else(|| sp("Choose Soloist or Spotify Flatpak.", "invalid"))?;
         let _transition = self.transition.lock().await;
         if kind == self.kind.get() {
             return Ok(());
@@ -231,9 +264,9 @@ impl Player {
         self.kind.set(kind);
         self.initialize().await;
         let status = self.status();
-        if enabled && status["installed"] == json!(true) && status["hasKey"] == json!(true) {
+        if enabled && status.installed && status.has_key {
             match self.start(false).await {
-                Err(e) if crate::sp::is_sp(&e) => self.set_error(Some(e.message().into())),
+                Err(e) if e.is_refusal() => self.set_error(Some(e.message().into())),
                 other => other?,
             }
         }

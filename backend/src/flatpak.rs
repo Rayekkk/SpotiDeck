@@ -19,7 +19,7 @@ use tokio::task::JoinHandle;
 
 use crate::audio::{GraphMonitor, Object, desktop_audio};
 use crate::media::{Item, List, LocalState, Maybe, PlayOptions, Position, Status};
-use crate::router::Engine;
+use crate::router::{Engine, Status as PlayerStatus};
 use crate::sp::{mono, now_ms, sp};
 use crate::spotify::Spotify;
 use crate::store::Store;
@@ -579,13 +579,23 @@ impl FlatpakPlayer {
             && mono() - self.received.get() < 5.0
     }
 
-    pub fn status(&self) -> Value {
+    pub fn status(&self) -> PlayerStatus {
         let ready = self.controllable();
         let linked = self.connect_id.borrow().is_some();
-        json!({"engine": "flatpak", "installed": self.installed.get(), "running": self.instance.borrow().is_some(),
-               "hasKey": true, "paired": linked, "linked": linked,
-               "supported": self.supported, "ready": ready, "wsConnected": ready,
-               "active": self.local_active(), "recovering": false, "error": *self.error.borrow()})
+        PlayerStatus {
+            engine: Engine::Flatpak,
+            supported: self.supported,
+            installed: self.installed.get(),
+            has_key: true,
+            paired: linked,
+            linked: Some(linked),
+            running: self.instance.borrow().is_some(),
+            ws_connected: ready,
+            ready,
+            active: self.local_active(),
+            error: self.error.borrow().clone(),
+            ..PlayerStatus::default()
+        }
     }
 
     pub fn local_active(&self) -> bool {

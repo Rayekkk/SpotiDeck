@@ -468,9 +468,9 @@ impl Service {
             }
             let status = self.player.status();
             let now = mono();
-            let active = truthy(field(&status, "active")) || self.player.local_active();
+            let active = status.active || self.player.local_active();
             let local = self.player.local_snapshot();
-            let ready = truthy(field(&status, "ready"));
+            let ready = status.ready;
             if active && local.as_ref().is_some_and(|l| l.playing()) && activations == 0 {
                 return Ok(()); // never interrupt music the user already started
             }
@@ -508,7 +508,7 @@ impl Service {
                 continue;
             }
             if !ready {
-                if self.player.can_recover_login() && truthy(field(&status, "wsConnected")) {
+                if self.player.can_recover_login() && status.ws_connected {
                     // A paired engine can start before the network does and stay logged out: prove connectivity
                     // independently before the runtime's bounded login recovery.
                     self.schedule_quick_read(Quick::Profile, 3600.0);
@@ -986,7 +986,7 @@ impl Service {
     // ---- snapshots -------------------------------------------------------------------------------------------
 
     fn local_snapshot(&self) -> Value {
-        let mut player = self.player.status();
+        let mut player = json!(self.player.status());
         player["selecting"] = json!(self.auto_select_running());
         player["selectionError"] = json!(*self.auto_select_error.borrow());
         let store = &self.spotify.store;
@@ -1374,7 +1374,7 @@ impl Service {
         self.quick_startup_until
             .get()
             .is_some_and(|until| mono() < until)
-            && truthy(field(&self.player.status(), "running"))
+            && self.player.status().running
     }
 
     fn shorten_startup_empty_cache(&self) {
@@ -1525,9 +1525,7 @@ impl Service {
         if !self.spotify.connected() || self.closed.get() || self.selection_pending() {
             return self.state();
         }
-        if self.quick_startup_until.get().is_none()
-            && truthy(field(&self.player.status(), "running"))
-        {
+        if self.quick_startup_until.get().is_none() && self.player.status().running {
             // Soloist may register with Connect shortly after its process starts: a brief negative-cache window
             // finds it without choosing a device.
             self.quick_startup_until.set(Some(mono() + 20.0));
@@ -1675,7 +1673,7 @@ impl Service {
             ));
         }
         if let Some(key) = &key {
-            if truthy(field(&self.player.status(), "running")) {
+            if self.player.status().running {
                 return Err(sp(
                     "Stop the player on your handheld before replacing its key.",
                     "player",
@@ -1718,7 +1716,7 @@ impl Service {
             *self.balance_target.borrow_mut() = None;
             *self.balance_transfer.borrow_mut() = None;
         }
-        if truthy(field(&self.player.status(), "running")) {
+        if self.player.status().running {
             self.start_auto_select();
         }
         Ok(())
@@ -1747,7 +1745,7 @@ impl Service {
                         "player",
                     ));
                 }
-                let running = truthy(field(&self.player.status(), "running"));
+                let running = self.player.status().running;
                 if running {
                     Box::pin(self.player_action(&json!("stop"), &Value::Null)).await?;
                 }
@@ -1768,7 +1766,7 @@ impl Service {
 
     pub async fn devices(self: &Rc<Self>) -> Result<Vec<Value>, Error> {
         let own = json!(self.player.owned_device_id());
-        let local_ready = truthy(field(&self.player.status(), "ready"));
+        let local_ready = self.player.status().ready;
         let this = self.clone();
         let loaded = self
             .cached(
