@@ -14,17 +14,13 @@ are accepted only by fakeworld.py.
 
 import io
 import json
-import os
 import shutil
 import subprocess
 import tarfile
-import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 BUILD = HERE / "build"
-SANDBOX = Path(tempfile.gettempdir()) / f"drl-diff-{os.getuid()}"
-HOME = SANDBOX / "home"
 NAME = "SpotiDeck"
 CLIENT = "0123456789abcdef0123456789abcdef"
 ALBUM = "1DFixLWuPkv3KT3TnV35m3"
@@ -43,12 +39,16 @@ int main(void) {
 }
 """
 SOLOIST_C = r"""
+#include <string.h>
 #include <unistd.h>
 int main(int argc, char **argv) {
-    char *args[64];
+    char path[4096] = {0}, *home, *args[64];
     int n = 0;
+    // it is installed under the home of the sandbox, wherever that is
+    if (readlink("/proc/self/exe", path, sizeof path - 64) < 0 || !(home = strstr(path, "/homebrew/"))) return 127;
+    strcpy(home, "/fakebin/fakeworld.py");
     args[n++] = "python3";
-    args[n++] = FAKEWORLD;
+    args[n++] = path;
     args[n++] = "soloist";
     for (int i = 1; i < argc && n < 63; i++) args[n++] = argv[i];
     args[n] = 0;
@@ -94,9 +94,7 @@ def soloist_download(folder):
         return
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "soloist.c").write_text(SOLOIST_C)
-    script = HOME / "fakebin" / "fakeworld.py"
-    subprocess.run(["gcc", "-static", "-O2", f'-DFAKEWORLD="{script}"', "-o", str(folder / "soloist"),
-                    str(folder / "soloist.c")], check=True)
+    subprocess.run(["gcc", "-static", "-O2", "-o", str(folder / "soloist"), str(folder / "soloist.c")], check=True)
     data = io.BytesIO()
     with tarfile.open(fileobj=data, mode="w:gz") as tar:
         info = tarfile.TarInfo("soloist_release/soloist")
@@ -348,7 +346,7 @@ def soloist_case():
     """The local player: installed from Spotify's download, its key given, started (selected, never played), its
     commands, the balance, killed (started again by the watch), stopped, started again; it ends with the plugin."""
     uri = f"spotify:track:{TRACK}"
-    steps = [call("player", "key", "soloist-key-1234"), call("player", "install"), call("get_state"),
+    steps = [call("player", "key", "soloist-key-1234"), call("player", "install"), call("get_state"), {"sleep": 1},
              call("player", "start"), {"sleep": 4}, call("get_state"), call("devices"), call("queue"),
              call("command", "volume", 30), call("command", "seek", 5000), call("command", "shuffle", True),
              call("command", "queue", uri), call("command", "pause"), call("audio", "mode", "balance"),
@@ -513,8 +511,9 @@ def files_case():
     for files in (*old, {**new, **copy}, saved(**second, version=9, future={"x": [1, None]}), copy,
                   {"account.json": new["account.json"][:200], **copy}):
         steps += [*start(files, rotate=True), call("library", "albums"), call("library", "pinned"), {"sleep": 1.5},
-                  call("get_state"), {"exec": ["account"]}, call("pin", "add", {"uri": f"spotify:artist:{ALBUM}"}),
-                  call("search", "new", "track"), {"exec": ["account"]}]
+                  call("get_state"), {"sleep": 1}, {"exec": ["account"]},
+                  call("pin", "add", {"uri": f"spotify:artist:{ALBUM}"}), call("search", "new", "track"),
+                  {"exec": ["account"]}]
     home("files", scenario())
     case("files", [*steps, {"lifecycle": "unload"}])
     steps = []
@@ -561,8 +560,8 @@ def disk_case():
     read, shown = call("library", "albums"), {"exec": ["account"]}
     steps = [{"exec": ["fill-disk"]}, read, call("library", "liked"), shown, call("preferences", "clear_search_history"),
              call("disconnect"), call("connect", CLIENT), {"exec": ["browser"], "input": 7}, call("cancel_connect"),
-             call("get_state"), shown, {"exec": ["free-disk"]}, call("preferences", "clear_search_history"), shown,
-             call("library", "recent"), {"lifecycle": "unload"}]
+             call("get_state"), {"sleep": 1}, shown, {"exec": ["free-disk"]},
+             call("preferences", "clear_search_history"), shown, call("library", "recent"), {"lifecycle": "unload"}]
     home("disk", scenario(rotate=True), account_file=saved(**account())["account.json"])
     case("disk", steps, small_disk=True)
 

@@ -20,7 +20,7 @@ for) is the Web API, the sign-in endpoint (PKCE checked), the Soloist download (
 `fakeworld.py`), Soloist itself (its WebSocket protocol; it plays nothing), PipeWire's graph (`pw-dump`, `pw-cli`),
 Flatpak, the session bus and systemd, a browser and a phone. `side.py` adds a step that runs one of them with an
 earlier answer on stdin. Requests and Soloist's commands are logged once each, sorted: how often a backend polls is
-timing, not behaviour.
+timing, not behaviour. Two runs at once need a `TMPDIR` each: the sandbox is made there.
 
 - `rpc`: every method with missing, extra and wrong arguments and every refusal that needs no account (searches,
   library sections, pins, playlists, the timer, preferences, commands, audio, the player's key, start, install, update,
