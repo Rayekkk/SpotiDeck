@@ -8,10 +8,10 @@ use serde_json::json;
 use super::*;
 
 #[test]
-fn markers_read_as_python_floats_only_when_asked() {
-    let value = json::loads("[1e999, -Infinity, NaN]").unwrap();
-    assert_eq!(str_of_marked(&value), "[inf, -inf, nan]");
-    assert_eq!(str_of_marked(&json::loads("1e999").unwrap()), "inf");
+fn values_are_written_as_python_writes_them() {
+    let value = json!(["a", null, true, 1.5, {"b": [false]}]);
+    assert_eq!(str_of(&value), r#"["a", None, True, 1.5, {"b": [False]}]"#);
+    assert_eq!(str_of(&json!("a")), "a");
 }
 
 #[test]
@@ -50,12 +50,9 @@ fn isclose_as_python() {
 
 proptest! {
     #[test]
-    fn values_never_panic_and_equal_themselves(text in "[\\[\\]{}\":,0-9eE.+\\-a-zA-Z ]{0,32}") {
-        if let Ok(value) = json::loads(&text) {
-            let _ = (str_of_marked(&value), truthy(&value));
-            // a marked NaN equals itself here as text; Python's nan does not
-            prop_assert!(eq(&value, &value));
-        }
+    fn values_never_panic_and_equal_themselves(value in crate::sp::tests::any_json()) {
+        let _ = (str_of(&value), truthy(&value));
+        prop_assert!(eq(&value, &value));
     }
 
     #[test]

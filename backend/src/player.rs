@@ -17,7 +17,8 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-use crate::soloist::{Event, SoloistClient, command_messages};
+use crate::media::{Item, LocalState};
+use crate::soloist::{Command, Event, SoloistClient, commands};
 use crate::sp::{mono, sp, today};
 use crate::store::{Store, create_private};
 
@@ -369,7 +370,7 @@ impl Soloist {
             && self.running()
     }
 
-    pub fn local_snapshot(&self) -> Option<Value> {
+    pub fn local_snapshot(&self) -> Option<LocalState> {
         let local = self.local.borrow().clone()?;
         match self.running() {
             true => local.snapshot(),
@@ -377,13 +378,12 @@ impl Soloist {
         }
     }
 
-    pub fn local_queue(&self) -> Option<Value> {
+    pub fn local_queue(&self) -> Option<Vec<Item>> {
         if !self.local_active() {
             return None;
         }
         let local = self.local.borrow().clone()?;
-        let queue = local.queue.borrow().clone()?;
-        Some(queue.get("upcoming").cloned().unwrap_or(json!([])))
+        local.queue.borrow().clone()
     }
 
     fn recovery_pending(&self) -> bool {
@@ -401,8 +401,8 @@ impl Soloist {
                     .is_some_and(|m| !m.is_finished()))
     }
 
-    pub async fn local_command(&self, command: &str, value: &Value) -> Result<Value, Error> {
-        let messages = command_messages(command, value)?;
+    pub async fn local_command(&self, command: &str, value: &Value) -> Result<(), Error> {
+        let commands = commands(command, value)?;
         let _control = self.local_control_lock.lock().await;
         let local = self.local.borrow().clone();
         let Some(local) = local.filter(|_| self.local_active()) else {
@@ -411,20 +411,17 @@ impl Soloist {
                 "local_unavailable",
             ));
         };
-        for (operation, fields) in messages {
-            local.request(operation, fields, false, None).await?;
+        for command in commands {
+            local.request(command.clone(), None).await?;
+            if let Command::Seek { position_ms } = command {
+                local.accept_seek(position_ms);
+            }
         }
-        if command == "seek" {
-            local.accept_seek(crate::sp::trunc(value));
-        }
-        Ok(json!({"accepted": true}))
+        Ok(())
     }
 
     /// Select this owned Soloist receiver without sending play.
-    pub async fn activate_local(
-        self: &Rc<Self>,
-        allowed: &dyn Fn() -> bool,
-    ) -> Result<Value, Error> {
+    pub async fn activate_local(self: &Rc<Self>, allowed: &dyn Fn() -> bool) -> Result<(), Error> {
         let _control = self.local_control_lock.lock().await;
         if !allowed() {
             return Err(sp(
@@ -553,7 +550,7 @@ impl Soloist {
 
     /// Give Soloist its key on stdin (`setup-api-key`), so the key is never in its argv, which `ps` shows.
     async fn save_key_to(&self, state: &Path) -> bool {
-        let key = crate::py::str_of_marked(&self.store.get("soloist_key"));
+        let key = crate::py::str_of(&self.store.get("soloist_key"));
         let env = dk::process::session_env(&[]);
         let done = dk::process::run(
             &[
@@ -785,7 +782,7 @@ impl Soloist {
             true => vec![],
             false => vec![
                 "--api-key".into(),
-                crate::py::str_of_marked(&self.store.get("soloist_key")),
+                crate::py::str_of(&self.store.get("soloist_key")),
             ],
         };
         let env = dk::process::session_env(&[]);
@@ -1501,9 +1498,9 @@ pub(crate) mod tests {
             let server = Server::start(true).await;
             let local = client(&server).await;
             runs(&player, local.clone());
-            *local.queue.borrow_mut() = Some(json!({"upcoming": ["next"]}));
+            *local.queue.borrow_mut() = Some(vec![]);
             assert!(player.local_active());
-            assert_eq!(player.local_queue(), Some(json!(["next"])));
+            assert_eq!(player.local_queue(), Some(vec![]));
             for part in [&local.connected, &local.logged_in, &local.active] {
                 part.set(false);
                 assert!(!player.local_active());
@@ -1757,9 +1754,7 @@ pub(crate) mod tests {
     }
 
     /// Selects the local player while it signs in, with `change` made in the meantime: the answer and what was sent.
-    async fn selected(
-        change: impl Fn(&Soloist, &Cell<bool>),
-    ) -> (Result<Value, Error>, Vec<Value>) {
+    async fn selected(change: impl Fn(&Soloist, &Cell<bool>)) -> (Result<(), Error>, Vec<Value>) {
         let dir = Scratch::new();
         let player = player(&dir);
         let server = Server::start(false).await;
@@ -1784,7 +1779,7 @@ pub(crate) mod tests {
     fn choosing_this_device_waits_for_the_sign_in_and_plays_nothing() {
         block_local(async {
             let (answer, sent) = selected(|_, _| ()).await;
-            assert_eq!(answer.unwrap(), json!({"accepted": true, "active": true}));
+            answer.unwrap();
             assert_eq!(sent, [json!({"type": "command", "command": "activate"})]);
         });
     }
@@ -1826,7 +1821,7 @@ pub(crate) mod tests {
             // well before SELECTION_READY_TIMEOUT
             let ready = player.activate_local(&|| true);
             let ready = tokio::time::timeout(Duration::from_secs(7), ready).await;
-            assert_eq!(ready.unwrap().unwrap()["active"], json!(true));
+            ready.unwrap().unwrap();
             local.logged_in.set(false);
             let error = soon(player.activate_local(&|| true)).await.unwrap_err();
             assert_eq!(
@@ -2504,7 +2499,7 @@ mod program_tests {
                     _ => *player.process.borrow_mut() = Some(process()),
                 }
                 server.hang_up.set(true);
-                let sent = local.request("pause", Default::default(), false, None);
+                let sent = local.request(Command::Pause, None);
                 assert!(soon(sent).await.is_err(), "{what}");
                 // more than 15 s when it tries again until it gives up
                 let ended = until("the end", || local.task_running() == Some(false));

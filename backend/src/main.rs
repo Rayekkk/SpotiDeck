@@ -495,7 +495,7 @@ fn plugin(app: Rc<Spotideck>) -> Plugin {
             async move {
                 let updates = app.updates()?;
                 info!("SpotiDeck request: updates_download");
-                Ok(updates.download(&crate::py::str_of_marked(&version)).await)
+                Ok(updates.download(&crate::py::str_of(&version)).await)
             }
         }
     });

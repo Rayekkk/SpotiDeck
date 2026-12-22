@@ -12,6 +12,7 @@ use serde::de::{DeserializeOwned, Deserializer, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
 
+use crate::router::Engine;
 use crate::sp::{now_ms, spe};
 
 pub const KINDS: &[&str] = &["track", "album", "playlist", "artist", "show", "episode"];
@@ -172,6 +173,36 @@ pub enum Details {
         owner_id: Option<String>,
         collaborative: bool,
     },
+}
+
+impl Item {
+    /// What the Flatpak app says it plays, made from the Web API's form so that both look the same.
+    pub fn playing(
+        uri: &str,
+        title: &Maybe<String>,
+        artists: &List<String>,
+        cover: Maybe<String>,
+        duration: f64,
+    ) -> Option<Self> {
+        let named = |name: &String| Named {
+            name: Maybe(Some(name.clone())),
+        };
+        let artists = artists.each().map(|name| Maybe(Some(named(name))));
+        let images = Maybe(Some(vec![Maybe(Some(Image { url: cover }))]));
+        let mut address = uri.split(':').skip(1).map(str::to_owned);
+        Object {
+            kind: Maybe::read(address.next().into()),
+            id: Maybe(address.next()),
+            uri: Maybe(Some(uri.to_owned())),
+            name: Maybe(Some(title.text().unwrap_or("Spotify").to_owned())),
+            artists: Maybe(Some(artists.collect())),
+            images: images.clone(),
+            album: Maybe(Some(Album { images })),
+            duration_ms: Maybe(Number::from_f64(duration)),
+            ..Object::default()
+        }
+        .item()
+    }
 }
 
 /// The first https image.
@@ -341,7 +372,7 @@ impl ConnectDevice {
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
-struct Context {
+pub struct Context {
     uri: Maybe<String>,
 }
 
@@ -387,7 +418,7 @@ pub struct Playback {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Local {
-    pub source: &'static str,
+    pub source: Engine,
     pub revision: i64,
 }
 
@@ -414,7 +445,7 @@ impl PlayerState {
     }
 }
 
-/// An item as the local player describes it (Soloist's entity; the Flatpak app's MPRIS data is put in the same form).
+/// An item as Soloist describes it.
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Entity {
@@ -502,35 +533,75 @@ impl Entity {
     }
 }
 
+/// Where the player was at `timestamp_ms`, and how fast it moves on from there.
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
-struct Position {
-    position_ms: Maybe<Number>,
+pub struct Position {
+    pub position_ms: Maybe<f64>,
+    pub timestamp_ms: Maybe<f64>,
+    pub speed: Maybe<f64>,
+}
+
+impl Position {
+    pub fn now(position_ms: f64, speed: f64) -> Self {
+        Self {
+            position_ms: Maybe(Some(position_ms)),
+            timestamp_ms: Maybe(Some(now_ms() as f64)),
+            speed: Maybe(Some(speed)),
+        }
+    }
 }
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
-struct PlayOptions {
-    shuffle: Maybe<bool>,
-    repeat: Maybe<String>,
+pub struct PlayOptions {
+    pub shuffle: Maybe<bool>,
+    pub repeat: Maybe<String>,
 }
 
-/// The local player's state (`snapshot()` of soloist.rs, `convert_state` of flatpak.rs).
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Playing,
+    #[serde(other)]
+    Stopped,
+}
+
+/// The local player's state: Soloist's `playback_state`, or the same made of the Flatpak app's MPRIS properties. The
+/// last four fields are added by `snapshot()` of soloist.rs and `convert_state` of flatpak.rs.
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct LocalState {
-    item: Maybe<Entity>,
-    status: Maybe<String>,
-    volume: Maybe<Number>,
-    position: Maybe<Position>,
-    options: Maybe<PlayOptions>,
+    pub is_active: Maybe<bool>,
+    #[serde(deserialize_with = "item_of_entity")]
+    pub item: Option<Item>,
+    pub status: Maybe<Status>,
+    pub volume: Maybe<Number>,
+    pub position: Maybe<Position>,
+    pub options: Maybe<PlayOptions>,
     /// Without this list every action is allowed.
-    available_actions: Maybe<BTreeMap<String, IgnoredAny>>,
-    context: Maybe<Context>,
-    device_name: Maybe<String>,
-    source: Maybe<String>,
-    received_at: Maybe<Number>,
-    revision: Maybe<i64>,
+    pub available_actions: Maybe<BTreeMap<String, IgnoredAny>>,
+    pub context: Maybe<Context>,
+    #[serde(skip)]
+    pub device_name: String,
+    #[serde(skip)]
+    pub source: Engine,
+    #[serde(skip)]
+    pub received_at: i64,
+    #[serde(skip)]
+    pub revision: i64,
+}
+
+fn item_of_entity<'de, D: Deserializer<'de>>(entity: D) -> Result<Option<Item>, D::Error> {
+    let entity = Maybe::<Entity>::deserialize(entity)?;
+    Ok(entity.as_ref().and_then(Entity::item))
+}
+
+/// An entry of Soloist's queue.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct Upcoming {
+    pub item: Maybe<Entity>,
 }
 
 /// What Spotify calls each action it disallows, and what the local player calls it when it is available.
@@ -546,10 +617,13 @@ const ACTIONS: [(&str, &str); 8] = [
 ];
 
 impl LocalState {
+    pub fn playing(&self) -> bool {
+        *self.status == Some(Status::Playing)
+    }
+
     pub fn playback(&self, device_id: &str) -> Playback {
-        let now = now_ms();
         let options = self.options.clone().0.unwrap_or_default();
-        let position = self.position.as_ref();
+        let position = self.position.as_ref().and_then(|p| *p.position_ms);
         let disallows = self.available_actions.as_ref().map(|available| {
             let missing = ACTIONS.iter().filter(|(_, a)| !available.contains_key(*a));
             missing
@@ -557,16 +631,17 @@ impl LocalState {
                 .collect()
         });
         Playback {
-            track: self.item.as_ref().and_then(Entity::item),
-            playing: self.status.as_deref() == Some("playing"),
-            progress: position
-                .and_then(|p| p.position_ms.clone().0)
-                .unwrap_or(0.into()),
+            track: self.item.clone(),
+            playing: self.playing(),
+            progress: (position.unwrap_or(0.0) as i64).into(),
             shuffle: options.shuffle.unwrap_or(false),
             repeat: options.repeat.0.unwrap_or("off".into()),
             device: Some(Device {
                 id: device_id.to_owned(),
-                name: self.device_name.text().unwrap_or("SpotiDeck").to_owned(),
+                name: match self.device_name.is_empty() {
+                    true => "SpotiDeck".into(),
+                    false => self.device_name.clone(),
+                },
                 kind: "Computer".into(),
                 active: true,
                 restricted: false,
@@ -575,14 +650,11 @@ impl LocalState {
             }),
             context_uri: self.context.as_ref().and_then(|c| c.uri.clone().0),
             disallows: disallows.unwrap_or_default(),
-            source_timestamp: Some(self.received_at.clone().0.unwrap_or(now.into())),
-            updated_at: now,
+            source_timestamp: Some(self.received_at.into()),
+            updated_at: now_ms(),
             local: Some(Local {
-                source: match self.source.as_deref() {
-                    Some("flatpak") => "flatpak",
-                    _ => "soloist",
-                },
-                revision: self.revision.unwrap_or(0),
+                source: self.source,
+                revision: self.revision,
             }),
         }
     }
@@ -761,7 +833,7 @@ mod tests {
     fn the_local_players_item_looks_like_spotifys() {
         let named = |name: &str| json!({"entity": {"decorations": {"identity": {"name": name}}}});
         let mut state = json!({
-            "status": "playing", "volume": 55, "position": {"position_ms": 5}, "received_at": 1.5, "revision": 2,
+            "status": "playing", "volume": 55, "position": {"position_ms": 5.5},
             "options": {"shuffle": true, "repeat": "track"}, "context": {"uri": "spotify:album:a"},
             "available_actions": {"pause": {}, "play": {}, "seek": {}, "shuffle": {}, "set_repeat": {}},
             "item": {"uri": "spotify:track:abc", "entity_type": "track", "decorations": {
@@ -770,12 +842,9 @@ mod tests {
         state["item"]["decorations"]["parent"]["entity"]["decorations"]["visual_identity"] =
             json!({"cover": [{"url": "https://parent"}]});
         let shown = |state: &Value| {
-            let mut shown = json!(
-                Maybe::<LocalState>::read(state.clone())
-                    .0
-                    .unwrap()
-                    .playback(LOCAL_DEVICE)
-            );
+            let mut state = Maybe::<LocalState>::read(state.clone()).0.unwrap();
+            (state.received_at, state.revision) = (1, 2);
+            let mut shown = json!(state.playback(LOCAL_DEVICE));
             assert!(shown["updatedAt"].take().is_i64());
             shown
         };
@@ -788,7 +857,7 @@ mod tests {
                    "device": {"id": LOCAL_DEVICE, "name": "SpotiDeck", "type": "Computer", "active": true,
                               "restricted": false, "volume": 55, "supportsVolume": true},
                    "contextUri": "spotify:album:a", "disallows": {"skipping_next": true, "skipping_prev": true},
-                   "sourceTimestamp": 1.5, "updatedAt": null, "source": "soloist", "revision": 2})
+                   "sourceTimestamp": 1, "updatedAt": null, "source": "soloist", "revision": 2})
         );
         state["item"]["entity_type"] = json!("episode");
         state["item"]["decorations"]["visual_identity"]["cover"] = json!([{"url": "https://own"}]);
@@ -879,9 +948,9 @@ mod tests {
         #[test]
         fn an_odd_local_playback_is_shown(
             state in odd(json!({
-                "status": "playing", "volume": 55, "position": {"position_ms": 5}, "device_name": "D",
+                "status": "playing", "volume": 55, "position": {"position_ms": 5},
                 "options": {"shuffle": true, "repeat": "off"}, "available_actions": {"pause": true},
-                "context": {"uri": "spotify:album:a"}, "received_at": 1, "revision": 2,
+                "context": {"uri": "spotify:album:a"},
                 "item": {"uri": "spotify:track:a", "entity_type": "track", "decorations": {
                     "identity": {"name": "T"}, "playback": {"duration_ms": 9, "content_ratings": ["explicit"]},
                     "visual_identity": {"cover": [{"url": "https://image"}]},

@@ -6,18 +6,22 @@
 //! The app is the user's own: it keeps running when SpotiDeck stops.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
 use crate::py::truthy;
 use dk::Error;
+use serde::de::IgnoredAny;
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::audio::GraphMonitor;
-use crate::sp::{get, mono, sp, wall};
+use crate::media::{Item, List, LocalState, Maybe, PlayOptions, Position, Status};
+use crate::router::Engine;
+use crate::sp::{get, mono, now_ms, sp};
 use crate::spotify::Spotify;
 use crate::store::Store;
 
@@ -203,16 +207,6 @@ fn finite(value: &Value) -> Option<f64> {
     crate::sp::real(value).filter(|f| f.is_finite())
 }
 
-/// `max(0, x / 1000)`: 0 (an int) unless the quotient is positive.
-fn thousandths(value: &Value) -> Value {
-    let x = finite(value).unwrap_or(0.0) / 1000.0;
-    if x > 0.0 {
-        crate::sp::num_f(x)
-    } else {
-        json!(0)
-    }
-}
-
 /// A Spotify track or episode from an MPRIS url.
 pub fn track_uri(value: &Value) -> Option<String> {
     let text = value.as_str()?;
@@ -230,42 +224,32 @@ pub fn track_uri(value: &Value) -> Option<String> {
     None
 }
 
-/// The MPRIS properties as Soloist's state.
-pub fn convert_state(props: &Value, name: &Value, revision: i64, received: f64) -> Value {
+/// The MPRIS properties as the local player's state.
+pub fn convert_state(props: &Value, name: &str, revision: i64, received: f64) -> LocalState {
     let meta = crate::sp::or_empty(get(props, "Metadata"))
         .cloned()
         .unwrap_or_default();
     let meta = Value::Object(meta);
     let uri = track_uri(get(&meta, "xesam:url"));
-    let duration = thousandths(get(&meta, "mpris:length"));
-    let artists = get(&meta, "xesam:artist")
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let cover = match get(&meta, "mpris:artUrl").as_str() {
-        Some(url) if url.starts_with("https://") => json!([{"url": url}]),
-        _ => json!([]),
-    };
-    let item = uri.as_ref().map(|uri| {
-        let creators: Vec<Value> = artists
-            .iter()
-            .filter(|a| a.is_string())
-            .map(|a| json!({"entity": {"decorations": {"identity": {"name": a}}}}))
-            .collect();
-        let title = get(&meta, "xesam:title");
-        json!({"uri": uri, "entity_type": uri.split(':').nth(1), "decorations": {
-            "identity": {"name": if truthy(title) { title.clone() } else { json!("Spotify") }},
-            "playback": {"duration_ms": duration}, "visual_identity": {"cover": cover}, "creators": creators}})
+    let duration = (finite(get(&meta, "mpris:length")).unwrap_or(0.0) / 1000.0).max(0.0);
+    let item = uri.and_then(|uri| {
+        Item::playing(
+            &uri,
+            &Maybe::read(get(&meta, "xesam:title").clone()),
+            &List::read(get(&meta, "xesam:artist").clone()),
+            Maybe::read(get(&meta, "mpris:artUrl").clone()),
+            duration,
+        )
     });
     let playing = get(props, "PlaybackStatus") == "Playing";
     let mut progress = (finite(get(props, "Position")).unwrap_or(0.0) / 1000.0).max(0.0);
     if playing {
         progress += (mono() - received).max(0.0) * 1000.0;
     }
-    if let Some(d) = duration.as_f64().filter(|d| *d != 0.0) {
-        progress = d.min(progress);
+    if duration != 0.0 {
+        progress = duration.min(progress);
     }
-    let mut available = Map::new();
+    let mut available = BTreeMap::new();
     for (prop, action) in [
         ("CanPause", "pause"),
         ("CanPlay", "play"),
@@ -274,14 +258,14 @@ pub fn convert_state(props: &Value, name: &Value, revision: i64, received: f64) 
         ("CanGoPrevious", "skip_prev"),
     ] {
         if get(props, prop) == &json!(true) {
-            available.insert(action.into(), json!(true));
+            available.insert(action.to_owned(), IgnoredAny);
         }
     }
     if props.get("Shuffle").is_some() {
-        available.insert("shuffle".into(), json!(true));
+        available.insert("shuffle".into(), IgnoredAny);
     }
     if props.get("LoopStatus").is_some() {
-        available.insert("set_repeat".into(), json!(true));
+        available.insert("set_repeat".into(), IgnoredAny);
     }
     let volume = finite(get(props, "Volume")).unwrap_or(0.0).clamp(0.0, 1.0);
     let repeat = match get(props, "LoopStatus").as_str() {
@@ -289,12 +273,28 @@ pub fn convert_state(props: &Value, name: &Value, revision: i64, received: f64) 
         Some("Playlist") => "context",
         _ => "off",
     };
-    json!({"item": item, "status": if playing { "playing" } else { "paused" }, "is_active": true,
-           "device_name": name, "source": "flatpak", "revision": revision,
-           "position": {"position_ms": progress as i64}, "received_at": (wall() * 1000.0) as i64,
-           "volume": (volume * 100.0).round_ties_even() as i64,
-           "options": {"shuffle": truthy(get(props, "Shuffle")), "repeat": repeat},
-           "available_actions": available})
+    let volume = (volume * 100.0).round_ties_even() as i64;
+    LocalState {
+        is_active: Maybe(Some(true)),
+        item,
+        status: Maybe(Some(if playing {
+            Status::Playing
+        } else {
+            Status::Stopped
+        })),
+        volume: Maybe(Some(volume.into())),
+        position: Maybe(Some(Position::now(progress, 0.0))),
+        options: Maybe(Some(PlayOptions {
+            shuffle: Maybe(Some(truthy(get(props, "Shuffle")))),
+            repeat: Maybe(Some(repeat.to_owned())),
+        })),
+        available_actions: Maybe(Some(available)),
+        device_name: name.to_owned(),
+        source: Engine::Flatpak,
+        received_at: now_ms(),
+        revision,
+        ..LocalState::default()
+    }
 }
 
 /// Whether Spotify's desktop app has a running output stream.
@@ -336,8 +336,8 @@ pub fn desktop_audio(objects: &Value) -> bool {
         // Soloist calls its stream Spotify too: the desktop binary or app ID only.
         let desktop = [&props, client].iter().any(|p| {
             let binary =
-                crate::py::str_of_marked(p.get("application.process.binary").unwrap_or(&json!("")));
-            let app = crate::py::str_of_marked(p.get("application.id").unwrap_or(&json!("")));
+                crate::py::str_of(p.get("application.process.binary").unwrap_or(&json!("")));
+            let app = crate::py::str_of(p.get("application.id").unwrap_or(&json!("")));
             binary.rsplit('/').next().unwrap_or("").to_lowercase() == "spotify"
                 || app.to_lowercase() == APP.to_lowercase()
         });
@@ -497,7 +497,7 @@ impl FlatpakPlayer {
         {
             return Ok(json!([])); // a successful void method prints nothing
         }
-        crate::sp::loads_bytes(&output)
+        crate::sp::json_of(&output)
             .map(unpack)
             .map_err(|_| sp("Spotify returned an invalid desktop response.", "player"))
     }
@@ -616,11 +616,11 @@ impl FlatpakPlayer {
             && (self.audio_running.get() || self.active_hint.get())
     }
 
-    pub fn local_snapshot(&self) -> Option<Value> {
+    pub fn local_snapshot(&self) -> Option<LocalState> {
         self.local_active().then(|| {
             convert_state(
                 &self.props.borrow(),
-                &self.device_name.borrow(),
+                self.device_name.borrow().as_str().unwrap_or(""),
                 self.revision.get(),
                 self.received.get(),
             )
@@ -760,7 +760,7 @@ impl FlatpakPlayer {
             return Ok(objects);
         }
         let (_, audio) = self.run(&["pw-dump"], 5.0, true).await?;
-        crate::sp::loads_bytes(&audio).map_err(|e| Error::new("JSONDecodeError", e))
+        crate::sp::json_of(&audio).map_err(|e| Error::other(e.to_string()))
     }
 
     fn close_graph(&self) {
@@ -952,10 +952,7 @@ impl FlatpakPlayer {
         Ok(())
     }
 
-    pub async fn activate_local(
-        self: &Rc<Self>,
-        allowed: &dyn Fn() -> bool,
-    ) -> Result<Value, Error> {
+    pub async fn activate_local(self: &Rc<Self>, allowed: &dyn Fn() -> bool) -> Result<(), Error> {
         let cancelled = || sp("Device selection was cancelled.", "local_cancelled");
         if !allowed() {
             return Err(cancelled());
@@ -977,7 +974,7 @@ impl FlatpakPlayer {
             ));
         }
         if self.local_active() {
-            return Ok(json!({"accepted": true, "active": true}));
+            return Ok(());
         }
         let connect = self.connect_id.borrow().clone();
         let api = self.api.borrow().clone();
@@ -992,7 +989,7 @@ impl FlatpakPlayer {
         }
         let body = json!({"device_ids": [connect], "play": false});
         match api.request("PUT", "/me/player", &[], Some(&body)).await {
-            Ok(_) => Ok(json!({"accepted": true})),
+            Ok(_) => Ok(()),
             // MPRIS starts before the desktop receiver appears in Connect: a 404 is a clear refusal, safe to retry.
             Err(e) if crate::sp::code(&e) == "not_found" => Err(sp(
                 "Spotify is still registering this playback device.",
@@ -1002,7 +999,7 @@ impl FlatpakPlayer {
         }
     }
 
-    pub async fn local_command(&self, command: &str, value: &Value) -> Result<Value, Error> {
+    pub async fn local_command(&self, command: &str, value: &Value) -> Result<(), Error> {
         let _lock = self.lock.lock().await;
         let owner = self.owner.borrow().clone();
         let unavailable = || {
@@ -1108,7 +1105,7 @@ impl FlatpakPlayer {
             }
             other => other?,
         }
-        Ok(json!({"accepted": true}))
+        Ok(())
     }
 
     async fn write_bus(
@@ -1167,15 +1164,18 @@ mod tests {
         let state = convert_state(
             &json!({"PlaybackStatus": "Paused", "Volume": 0.625, "Position": 5000,
                                           "Metadata": {"mpris:length": 0}, "Shuffle": false}),
-            &json!("Spotify (Flatpak)"),
+            "Spotify (Flatpak)",
             3,
             0.0,
         );
-        assert_eq!(state["volume"], json!(62));
-        assert_eq!(state["position"], json!({"position_ms": 5}));
-        assert_eq!(state["available_actions"], json!({"shuffle": true}));
-        assert_eq!(thousandths(&json!(200000)), json!(200.0));
-        assert_eq!(thousandths(&json!(-5)), json!(0));
+        assert_eq!(state.volume.0, Some(62.into()));
+        let shown = json!(state.playback(LOCAL));
+        assert_eq!(
+            (&shown["progress"], &shown["track"]),
+            (&json!(5), &Value::Null)
+        );
+        assert!(shown["disallows"].get("toggling_shuffle").is_none());
+        assert_eq!(shown["disallows"]["pausing"], true);
     }
 
     #[test]
@@ -1311,18 +1311,16 @@ mod tests {
             any in any_json(),
         ) {
             for props in [props, any] {
-                let state = convert_state(&props, &json!("D"), 1, mono());
-                prop_assert!((0..=100).contains(&state["volume"].as_i64().unwrap()));
-                let position = state["position"]["position_ms"].as_i64().unwrap();
+                let state = convert_state(&props, "D", 1, mono());
+                prop_assert!((0..=100).contains(&state.volume.as_ref().unwrap().as_i64().unwrap()));
+                let shown = state.playback(LOCAL);
+                let position = shown.progress.as_i64().unwrap();
                 prop_assert!(position >= 0);
-                let item = &state["item"];
-                if !item.is_null() {
-                    prop_assert_eq!(track_uri(&item["uri"]), item["uri"].as_str().map(str::to_owned));
-                    let duration = item["decorations"]["playback"]["duration_ms"].as_f64().unwrap();
+                if let Some(item) = shown.track {
+                    prop_assert_eq!(track_uri(&json!(item.uri)), Some(item.uri));
+                    let duration = item.duration.as_f64().unwrap();
                     prop_assert!(duration == 0.0 || position as f64 <= duration);
                 }
-                let shown = crate::media::Maybe::<crate::media::LocalState>::read(state.clone());
-                prop_assert_eq!(shown.0.unwrap().playback(LOCAL).track.is_none(), item.is_null());
             }
         }
 

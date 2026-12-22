@@ -18,11 +18,9 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::audio::AudioMixer;
-use crate::media::{
-    ConnectDevice, Entity, Image, List, LocalState, Maybe, Object, PlayerState, image, uri_value,
-};
+use crate::media::{ConnectDevice, Image, List, Maybe, Object, PlayerState, image, uri_value};
 use crate::paste::PhonePaste;
-use crate::router::{Kind, Player};
+use crate::router::{Engine, Player};
 use crate::soloist::Event;
 use crate::sp::{code, get, int, is_sp, mono, now_ms, or, real, retry_after, sp, spe, trunc};
 use crate::spotify::Spotify;
@@ -145,13 +143,6 @@ struct Devices {
 #[serde(default)]
 struct Queue {
     queue: List<Object>,
-}
-
-/// An entry of the local player's queue.
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct Upcoming {
-    item: Maybe<Entity>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -397,7 +388,7 @@ impl Service {
 
     /// Select the local receiver after the user explicitly starts its player.
     pub fn start_auto_select(self: &Rc<Self>) {
-        if self.player.kind() == Kind::Flatpak && !truthy(&self.player.owned_device_id()) {
+        if self.player.kind() == Engine::Flatpak && !truthy(&self.player.owned_device_id()) {
             return; // the first link needs real desktop playback, not a guessed device name
         }
         if self.closed.get() {
@@ -480,12 +471,7 @@ impl Service {
             let active = truthy(field(&status, "active")) || self.player.local_active();
             let local = self.player.local_snapshot();
             let ready = truthy(field(&status, "ready"));
-            if active
-                && local
-                    .as_ref()
-                    .is_some_and(|l| field(l, "status") == "playing")
-                && activations == 0
-            {
+            if active && local.as_ref().is_some_and(|l| l.playing()) && activations == 0 {
                 return Ok(()); // never interrupt music the user already started
             }
             if ready {
@@ -561,10 +547,7 @@ impl Service {
                 // Activation selects the receiver and never plays: a session Connect moved here playing is paused at
                 // once, so the start stays silent.
                 let local = self.player.local_snapshot();
-                if let Some(local) = local
-                    && truthy(field(&local, "is_active"))
-                    && field(&local, "status") == "playing"
-                {
+                if local.is_some_and(|l| *l.is_active == Some(true) && l.playing()) {
                     self.player.local_command("pause", &Value::Null).await?;
                 }
                 self.local_blocked.set(false);
@@ -1245,8 +1228,8 @@ impl Service {
         if truthy(&self.selected_empty_playback()) {
             return Ok(Value::Null);
         }
-        let data = self.player.local_snapshot();
-        let Some(data) = data.filter(|d| truthy(d) && truthy(field(d, "is_active"))) else {
+        let local = self.player.local_snapshot();
+        let Some(local) = local.filter(|l| *l.is_active == Some(true)) else {
             self.clear_local();
             if self
                 .cache_get("playback")
@@ -1263,14 +1246,14 @@ impl Service {
         // The owned active local player is the authority: its Connect ID is associated only when the API's track and
         // device both match, never by name alone.
         let active = field(&remote, "device");
-        let local_uri = field(field(&data, "item"), "uri");
+        let local_uri = local.item.as_ref().map_or("", |item| &item.uri);
         let id = field(active, "id");
         let matches = !id.is_null()
             && id != self.local_device()
             && field(active, "active") == &json!(true)
-            && crate::py::eq(field(active, "name"), field(&data, "device_name"))
-            && truthy(local_uri)
-            && crate::py::eq(field(field(&remote, "track"), "uri"), local_uri);
+            && field(active, "name") == local.device_name.as_str()
+            && !local_uri.is_empty()
+            && field(field(&remote, "track"), "uri") == local_uri;
         if self.local_blocked.get() {
             // The first explicit transfer after startup has no local Connect ID yet: only an API read begun after
             // that transfer may establish it; a cached state or a late earlier read must not release this guard.
@@ -1293,15 +1276,12 @@ impl Service {
         }
         let device_id = self.local_device_id.borrow().clone();
         let device_id = device_id.as_str().filter(|id| !id.is_empty());
-        let local = Maybe::<LocalState>::read(data.clone())
-            .0
-            .unwrap_or_default();
         let state = json!(local.playback(device_id.unwrap_or(self.local_device())));
         let pending = self.accepted_playback.borrow().clone();
         if let Some(pending) = &pending
             && pending.epoch == self.spotify.epoch()
             && pending.until > mono()
-            && self.local_pause_revision.borrow().as_ref() == Some(field(&data, "revision"))
+            && self.local_pause_revision.borrow().as_ref() == Some(&json!(local.revision))
             && source_is_local(&pending.state)
         {
             return Ok(pending.state.clone());
@@ -1761,7 +1741,7 @@ impl Service {
             }
             Some("update") => {
                 // The install refuses a running player: stop it for the update and start it again only if it ran.
-                if self.player.kind() == Kind::Flatpak {
+                if self.player.kind() == Engine::Flatpak {
                     return Err(sp(
                         "Update Spotify (Flatpak) from Discover in Desktop mode.",
                         "player",
@@ -1844,9 +1824,7 @@ impl Service {
         if truthy(&self.owned_playback(&Value::Null, false)?)
             && let Some(queue) = self.player.local_queue()
         {
-            let queue = List::<Upcoming>::read(queue);
-            let entities = queue.each().filter_map(|entry| entry.item.as_ref());
-            return Ok(json!(entities.filter_map(Entity::item).collect::<Vec<_>>()));
+            return Ok(json!(queue));
         }
         let this = self.clone();
         self.cached(

@@ -175,7 +175,6 @@ pub fn type_name(value: &Value) -> &'static str {
         Value::Bool(_) => "bool",
         Value::Number(n) if n.is_f64() => "float",
         Value::Number(_) => "int",
-        Value::String(s) if crate::py::json::non_finite(s).is_some() => "float",
         Value::String(_) => "str",
         Value::Array(_) => "list",
         Value::Object(_) => "dict",
@@ -196,18 +195,9 @@ pub fn int(value: &Value) -> Option<i64> {
     }
 }
 
-/// `isinstance(value, (int, float)) and not isinstance(value, bool)` as f64, with Python's non-finite floats.
+/// A number, not a bool, as f64.
 pub fn real(value: &Value) -> Option<f64> {
-    match value {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => match crate::py::json::non_finite(s) {
-            Some("inf") => Some(f64::INFINITY),
-            Some("-inf") => Some(f64::NEG_INFINITY),
-            Some(_) => Some(f64::NAN),
-            None => None,
-        },
-        _ => None,
-    }
+    value.as_f64()
 }
 
 /// `int(x)` of a Python int or float (truncated toward zero), for values already checked to be in range.
@@ -224,11 +214,32 @@ pub fn num_f(f: f64) -> Value {
     serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number)
 }
 
-/// `json.loads(raw)` of bytes as Python decodes them (UTF-8, a UTF-8 BOM skipped): the value, or `ValueError`'s text.
-pub fn loads_bytes(raw: &[u8]) -> Result<Value, String> {
-    let raw = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw);
-    let text = std::str::from_utf8(raw).map_err(|e| e.to_string())?;
-    crate::py::json::loads(text).map_err(|f| f.text())
+/// The JSON of another program's or server's answer.
+pub fn json_of(body: &[u8]) -> Result<Value, serde_json::Error> {
+    let body = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
+    serde_json::from_slice(body).or_else(|_| serde_json::from_slice(&whole_characters(body)))
+}
+
+/// The JSON with each half of a character (`"\ud83d"` without its other half: a description cut inside an emoji) as
+/// U+FFFD. serde_json refuses such a text, and one description would cost the whole answer.
+fn whole_characters(body: &[u8]) -> Vec<u8> {
+    let unit = |at: usize| {
+        let digits = body.get(at..at + 6)?.strip_prefix(b"\\u")?;
+        u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+    };
+    let (mut out, mut at) = (Vec::with_capacity(body.len()), 0);
+    while at < body.len() {
+        let (size, half) = match (unit(at), unit(at + 6)) {
+            (Some(0xd800..=0xdbff), Some(0xdc00..=0xdfff)) => (12, false),
+            (Some(0xd800..=0xdfff), _) => (6, true),
+            _ if body[at] == b'\\' => (2, false),
+            _ => (1, false),
+        };
+        let end = body.len().min(at + size);
+        out.extend_from_slice(if half { b"\\ufffd" } else { &body[at..end] });
+        at = end;
+    }
+    out
 }
 
 /// `json.dumps(value)`: Python's defaults, `", "`, `": "` and non-ASCII as `\uXXXX`.
@@ -607,15 +618,15 @@ pub(crate) mod tests {
             at in any::<Index>(),
             bytes in any::<Vec<u8>>(),
         ) {
-            let _ = loads_bytes(&bytes);
+            let _ = json_of(&bytes);
             let text = json!([value]).to_string();
-            prop_assert_eq!(&loads_bytes(text.as_bytes()).unwrap()[0], &value);
+            prop_assert_eq!(&json_of(text.as_bytes()).unwrap()[0], &value);
             let marked = [b"\xef\xbb\xbf", text.as_bytes()].concat();
-            prop_assert_eq!(&loads_bytes(&marked).unwrap()[0], &value);
-            prop_assert!(loads_bytes(cut(&text, &at).as_bytes()).is_err());
+            prop_assert_eq!(&json_of(&marked).unwrap()[0], &value);
+            prop_assert!(json_of(cut(&text, &at).as_bytes()).is_err());
             let mut broken = text.into_bytes();
             broken.insert(at.index(broken.len()), 0xff);
-            prop_assert!(loads_bytes(&broken).is_err());
+            prop_assert!(json_of(&broken).is_err());
         }
     }
 }

@@ -2,23 +2,17 @@
 // Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 // Copyright (c) 2026 Rayek
 
-//! What SpotiDeck's Python original got from Python itself and no other plugin needs: `str()` of marked JSON values,
-//! `==`, truth, spaces, `math.isclose` and `json.loads` ([`json`]).
-
-pub mod json;
+//! What SpotiDeck's Python original got from Python itself and no other plugin needs: `str()` of JSON values, `==`,
+//! truth, spaces and `math.isclose`.
 
 use serde_json::Value;
 
-/// `str(value)` of a value read by [`json::loads`]: a non-finite float's marker reads `inf`, `-inf` or `nan`.
-pub fn str_of_marked(value: &Value) -> String {
+/// `str(value)`.
+pub fn str_of(value: &Value) -> String {
     match value {
-        Value::String(s) => marked(s).map_or_else(|| s.clone(), str::to_owned),
+        Value::String(s) => s.clone(),
         other => repr(other),
     }
-}
-
-fn marked(s: &str) -> Option<&'static str> {
-    json::non_finite(s)
 }
 
 fn repr(value: &Value) -> String {
@@ -27,7 +21,7 @@ fn repr(value: &Value) -> String {
         Value::Bool(true) => "True".into(),
         Value::Bool(false) => "False".into(),
         Value::Number(n) => n.to_string(),
-        Value::String(s) => marked(s).map_or_else(|| format!("{s:?}"), str::to_owned),
+        Value::String(s) => format!("{s:?}"),
         Value::Array(items) => {
             let items: Vec<String> = items.iter().map(repr).collect();
             format!("[{}]", items.join(", "))

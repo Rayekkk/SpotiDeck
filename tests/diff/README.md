@@ -67,10 +67,10 @@ recovery after a stuck login, a sleep timer that runs out, the 30 s reassertion 
 
 Known differences from 2.1.0, not in the cases:
 
-- JSON from Soloist or PipeWire nested deeper than 512 levels, and from Spotify deeper than 128, is refused as invalid
-  data (a RecursionError in Python's terms); 2.1.0 read it. Integers beyond 64 bits in it are read as floats (every
-  number SpotiDeck reads is range-checked far below that). A lone surrogate (`"\ud800"`) is read as U+0000, in Spotify's
-  answers as U+FFFD. `NaN` and `Infinity`, which are no JSON, make an answer of Spotify invalid.
+- JSON nested deeper than 128 levels, from Spotify, Soloist, PipeWire or the session bus, is refused as invalid data;
+  2.1.0 read it. Integers beyond 64 bits in it are read as floats (every number SpotiDeck reads is range-checked far
+  below that). A lone surrogate (`"\ud800"`) is read as U+FFFD. `NaN` and `Infinity`, which are no JSON, make an answer
+  invalid; 2.1.0 refused them only from Soloist.
 - Every field of Spotify's answers and of the local player's state is optional (`backend/src/media.rs`): one of another
   type than the panel expects (`src/types.ts`) counts as missing, and the rest of the answer stays. 2.1.0 passed such a
   value on, showed it as Python writes it (`None`, `[1]`) or refused the whole answer with an unexpected error. So an

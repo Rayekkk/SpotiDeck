@@ -9,15 +9,20 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::py::truthy;
 use dk::Error;
-use serde_json::{Map, Value, json};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Number, Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{Mutex, Notify, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::sp::{get, mono, now_ms, sp, wall};
+use crate::media::{
+    Context, Entity, Item, List, LocalState, Maybe, PlayOptions, Position, Status, Upcoming,
+    uri_value,
+};
+use crate::router::Engine;
+use crate::sp::{mono, now_ms, sp, wall};
 
 const MAX_MESSAGE: usize = 1024 * 1024;
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -172,10 +177,17 @@ Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n
         Ok(())
     }
 
-    /// `send(payload)`: compact JSON, non-ASCII escaped, as `json.dumps(separators=(",", ":"))`.
-    pub async fn send(&self, payload: &Value) -> Result<(), Broken> {
-        let text = compact_ascii(payload);
-        self.frame(1, text.as_bytes()).await
+    pub async fn send(&self, command: &Command) -> Result<(), Broken> {
+        #[derive(Serialize)]
+        struct Request<'a> {
+            #[serde(rename = "type")]
+            kind: &'static str,
+            #[serde(flatten)]
+            command: &'a Command,
+        }
+        let kind = "command";
+        let request = json!(Request { kind, command }).to_string();
+        self.frame(1, request.as_bytes()).await
     }
 
     /// The next JSON object from the server; pings are answered, pongs skipped.
@@ -221,14 +233,7 @@ Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n
             }
             fragments.extend_from_slice(&payload);
             if last {
-                let text = std::str::from_utf8(&fragments).map_err(|_| Broken)?;
-                let constant = |_: &str| Err(Error::new("ValueError", "constant"));
-                let options = crate::py::json::Options {
-                    constant: Some(&constant),
-                    pairs: None,
-                    max_depth: crate::py::json::SHALLOW_DEPTH,
-                };
-                let value = crate::py::json::loads_with(text, &options).map_err(|_| Broken)?;
+                let value = crate::sp::json_of(&fragments).map_err(|_| Broken)?;
                 if !value.is_object() {
                     return Err(Broken);
                 }
@@ -279,50 +284,107 @@ async fn read_until_blank(reader: &mut BufReader<OwnedReadHalf>) -> Result<Vec<u
     }
 }
 
-/// `json.dumps(value, separators=(",", ":"))`: non-ASCII as `\uXXXX`.
-pub fn compact_ascii(value: &Value) -> String {
-    let mut out = String::new();
-    write_compact(&mut out, value);
-    out
+/// What Soloist tells. A field that is missing or of another shape is none; where null has a meaning of its own (the
+/// value is cleared), only a missing one is `None`.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Message {
+    CommandResult {
+        #[serde(default)]
+        command: Maybe<String>,
+    },
+    Error,
+    AuthState {
+        #[serde(default)]
+        logged_in: Maybe<bool>,
+        #[serde(default)]
+        is_active: Maybe<bool>,
+        #[serde(default)]
+        device_name: Maybe<String>,
+    },
+    PlaybackState(Box<LocalState>),
+    DeviceChanged {
+        #[serde(default)]
+        is_active: Maybe<bool>,
+        #[serde(default)]
+        device_name: Maybe<String>,
+    },
+    QueueChanged {
+        #[serde(default)]
+        upcoming: List<Upcoming>,
+    },
+    PlaybackChanged {
+        #[serde(default)]
+        status: Maybe<Status>,
+    },
+    TrackChanged {
+        #[serde(default, deserialize_with = "present")]
+        item: Option<Maybe<Entity>>,
+    },
+    ContextChanged {
+        #[serde(default, deserialize_with = "present")]
+        context: Option<Maybe<Context>>,
+    },
+    VolumeChanged {
+        #[serde(default, deserialize_with = "present")]
+        volume: Option<Maybe<Number>>,
+    },
+    OptionsChanged {
+        #[serde(default, deserialize_with = "present")]
+        options: Option<Maybe<PlayOptions>>,
+    },
+    PositionSync {
+        #[serde(default, deserialize_with = "present")]
+        position: Option<Maybe<Position>>,
+    },
+    #[serde(other)]
+    Other,
 }
 
-fn write_compact(out: &mut String, value: &Value) {
-    match value {
-        Value::Array(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_compact(out, item);
-            }
-            out.push(']');
-        }
-        Value::Object(map) => {
-            out.push('{');
-            for (i, (k, v)) in map.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&crate::sp::dumps_ascii(&Value::String(k.clone())));
-                out.push(':');
-                write_compact(out, v);
-            }
-            out.push('}');
-        }
-        other => out.push_str(&crate::sp::dumps_ascii(other)),
-    }
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    field: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(field).map(Some)
 }
 
-/// `number(value, fallback)`: a finite int or float.
-pub fn number(value: &Value, fallback: f64) -> f64 {
-    match value {
-        Value::Number(n) => n.as_f64().filter(|f| f.is_finite()).unwrap_or(fallback),
-        _ => fallback,
-    }
+/// One request for Soloist.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub enum Command {
+    Activate,
+    GetAuthState,
+    GetState,
+    GetQueue {
+        limit: u32,
+    },
+    Pause,
+    SkipNext,
+    SkipPrev,
+    Play {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        uri: Option<String>,
+    },
+    AddToQueue {
+        uri: String,
+    },
+    Seek {
+        position_ms: i64,
+    },
+    SetVolume {
+        volume: i64,
+    },
+    SetShuffle {
+        enabled: bool,
+    },
+    SetRepeatContext {
+        enabled: bool,
+    },
+    SetRepeatTrack {
+        enabled: bool,
+    },
 }
 
-type Reply = oneshot::Sender<Result<Value, Error>>;
+type Reply = oneshot::Sender<Result<(), Error>>;
 
 pub struct SoloistClient {
     endpoint: Box<dyn Fn() -> Option<u16>>,
@@ -332,12 +394,13 @@ pub struct SoloistClient {
     pub logged_in: Cell<bool>,
     pub active: Cell<bool>,
     pub device_name: RefCell<String>,
-    pub state: RefCell<Option<Map<String, Value>>>,
-    pub queue: RefCell<Option<Value>>,
+    state: RefCell<Option<LocalState>>,
+    pub queue: RefCell<Option<Vec<Item>>>,
     revision: Cell<i64>,
     updated: Cell<i64>,
     last_event: Cell<f64>,
-    pending: RefCell<Option<(String, Reply)>>,
+    /// The command that waits for its result, by Soloist's name for it.
+    pending: RefCell<Option<(Value, Reply)>>,
     state_changed: Event,
     command_lock: Mutex<()>,
     task: RefCell<Option<JoinHandle<()>>>,
@@ -381,8 +444,8 @@ impl SoloistClient {
         self.task.borrow().as_ref().map(|t| !t.is_finished())
     }
 
-    /// The player's state as the panel reads it, or None when it is not known (or is stale after a suspend).
-    pub fn snapshot(&self) -> Option<Value> {
+    /// The player's state now, or None when it is not known (or is stale after a suspend).
+    pub fn snapshot(&self) -> Option<LocalState> {
         if !self.connected.get() || !self.logged_in.get() || self.state.borrow().is_none() {
             return None;
         }
@@ -398,83 +461,68 @@ impl SoloistClient {
             }
             return None;
         }
-        let mut result = self.state.borrow().clone().expect("checked above");
-        let position = result.get("position").cloned().unwrap_or(Value::Null);
-        let position = crate::sp::or_empty(&position).cloned().unwrap_or_default();
-        let mut progress = number(position.get("position_ms").unwrap_or(&Value::Null), 0.0);
-        let playing = result.get("status") == Some(&json!("playing"));
-        if playing {
-            let since = number(position.get("timestamp_ms").unwrap_or(&Value::Null), now);
-            let speed = number(position.get("speed").unwrap_or(&Value::Null), 1.0);
-            progress += (now - since).max(0.0) * speed.max(0.0);
+        let mut state = self.state.borrow().clone()?;
+        let position = state.position.0.take().unwrap_or_default();
+        let mut progress = position.position_ms.unwrap_or(0.0);
+        let speed = match state.playing() {
+            true => position.speed.unwrap_or(1.0),
+            false => 0.0,
+        };
+        if state.playing() {
+            progress += (now - position.timestamp_ms.unwrap_or(now)).max(0.0) * speed.max(0.0);
         }
-        let item = result.get("item").cloned().unwrap_or(Value::Null);
-        let decorations = crate::sp::oget(&item, "decorations")
-            .ok()
-            .cloned()
-            .unwrap_or(Value::Null);
-        let playback = crate::sp::oget(&decorations, "playback")
-            .ok()
-            .cloned()
-            .unwrap_or(Value::Null);
-        let duration = number(
-            crate::sp::oget(&playback, "duration_ms").unwrap_or(&Value::Null),
-            0.0,
-        );
-        let shown = if duration != 0.0 {
-            duration.min(progress)
-        } else {
-            progress
-        };
-        let speed = match playing {
-            true => num(
-                number(position.get("speed").unwrap_or(&Value::Null), 1.0),
-                position.get("speed"),
-            ),
-            false => json!(0),
-        };
-        result.insert(
-            "position".into(),
-            json!({"position_ms": shown.max(0.0) as i64, "timestamp_ms": now as i64, "speed": speed}),
-        );
-        result.insert("is_active".into(), self.active.get().into());
-        result.insert(
-            "device_name".into(),
-            self.device_name.borrow().clone().into(),
-        );
-        result.insert("received_at".into(), self.updated.get().into());
-        result.insert("revision".into(), self.revision.get().into());
-        Some(Value::Object(result))
+        let duration = state.item.as_ref().and_then(|item| item.duration.as_f64());
+        let duration = duration.unwrap_or(0.0);
+        if duration != 0.0 {
+            progress = progress.min(duration);
+        }
+        state.position = Maybe(Some(Position::now(progress.max(0.0).trunc(), speed)));
+        state.is_active = Maybe(Some(self.active.get()));
+        state.device_name = self.device_name.borrow().clone();
+        state.source = Engine::Soloist;
+        state.received_at = updated;
+        state.revision = self.revision.get();
+        Some(state)
+    }
+
+    fn set_active(&self, active: &Maybe<bool>) {
+        self.active
+            .set(self.logged_in.get() && active.unwrap_or(false));
+    }
+
+    /// The pending command got its answer.
+    fn answer(&self, result: Result<(), Error>) {
+        if let Some((_, reply)) = self.pending.borrow_mut().take() {
+            let _ = reply.send(result);
+        }
     }
 
     pub fn event(&self, event: &Value) {
-        let kind = get(event, "type").as_str().unwrap_or("").to_owned();
+        let message = Message::deserialize(event).unwrap_or(Message::Other);
         self.last_event.set(mono());
-        if kind == "command_result" || kind == "error" {
-            let matches = self.pending.borrow().as_ref().is_some_and(|(command, _)| {
-                kind == "error" || get(event, "command") == command.as_str()
-            });
-            if matches && let Some((_, reply)) = self.pending.borrow_mut().take() {
-                let _ = reply.send(match kind.as_str() {
-                    "error" => Err(sp(
-                        "The local player rejected this command. Refresh playback and retry.",
-                        "player",
-                    )),
-                    _ => Ok(json!({"accepted": true})),
-                });
+        match message {
+            Message::CommandResult { command } => {
+                let pending = self.pending.borrow().as_ref().map(|(name, _)| name.clone());
+                if pending.is_some_and(|name| name.as_str() == command.as_deref()) {
+                    self.answer(Ok(()));
+                }
+                return;
             }
-            return;
-        }
-        match kind.as_str() {
-            "auth_state" => {
-                self.logged_in.set(get(event, "logged_in") == &json!(true));
-                self.active
-                    .set(self.logged_in.get() && get(event, "is_active") == &json!(true));
-                let name = get(event, "device_name");
-                *self.device_name.borrow_mut() = match truthy(name) {
-                    true => crate::py::str_of_marked(name),
-                    false => "SpotiDeck".into(),
-                };
+            Message::Error => {
+                self.answer(Err(sp(
+                    "The local player rejected this command. Refresh playback and retry.",
+                    "player",
+                )));
+                return;
+            }
+            Message::AuthState {
+                logged_in,
+                is_active,
+                device_name,
+            } => {
+                self.logged_in.set(logged_in.unwrap_or(false));
+                self.set_active(&is_active);
+                *self.device_name.borrow_mut() = device_name.text().unwrap_or("SpotiDeck").into();
                 if !self.logged_in.get() {
                     *self.state.borrow_mut() = None;
                     *self.queue.borrow_mut() = None;
@@ -482,93 +530,54 @@ impl SoloistClient {
                     on_login();
                 }
             }
-            "playback_state" => {
-                let mut state = Map::new();
-                for key in [
-                    "status",
-                    "item",
-                    "context",
-                    "position",
-                    "volume",
-                    "options",
-                    "available_actions",
-                ] {
-                    if let Some(value) = event.get(key) {
-                        state.insert(key.into(), value.clone());
-                    }
-                }
-                *self.state.borrow_mut() = Some(state);
-                self.active
-                    .set(self.logged_in.get() && get(event, "is_active") == &json!(true));
+            Message::PlaybackState(state) => {
+                self.set_active(&state.is_active);
+                *self.state.borrow_mut() = Some(*state);
             }
-            "device_changed" => {
-                self.active
-                    .set(self.logged_in.get() && get(event, "is_active") == &json!(true));
-                let name = get(event, "device_name");
-                if truthy(name) {
-                    *self.device_name.borrow_mut() = crate::py::str_of_marked(name);
+            Message::DeviceChanged {
+                is_active,
+                device_name,
+            } => {
+                self.set_active(&is_active);
+                if let Some(name) = device_name.text() {
+                    *self.device_name.borrow_mut() = name.into();
                 }
             }
-            "queue_changed" => {
-                *self.queue.borrow_mut() = Some(json!({
-                    "upcoming": event.get("upcoming").cloned().unwrap_or(json!([]))}));
+            Message::QueueChanged { upcoming } => {
+                let entities = upcoming.each().filter_map(|entry| entry.item.as_ref());
+                *self.queue.borrow_mut() = Some(entities.filter_map(Entity::item).collect());
             }
-            _ if self.state.borrow().is_some() => {
-                if kind == "playback_changed" {
-                    let snapshot = self.snapshot();
-                    let position = match &snapshot {
-                        Some(s) => s.get("position").cloned(),
-                        None => self
-                            .state
-                            .borrow()
-                            .as_ref()
-                            .and_then(|s| s.get("position").cloned()),
-                    }
-                    .filter(truthy)
-                    .unwrap_or_else(|| json!({"position_ms": 0, "timestamp_ms": now_ms()}));
-                    let status = event.get("status").cloned().unwrap_or(json!("idle"));
-                    let speed = if get(event, "status") == "playing" {
-                        1
-                    } else {
-                        0
-                    };
-                    if let Some(state) = self.state.borrow_mut().as_mut() {
-                        let mut position = position;
-                        if let Some(p) = position.as_object_mut() {
-                            p.insert("speed".into(), speed.into());
-                        }
-                        state.insert("position".into(), position);
-                        state.insert("status".into(), status);
-                    }
-                } else {
-                    let key = match kind.as_str() {
-                        "track_changed" => Some("item"),
-                        "context_changed" => Some("context"),
-                        "volume_changed" => Some("volume"),
-                        "options_changed" => Some("options"),
-                        "position_sync" => Some("position"),
-                        _ => None,
-                    };
-                    if let Some(key) = key
-                        && let Some(value) = event.get(key)
-                        && let Some(state) = self.state.borrow_mut().as_mut()
-                    {
-                        state.insert(key.into(), value.clone());
-                        if kind == "track_changed" {
-                            let playing = state.get("status") == Some(&json!("playing"));
-                            state.insert(
-                                "position".into(),
-                                json!({"position_ms": 0, "timestamp_ms": now_ms(), "speed": if playing { 1 } else { 0 }}),
-                            );
-                        }
-                    }
+            Message::PlaybackChanged { status } => {
+                let shown = self.snapshot();
+                if let Some(state) = self.state.borrow_mut().as_mut() {
+                    let position = shown.map_or(state.position.clone(), |s| s.position);
+                    let mut position = position.0.unwrap_or(Position::now(0.0, 0.0));
+                    state.status = status;
+                    position.speed = Maybe(Some(f64::from(u8::from(state.playing()))));
+                    state.position = Maybe(Some(position));
                 }
             }
-            _ => {}
+            Message::TrackChanged { item } => self.change(item, |state, item| {
+                state.item = item.as_ref().and_then(Entity::item);
+                let speed = f64::from(u8::from(state.playing()));
+                state.position = Maybe(Some(Position::now(0.0, speed)));
+            }),
+            Message::ContextChanged { context } => self.change(context, |s, c| s.context = c),
+            Message::VolumeChanged { volume } => self.change(volume, |s, v| s.volume = v),
+            Message::OptionsChanged { options } => self.change(options, |s, o| s.options = o),
+            Message::PositionSync { position } => self.change(position, |s, p| s.position = p),
+            Message::Other => {}
         }
         self.revision.set(self.revision.get() + 1);
         self.updated.set(now_ms());
         self.state_changed.set();
+    }
+
+    /// One value of a known state replaced by what an event told, if it told it.
+    fn change<T>(&self, value: Option<T>, apply: impl FnOnce(&mut LocalState, T)) {
+        if let (Some(state), Some(value)) = (self.state.borrow_mut().as_mut(), value) {
+            apply(state, value);
+        }
     }
 
     /// Show a seek Soloist has confirmed at once; its own position_sync event follows and replaces it.
@@ -577,16 +586,11 @@ impl SoloistClient {
         let Some(state) = state.as_mut() else {
             return;
         };
-        let position = state.get("position").cloned().unwrap_or(Value::Null);
-        let speed = crate::sp::oget(&position, "speed")
-            .ok()
-            .cloned()
-            .unwrap_or(Value::Null);
-        let speed = num(number(&speed, 0.0), Some(&speed));
-        state.insert(
-            "position".into(),
-            json!({"position_ms": position_ms, "timestamp_ms": now_ms(), "speed": speed}),
-        );
+        let speed = state.position.as_ref().and_then(|p| *p.speed);
+        state.position = Maybe(Some(Position::now(
+            position_ms as f64,
+            speed.unwrap_or(0.0),
+        )));
         self.revision.set(self.revision.get() + 1);
     }
 
@@ -601,27 +605,21 @@ impl SoloistClient {
         sp("Local device selection was cancelled.", "local_cancelled")
     }
 
-    /// Send one command and wait for its result.
+    /// Send one command and wait until it is confirmed. Only `Activate` may address an inactive player.
     pub async fn request(
         self: &Rc<Self>,
-        command: &str,
-        fields: Map<String, Value>,
-        allow_inactive: bool,
+        command: Command,
         allowed: Option<&dyn Fn() -> bool>,
-    ) -> Result<Value, Error> {
+    ) -> Result<(), Error> {
         let _lock = self.command_lock.lock().await;
-        if allow_inactive && command != "activate" {
-            return Err(sp(
-                "Only device activation may target an inactive local player.",
-                "invalid",
-            ));
-        }
         if self.state.borrow().is_some() {
             self.snapshot(); // a stale state after a suspend is refused at once
         }
         let socket = self.socket.borrow().clone();
         let Some(socket) = socket.filter(|_| {
-            self.connected.get() && self.logged_in.get() && (self.active.get() || allow_inactive)
+            self.connected.get()
+                && self.logged_in.get()
+                && (self.active.get() || command == Command::Activate)
         }) else {
             return Err(Self::unavailable());
         };
@@ -629,7 +627,7 @@ impl SoloistClient {
             return Err(Self::cancelled());
         }
         let (reply, answer) = oneshot::channel();
-        *self.pending.borrow_mut() = Some((command.to_owned(), reply));
+        *self.pending.borrow_mut() = Some((json!(command)["command"].take(), reply));
         // A caller that goes away (a cancelled task) closes the socket, so a late acknowledgement is never read as
         // the answer to another command.
         let guard = Uncertain {
@@ -637,11 +635,7 @@ impl SoloistClient {
             socket: socket.clone(),
             armed: Cell::new(true),
         };
-        let mut message = Map::new();
-        message.insert("type".into(), "command".into());
-        message.insert("command".into(), command.into());
-        message.extend(fields);
-        let sent = socket.send(&Value::Object(message)).await;
+        let sent = socket.send(&command).await;
         let result = match sent {
             Ok(()) => match tokio::time::timeout(secs(COMMAND_TIMEOUT), answer).await {
                 Ok(Ok(result)) => Some(result),
@@ -667,35 +661,25 @@ impl SoloistClient {
     }
 
     /// Select the owned receiver without requesting playback; confirm real state.
-    pub async fn activate(self: &Rc<Self>, allowed: &dyn Fn() -> bool) -> Result<Value, Error> {
+    pub async fn activate(self: &Rc<Self>, allowed: &dyn Fn() -> bool) -> Result<(), Error> {
         if !allowed() {
             return Err(Self::cancelled());
         }
-        if self
-            .snapshot()
-            .is_some_and(|s| s["is_active"] == json!(true))
-        {
-            return Ok(json!({"accepted": true, "active": true}));
+        let active = || self.snapshot().is_some_and(|s| *s.is_active == Some(true));
+        if active() {
+            return Ok(());
         }
-        self.request("activate", Map::new(), true, Some(allowed))
-            .await?;
+        self.request(Command::Activate, Some(allowed)).await?;
         let socket = self.socket.borrow().clone();
         if let Some(socket) = socket.filter(|_| self.connected.get()) {
             let confirmed = async {
                 // Query commands report state only; neither query starts music.
-                socket
-                    .send(&json!({"type": "command", "command": "get_auth_state"}))
-                    .await?;
-                socket
-                    .send(&json!({"type": "command", "command": "get_state"}))
-                    .await?;
+                socket.send(&Command::GetAuthState).await?;
+                socket.send(&Command::GetState).await?;
                 let deadline = mono() + COMMAND_TIMEOUT;
                 while self.connected.get() && self.logged_in.get() && !self.closed.get() {
                     self.state_changed.clear();
-                    if self
-                        .snapshot()
-                        .is_some_and(|s| s["is_active"] == json!(true))
-                    {
+                    if active() {
                         return Ok(true);
                     }
                     let remaining = deadline - mono();
@@ -712,7 +696,7 @@ impl SoloistClient {
                 Ok::<bool, Broken>(false)
             };
             if let Ok(true) = confirmed.await {
-                return Ok(json!({"accepted": true, "active": true}));
+                return Ok(());
             }
         }
         Err(sp(
@@ -749,13 +733,9 @@ impl SoloistClient {
                 continue;
             }
             let sent = mono();
-            socket
-                .send(&json!({"type": "command", "command": "get_auth_state"}))
-                .await?;
+            socket.send(&Command::GetAuthState).await?;
             if self.logged_in.get() {
-                socket
-                    .send(&json!({"type": "command", "command": "get_state"}))
-                    .await?;
+                socket.send(&Command::GetState).await?;
             }
             tokio::time::sleep(secs(HEALTH_TIMEOUT)).await;
             if self.last_event.get() < sent {
@@ -805,10 +785,8 @@ impl SoloistClient {
             };
             let was_logged_in = self.logged_in.get();
             self.event(&event);
-            if get(&event, "type") == "auth_state" && self.logged_in.get() && !was_logged_in {
-                socket
-                    .send(&json!({"type": "command", "command": "get_queue", "limit": 50}))
-                    .await?;
+            if self.logged_in.get() && !was_logged_in {
+                socket.send(&Command::GetQueue { limit: 50 }).await?;
             }
         }
         Ok(Stop::Retry)
@@ -822,9 +800,7 @@ impl SoloistClient {
         *self.state.borrow_mut() = None;
         *self.queue.borrow_mut() = None;
         self.state_changed.set();
-        if let Some((_, reply)) = self.pending.borrow_mut().take() {
-            let _ = reply.send(Err(uncertain_interrupted()));
-        }
+        self.answer(Err(uncertain_interrupted()));
         if let Some(health) = self.health.borrow_mut().take() {
             health.abort();
         }
@@ -897,129 +873,69 @@ impl Drop for Uncertain {
     }
 }
 
-/// A number as Python keeps it: an int stays an int (`number()` returns the value itself).
-fn num(f: f64, original: Option<&Value>) -> Value {
-    match original {
-        Some(Value::Number(n)) if n.as_f64() == Some(f) => Value::Number(n.clone()),
-        _ if f.fract() == 0.0 && f.abs() < 1e15 && original.is_none_or(|v| !v.is_f64()) => {
-            json!(f as i64)
-        }
-        _ => crate::sp::num_f(f),
-    }
-}
-
-/// One request for Soloist: its operation and fields.
-pub type Message = (&'static str, Map<String, Value>);
-
-/// Validate controls before anything is sent to the player: the messages for a panel command.
-pub fn command_messages(command: &str, value: &Value) -> Result<Vec<Message>, Error> {
-    let one = |name: &'static str, fields: Value| {
-        Ok(vec![(
-            name,
-            fields.as_object().cloned().unwrap_or_default(),
-        )])
+/// The panel's command as Soloist's, checked before anything is sent.
+pub fn commands(command: &str, value: &Value) -> Result<Vec<Command>, Error> {
+    let number = |top: f64| {
+        let n = value.as_f64().filter(|n| (0.0..=top).contains(n));
+        n.map(|n| n as i64)
     };
-    match command {
-        "pause" => return one("pause", json!({})),
-        "next" => return one("skip_next", json!({})),
-        "previous" => return one("skip_prev", json!({})),
-        "play" => {
+    let one = match (command, value) {
+        ("pause", _) => Some(Command::Pause),
+        ("next", _) => Some(Command::SkipNext),
+        ("previous", _) => Some(Command::SkipPrev),
+        ("play", _) => {
             let uri = match value {
-                Value::Object(map) => map.get("uri").cloned().unwrap_or(Value::Null),
-                other => other.clone(),
+                Value::Object(map) => map.get("uri").unwrap_or(&Value::Null),
+                other => other,
             };
             if uri.is_null() {
-                return one("play", json!({}));
+                return Ok(vec![Command::Play { uri: None }]);
             }
-            if let Value::Object(map) = value
-                && map.keys().any(|k| k != "uri")
+            if value
+                .as_object()
+                .is_some_and(|map| map.keys().any(|k| k != "uri"))
             {
                 return Err(sp(
                     "Context playback requires the Spotify Web API.",
                     "local_unavailable",
                 ));
             }
-            if let Some(s) = uri.as_str()
-                && crate::media::uri_value(&uri, &["track", "episode", "album", "playlist"]).is_ok()
-            {
-                return one("play", json!({"uri": s}));
-            }
+            let uri = uri_value(uri, &["track", "episode", "album", "playlist"]).ok();
+            uri.map(|uri| Command::Play { uri: Some(uri) })
         }
-        "queue" => {
-            if crate::media::uri_value(value, &["track"]).is_ok() {
-                return one("add_to_queue", json!({"uri": value}));
-            }
-            if crate::media::uri_value(value, &["episode"]).is_ok() {
-                return Err(sp(
-                    "Episode queue changes require the Spotify Web API.",
-                    "local_unavailable",
-                ));
-            }
+        ("queue", _) if uri_value(value, &["episode"]).is_ok() => {
+            return Err(sp(
+                "Episode queue changes require the Spotify Web API.",
+                "local_unavailable",
+            ));
         }
-        "seek" | "volume" => {
-            let top = if command == "volume" {
-                100.0
-            } else {
-                f64::from(i32::MAX)
-            };
-            if let Some(n) = value.as_f64().filter(|_| value.is_number())
-                && n.is_finite()
-                && (0.0..=top).contains(&n)
-            {
-                let v = crate::sp::trunc(value);
-                return match command {
-                    "volume" => one("set_volume", json!({"volume": v})),
-                    _ => one("seek", json!({"position_ms": v})),
-                };
-            }
+        ("queue", _) => {
+            let uri = uri_value(value, &["track"]).ok();
+            uri.map(|uri| Command::AddToQueue { uri })
         }
-        "shuffle" => {
-            if let Value::Bool(b) = value {
-                return one("set_shuffle", json!({"enabled": b}));
-            }
-        }
-        "repeat" => match value.as_str() {
-            Some("track") => {
+        ("seek", _) => number(f64::from(i32::MAX)).map(|position_ms| Command::Seek { position_ms }),
+        ("volume", _) => number(100.0).map(|volume| Command::SetVolume { volume }),
+        ("shuffle", Value::Bool(enabled)) => Some(Command::SetShuffle { enabled: *enabled }),
+        ("repeat", Value::String(mode)) => match mode.as_str() {
+            "track" => {
                 return Ok(vec![
-                    (
-                        "set_repeat_context",
-                        json!({"enabled": false})
-                            .as_object()
-                            .cloned()
-                            .unwrap_or_default(),
-                    ),
-                    (
-                        "set_repeat_track",
-                        json!({"enabled": true})
-                            .as_object()
-                            .cloned()
-                            .unwrap_or_default(),
-                    ),
+                    Command::SetRepeatContext { enabled: false },
+                    Command::SetRepeatTrack { enabled: true },
                 ]);
             }
-            Some(v @ ("off" | "context")) => {
+            "off" | "context" => {
+                let enabled = mode == "context";
                 return Ok(vec![
-                    (
-                        "set_repeat_track",
-                        json!({"enabled": false})
-                            .as_object()
-                            .cloned()
-                            .unwrap_or_default(),
-                    ),
-                    (
-                        "set_repeat_context",
-                        json!({"enabled": v == "context"})
-                            .as_object()
-                            .cloned()
-                            .unwrap_or_default(),
-                    ),
+                    Command::SetRepeatTrack { enabled: false },
+                    Command::SetRepeatContext { enabled },
                 ]);
             }
-            _ => {}
+            _ => None,
         },
-        _ => {}
-    }
-    Err(sp("Invalid local playback command.", "invalid"))
+        _ => None,
+    };
+    let invalid = || sp("Invalid local playback command.", "invalid");
+    one.map(|command| vec![command]).ok_or_else(invalid)
 }
 
 #[cfg(test)]
@@ -1163,41 +1079,50 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
 
     #[test]
     fn commands_are_checked_before_sending() {
-        let names = |c: &str, v: Value| {
-            command_messages(c, &v)
-                .map(|m| {
-                    m.iter()
-                        .map(|(n, f)| format!("{n}{}", Value::Object(f.clone())))
-                        .collect::<Vec<_>>()
-                })
+        let sent = |command: &str, value: Value| {
+            commands(command, &value)
+                .map(|commands| json!(commands))
                 .map_err(|e| crate::sp::code(&e).to_owned())
         };
-        assert_eq!(names("pause", json!(null)), Ok(vec!["pause{}".into()]));
+        let invalid = || Err("invalid".to_owned());
+        let cloud = || Err("local_unavailable".to_owned());
         assert_eq!(
-            names("volume", json!(55.9)),
-            Ok(vec![r#"set_volume{"volume":55}"#.into()])
-        );
-        assert_eq!(names("volume", json!(true)), Err("invalid".into()));
-        assert_eq!(names("volume", json!(101)), Err("invalid".into()));
-        assert_eq!(
-            names("repeat", json!("track")),
-            Ok(vec![
-                r#"set_repeat_context{"enabled":false}"#.into(),
-                r#"set_repeat_track{"enabled":true}"#.into()
-            ])
+            sent("pause", json!(null)),
+            Ok(json!([{"command": "pause"}]))
         );
         assert_eq!(
-            names("play", json!({"uri": "x", "position": 1})),
-            Err("local_unavailable".into())
+            sent("volume", json!(55.9)),
+            Ok(json!([{"command": "set_volume", "volume": 55}]))
         );
-        assert_eq!(names("play", json!("x")), Err("invalid".into()));
+        assert_eq!(sent("volume", json!(true)), invalid());
+        assert_eq!(sent("volume", json!(101)), invalid());
         assert_eq!(
-            names("queue", json!("spotify:episode:0123456789abcdefABCDEF")),
-            Err("local_unavailable".into())
+            sent("repeat", json!("track")),
+            Ok(json!([{"command": "set_repeat_context", "enabled": false},
+                      {"command": "set_repeat_track", "enabled": true}]))
         );
         assert_eq!(
-            compact_ascii(&json!({"a": [1, "ć"]})),
-            r#"{"a":[1,"\u0107"]}"#
+            sent("repeat", json!("context")),
+            Ok(json!([{"command": "set_repeat_track", "enabled": false},
+                      {"command": "set_repeat_context", "enabled": true}]))
+        );
+        assert_eq!(
+            sent("play", json!({"uri": null})),
+            Ok(json!([{"command": "play"}]))
+        );
+        assert_eq!(
+            sent("play", json!({"uri": TRACK})),
+            Ok(json!([{"command": "play", "uri": TRACK}]))
+        );
+        assert_eq!(sent("play", json!({"uri": "x", "position": 1})), cloud());
+        assert_eq!(sent("play", json!("x")), invalid());
+        assert_eq!(
+            sent("queue", json!(TRACK)),
+            Ok(json!([{"command": "add_to_queue", "uri": TRACK}]))
+        );
+        assert_eq!(
+            sent("queue", json!("spotify:episode:0123456789abcdefABCDEF")),
+            cloud()
         );
     }
 
@@ -1206,13 +1131,12 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
         crate::testing::block_local(async {
             let server = Server::start(true).await;
             let client = client(&server).await;
-            let paused = client.request("pause", Map::new(), false, None).await;
-            paused.unwrap();
-            assert_eq!(client.snapshot().unwrap()["status"], json!("playing"));
+            client.request(Command::Pause, None).await.unwrap();
+            assert!(client.snapshot().unwrap().playing());
             client.event(&json!({"type": "playback_changed", "status": "paused"}));
             let state = client.snapshot().unwrap();
-            assert_eq!(state["status"], json!("paused"));
-            assert!(state["position"]["position_ms"].as_i64().unwrap() >= 20000);
+            assert!(!state.playing());
+            assert!(state.position.0.unwrap().position_ms.unwrap() >= 20000.0);
             client.event(&json!({"type": "auth_state", "logged_in": false}));
             assert!(client.snapshot().is_none());
             client.close().await;
@@ -1225,7 +1149,7 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
             let server = Server::start(true).await;
             let client = client(&server).await;
             server.hang_up.set(true);
-            let e = client.request("skip_next", Map::new(), false, None).await;
+            let e = client.request(Command::SkipNext, None).await;
             assert_eq!(crate::sp::code(&e.unwrap_err()), "local_uncertain");
             server.hang_up.set(false);
             while server.connections.get() < 2 {
@@ -1242,7 +1166,7 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
         crate::testing::block_local(async {
             let server = Server::start(false).await;
             let client = client(&server).await;
-            let e = client.request("pause", Map::new(), false, None).await;
+            let e = client.request(Command::Pause, None).await;
             assert_eq!(crate::sp::code(&e.unwrap_err()), "local_unavailable");
             assert!(server.commands.borrow().is_empty());
             client.close().await;
@@ -1353,8 +1277,9 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
             for event in &events {
                 client.event(event);
                 if let Some(state) = client.snapshot() {
-                    prop_assert!(state["position"]["position_ms"].as_i64().is_some_and(|p| p >= 0));
-                    prop_assert!(state["is_active"].is_boolean() && state["device_name"].is_string());
+                    let position = state.position.0.unwrap();
+                    prop_assert!(position.position_ms.is_some_and(|p| p >= 0.0));
+                    prop_assert!(position.speed.is_some_and(f64::is_finite));
                 }
                 client.accept_seek(seek);
                 client.snapshot();
@@ -1363,24 +1288,25 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
                 client.event(&event);
             }
             let state = client.snapshot().unwrap();
-            prop_assert_eq!(&state["item"]["uri"], TRACK);
-            prop_assert_eq!((&state["volume"], &state["is_active"]), (&json!(55), &json!(true)));
+            prop_assert_eq!(state.item.unwrap().uri, TRACK);
+            prop_assert_eq!((state.volume.0, *state.is_active), (Some(55.into()), Some(true)));
         }
 
         #[test]
         fn commands_carry_only_values_in_range(value in any_json(), n in -10.0..120.0) {
             for command in ["pause", "play", "queue", "seek", "volume", "shuffle", "repeat", "x"] {
                 for value in [&value, &json!(n)] {
-                    let Ok(messages) = command_messages(command, value) else { continue };
-                    for (name, fields) in messages {
-                        let sent = match name {
-                            "set_volume" => fields["volume"].as_i64().is_some_and(|v| (0..=100).contains(&v)),
-                            "seek" => fields["position_ms"].as_i64().is_some_and(|v| v >= 0),
-                            "set_shuffle" => fields["enabled"].is_boolean(),
-                            "pause" | "play" => command == name && fields.is_empty(),
+                    let Ok(commands) = commands(command, value) else { continue };
+                    for sent in commands {
+                        let fine = match sent {
+                            Command::SetVolume { volume } => (0..=100).contains(&volume),
+                            Command::Seek { position_ms } => position_ms >= 0,
+                            Command::SetShuffle { .. } => command == "shuffle",
+                            Command::Pause => command == "pause",
+                            Command::Play { uri } => command == "play" && uri.is_none(),
                             _ => false,
                         };
-                        prop_assert!(sent, "{} {:?}", name, fields);
+                        prop_assert!(fine, "{}", command);
                     }
                 }
             }

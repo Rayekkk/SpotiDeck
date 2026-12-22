@@ -94,7 +94,7 @@ fn floats(values: &[f64]) -> Value {
 fn text_of(source: &Map<String, Value>, key: &str) -> String {
     let value = source.get(key).unwrap_or(&Value::Null);
     match crate::py::truthy(value) {
-        true => crate::py::str_of_marked(value),
+        true => crate::py::str_of(value),
         false => String::new(),
     }
 }
@@ -287,7 +287,7 @@ pub fn parse_snapshot(objects: &Value, owned_pid: Option<u64>) -> Result<(u64, N
                 client.get(*k).unwrap_or(&Value::Null)
             };
             let text = match crate::py::truthy(value) {
-                true => crate::py::str_of_marked(value),
+                true => crate::py::str_of(value),
                 false => String::new(),
             };
             Value::String(crate::py::head(&text, 256).to_owned())
@@ -392,19 +392,21 @@ impl GraphMonitor {
         }
         let mut updated = false;
         loop {
-            let rest = text.trim_start_matches(crate::py::is_space).to_owned();
+            let rest = text.trim_start().to_owned();
             if rest.is_empty() {
                 text.clear();
                 break;
             }
-            let (objects, end) = match crate::py::json::raw_decode(&rest) {
-                Ok(found) => found,
-                Err(_) => {
+            let mut read = serde_json::Deserializer::from_str(&rest).into_iter::<Value>();
+            let objects = match read.next() {
+                Some(Ok(objects)) => objects,
+                Some(Err(e)) if !e.is_eof() => return Err(()),
+                _ => {
                     *text = rest; // incomplete: wait for the rest
                     break;
                 }
             };
-            *text = rest[end..].to_owned();
+            *text = rest[read.byte_offset()..].to_owned();
             let Some(objects) = objects.as_array() else {
                 return Err(());
             };
@@ -709,7 +711,7 @@ impl AudioMixer {
         if result.is_none() {
             let output = self.run(&["pw-dump"]).await?;
             result = Some(
-                crate::sp::loads_bytes(&output)
+                crate::sp::json_of(&output)
                     .map_err(|_| audio("PipeWire returned an invalid audio graph."))?,
             );
         }
@@ -753,8 +755,7 @@ impl AudioMixer {
             false => json!({"softVolumes": floats(target), "softMute": current.mute}),
         };
         let id = current.id.to_string();
-        let payload = crate::soloist::compact_ascii(&payload);
-        self.run(&["pw-cli", "set-param", &id, "Props", &payload])
+        self.run(&["pw-cli", "set-param", &id, "Props", &payload.to_string()])
             .await?;
         let accepted = |actual: &Node| {
             actual.fingerprint == node.fingerprint
@@ -2754,7 +2755,7 @@ head -c "$1" /dev/zero; head -c "$2" /dev/zero >&2; printf "$3" >&2"#;
         fn only_plain_numbers_in_range_are_integers(any in any_json(), text in "[-+0-9 .]{0,21}", max in any::<u64>()) {
             for value in [any, json!(text)] {
                 if let Some(n) = integer(&value, max) {
-                    prop_assert!(n <= max && crate::py::str_of_marked(&value) == n.to_string());
+                    prop_assert!(n <= max && crate::py::str_of(&value) == n.to_string());
                 }
             }
             prop_assert_eq!(integer(&json!(max), max), Some(max));

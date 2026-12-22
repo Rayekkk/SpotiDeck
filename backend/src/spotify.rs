@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::py::{str_of_marked, truthy};
+use crate::py::{str_of, truthy};
 use dk::Error;
 use dk::net::{NetError, Options, Redirects, Response};
 use serde::de::DeserializeOwned;
@@ -100,34 +100,6 @@ pub fn py_int(text: &str) -> Option<i64> {
     let value: i128 = digits.replace('_', "").parse().ok()?;
     let value = if negative { -value } else { value };
     Some(value.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
-}
-
-/// The JSON of an answer.
-fn json_of(body: &[u8]) -> Result<Value, serde_json::Error> {
-    let body = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
-    serde_json::from_slice(body).or_else(|_| serde_json::from_slice(&whole_characters(body)))
-}
-
-/// The JSON with each half of a character (`"\ud83d"` without its other half: a description cut inside an emoji) as
-/// U+FFFD. serde_json refuses such a text, and one description would cost the whole page.
-fn whole_characters(body: &[u8]) -> Vec<u8> {
-    let unit = |at: usize| {
-        let digits = body.get(at..at + 6)?.strip_prefix(b"\\u")?;
-        u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
-    };
-    let (mut out, mut at) = (Vec::with_capacity(body.len()), 0);
-    while at < body.len() {
-        let (size, half) = match (unit(at), unit(at + 6)) {
-            (Some(0xd800..=0xdbff), Some(0xdc00..=0xdfff)) => (12, false),
-            (Some(0xd800..=0xdfff), _) => (6, true),
-            _ if body[at] == b'\\' => (2, false),
-            _ => (1, false),
-        };
-        let end = body.len().min(at + size);
-        out.extend_from_slice(if half { b"\\ufffd" } else { &body[at..end] });
-        at = end;
-    }
-    out
 }
 
 /// An answer of the Web API as `T`, or None for an empty one (204 while nothing plays). A `T` made of `Maybe` fields
@@ -228,7 +200,7 @@ fn read_answer(
     if !(200..300).contains(&status) {
         // Error bodies can echo OAuth values, so only the machine-readable code is kept.
         let raw = &response.body[..response.body.len().min(8192)];
-        let data = json_of(raw).unwrap_or_else(|_| json!({}));
+        let data = crate::sp::json_of(raw).unwrap_or_else(|_| json!({}));
         return Ok(Answer {
             status,
             headers,
@@ -257,7 +229,7 @@ fn read_answer(
     }
     let data = match response.body.trim_ascii().is_empty() {
         true => Value::Null,
-        false => json_of(&response.body).map_err(|_| invalid_answer())?,
+        false => crate::sp::json_of(&response.body).map_err(|_| invalid_answer())?,
     };
     Ok(Answer {
         status,
@@ -760,8 +732,8 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
     async fn refresh(&self, epoch: u64, client: &Value, old: &Value) -> Result<String, Error> {
         let body = crate::sp::urlencode(&[
             ("grant_type", "refresh_token".into()),
-            ("refresh_token", str_of_marked(old)),
-            ("client_id", str_of_marked(client)),
+            ("refresh_token", str_of(old)),
+            ("client_id", str_of(client)),
         ]);
         let answer = http(
             "POST",

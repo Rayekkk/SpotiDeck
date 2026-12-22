@@ -415,7 +415,7 @@ impl PhonePaste {
                 json!({"error": "Too many attempts. Select Paste from phone on your handheld for a new code."}),
             ));
         }
-        let parsed = crate::sp::loads_bytes(raw).ok().and_then(|data| {
+        let parsed = crate::sp::json_of(raw).ok().and_then(|data| {
             let data = data.as_object()?.clone();
             let offset = data.get("offset")?.clone();
             let client = unpad(data.get("clientId")?)?;

@@ -10,18 +10,21 @@ use std::path::Path;
 use std::rc::Rc;
 
 use dk::Error;
+use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::flatpak::{FlatpakPlayer, LOCAL as FLATPAK_DEVICE};
-use crate::media::LOCAL_DEVICE;
+use crate::media::{Item, LOCAL_DEVICE, LocalState};
 use crate::player::Soloist;
 use crate::sp::sp;
 use crate::spotify::Spotify;
 use crate::store::Store;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Kind {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    #[default]
     Soloist,
     Flatpak,
 }
@@ -30,15 +33,15 @@ pub struct Player {
     store: Rc<Store>,
     pub soloist: Rc<Soloist>,
     pub flatpak: Rc<FlatpakPlayer>,
-    kind: Cell<Kind>,
+    kind: Cell<Engine>,
     transition: Mutex<()>,
 }
 
 impl Player {
     pub fn new(store: Rc<Store>, directory: &Path) -> Rc<Self> {
         let kind = match store.get("player_engine") == json!("flatpak") {
-            true => Kind::Flatpak,
-            false => Kind::Soloist,
+            true => Engine::Flatpak,
+            false => Engine::Soloist,
         };
         Rc::new(Self {
             soloist: Soloist::new(store.clone(), directory),
@@ -49,46 +52,43 @@ impl Player {
         })
     }
 
-    pub fn kind(&self) -> Kind {
+    pub fn kind(&self) -> Engine {
         self.kind.get()
     }
 
     pub fn local_device(&self) -> &'static str {
         match self.kind.get() {
-            Kind::Flatpak => FLATPAK_DEVICE,
-            Kind::Soloist => LOCAL_DEVICE,
+            Engine::Flatpak => FLATPAK_DEVICE,
+            Engine::Soloist => LOCAL_DEVICE,
         }
     }
 
     pub fn status(&self) -> Value {
         let mut status = match self.kind.get() {
-            Kind::Flatpak => self.flatpak.status(),
-            Kind::Soloist => self.soloist.status(),
+            Engine::Flatpak => self.flatpak.status(),
+            Engine::Soloist => self.soloist.status(),
         };
-        status["engine"] = json!(match self.kind.get() {
-            Kind::Flatpak => "flatpak",
-            Kind::Soloist => "soloist",
-        });
+        status["engine"] = json!(self.kind.get());
         status
     }
 
     pub fn set_error(&self, value: Option<String>) {
         match self.kind.get() {
-            Kind::Flatpak => *self.flatpak.error.borrow_mut() = value,
-            Kind::Soloist => *self.soloist.error.borrow_mut() = value,
+            Engine::Flatpak => *self.flatpak.error.borrow_mut() = value,
+            Engine::Soloist => *self.soloist.error.borrow_mut() = value,
         }
     }
 
     /// `getattr(player.process, "pid", None)`: Soloist's child; the Flatpak app is not ours.
     pub fn owned_pid(&self) -> Option<u64> {
         match self.kind.get() {
-            Kind::Soloist => self
+            Engine::Soloist => self
                 .soloist
                 .process
                 .borrow()
                 .as_ref()
                 .map(|p| u64::from(p.pid)),
-            Kind::Flatpak => None,
+            Engine::Flatpak => None,
         }
     }
 
@@ -98,36 +98,36 @@ impl Player {
 
     pub fn observe_remote(&self, state: &Value) -> Result<(), Error> {
         match self.kind.get() {
-            Kind::Flatpak => self.flatpak.observe_remote(state),
-            Kind::Soloist => Ok(()),
+            Engine::Flatpak => self.flatpak.observe_remote(state),
+            Engine::Soloist => Ok(()),
         }
     }
 
     pub fn local_active(&self) -> bool {
         match self.kind.get() {
-            Kind::Flatpak => self.flatpak.local_active(),
-            Kind::Soloist => self.soloist.local_active(),
+            Engine::Flatpak => self.flatpak.local_active(),
+            Engine::Soloist => self.soloist.local_active(),
         }
     }
 
-    pub fn local_snapshot(&self) -> Option<Value> {
+    pub fn local_snapshot(&self) -> Option<LocalState> {
         match self.kind.get() {
-            Kind::Flatpak => self.flatpak.local_snapshot(),
-            Kind::Soloist => self.soloist.local_snapshot(),
+            Engine::Flatpak => self.flatpak.local_snapshot(),
+            Engine::Soloist => self.soloist.local_snapshot(),
         }
     }
 
-    pub fn local_queue(&self) -> Option<Value> {
+    pub fn local_queue(&self) -> Option<Vec<Item>> {
         match self.kind.get() {
-            Kind::Flatpak => None,
-            Kind::Soloist => self.soloist.local_queue(),
+            Engine::Flatpak => None,
+            Engine::Soloist => self.soloist.local_queue(),
         }
     }
 
     pub fn owned_device_id(&self) -> Value {
         match self.kind.get() {
-            Kind::Flatpak => self.flatpak.owned_device_id(),
-            Kind::Soloist => self
+            Engine::Flatpak => self.flatpak.owned_device_id(),
+            Engine::Soloist => self
                 .soloist
                 .owned_device_id()
                 .map_or(Value::Null, Value::String),
@@ -137,79 +137,79 @@ impl Player {
     /// The name shown for the Flatpak app's device (`getattr(player, "device_name", ...)`).
     pub fn device_name(&self) -> Value {
         match self.kind.get() {
-            Kind::Flatpak => self.flatpak.device_name.borrow().clone(),
-            Kind::Soloist => json!("Spotify (Flatpak)"),
+            Engine::Flatpak => self.flatpak.device_name.borrow().clone(),
+            Engine::Soloist => json!("Spotify (Flatpak)"),
         }
     }
 
     /// Whether this engine can retry a stuck sign-in (`recover_login`, Soloist only).
     pub fn can_recover_login(&self) -> bool {
-        self.kind.get() == Kind::Soloist
+        self.kind.get() == Engine::Soloist
     }
 
     pub async fn recover_login(&self, allowed: Rc<dyn Fn() -> bool>) -> Result<bool, Error> {
         self.soloist.recover_login(allowed).await
     }
 
-    pub async fn local_command(&self, command: &str, value: &Value) -> Result<Value, Error> {
+    pub async fn local_command(&self, command: &str, value: &Value) -> Result<(), Error> {
         match self.kind.get() {
-            Kind::Flatpak => self.flatpak.local_command(command, value).await,
-            Kind::Soloist => self.soloist.local_command(command, value).await,
+            Engine::Flatpak => self.flatpak.local_command(command, value).await,
+            Engine::Soloist => self.soloist.local_command(command, value).await,
         }
     }
 
-    pub async fn activate_local(&self, allowed: &dyn Fn() -> bool) -> Result<Value, Error> {
+    pub async fn activate_local(&self, allowed: &dyn Fn() -> bool) -> Result<(), Error> {
         match self.kind.get() {
-            Kind::Flatpak => self.flatpak.activate_local(allowed).await,
-            Kind::Soloist => self.soloist.activate_local(allowed).await,
+            Engine::Flatpak => self.flatpak.activate_local(allowed).await,
+            Engine::Soloist => self.soloist.activate_local(allowed).await,
         }
     }
 
     pub async fn initialize(&self) {
         match self.kind.get() {
-            Kind::Flatpak => self.flatpak.initialize().await,
-            Kind::Soloist => self.soloist.initialize().await,
+            Engine::Flatpak => self.flatpak.initialize().await,
+            Engine::Soloist => self.soloist.initialize().await,
         }
     }
 
     pub async fn install(&self) -> Result<(), Error> {
         match self.kind.get() {
-            Kind::Flatpak => Err(sp(
+            Engine::Flatpak => Err(sp(
                 "Install or update Spotify through Discover (com.spotify.Client).",
                 "player",
             )),
-            Kind::Soloist => self.soloist.install().await,
+            Engine::Soloist => self.soloist.install().await,
         }
     }
 
     pub async fn save_key(&self, key: &Value) -> Result<(), Error> {
         match self.kind.get() {
-            Kind::Flatpak => Err(sp(
+            Engine::Flatpak => Err(sp(
                 "Spotify Flatpak uses the account signed in to the app, not a Soloist key.",
                 "player",
             )),
-            Kind::Soloist => self.soloist.save_key(key).await,
+            Engine::Soloist => self.soloist.save_key(key).await,
         }
     }
 
     pub async fn start(&self, persist: bool) -> Result<(), Error> {
         match self.kind.get() {
-            Kind::Flatpak => self.flatpak.start(persist, false).await,
-            Kind::Soloist => self.soloist.start(persist).await,
+            Engine::Flatpak => self.flatpak.start(persist, false).await,
+            Engine::Soloist => self.soloist.start(persist).await,
         }
     }
 
     pub async fn stop(&self, persist: bool) -> Result<(), Error> {
         match self.kind.get() {
-            Kind::Flatpak => self.flatpak.stop(persist, false).await,
-            Kind::Soloist => self.soloist.stop(persist).await,
+            Engine::Flatpak => self.flatpak.stop(persist, false).await,
+            Engine::Soloist => self.soloist.stop(persist).await,
         }
     }
 
     pub async fn set_engine(&self, kind: &Value) -> Result<(), Error> {
         let kind = match kind.as_str() {
-            Some("soloist") => Kind::Soloist,
-            Some("flatpak") => Kind::Flatpak,
+            Some("soloist") => Engine::Soloist,
+            Some("flatpak") => Engine::Flatpak,
             _ => return Err(sp("Choose Soloist or Spotify Flatpak.", "invalid")),
         };
         let _transition = self.transition.lock().await;
@@ -218,16 +218,12 @@ impl Player {
         }
         let enabled = self.store.get("player_enabled") == json!(true);
         match self.kind.get() {
-            Kind::Flatpak => self.flatpak.stop(false, true).await?,
-            Kind::Soloist => self.soloist.stop(false).await?,
+            Engine::Flatpak => self.flatpak.stop(false, true).await?,
+            Engine::Soloist => self.soloist.stop(false).await?,
         }
-        let name = match kind {
-            Kind::Flatpak => "flatpak",
-            Kind::Soloist => "soloist",
-        };
         if self
             .store
-            .update(&[("player_engine", json!(name))])
+            .update(&[("player_engine", json!(kind))])
             .is_err()
         {
             if enabled {
@@ -264,7 +260,7 @@ impl Player {
     }
 
     pub async fn open_app(&self) -> Result<(), Error> {
-        if self.kind.get() != Kind::Flatpak {
+        if self.kind.get() != Engine::Flatpak {
             return Err(sp("Select Spotify Flatpak first.", "invalid"));
         }
         self.flatpak.start(true, true).await
