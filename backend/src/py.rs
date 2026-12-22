@@ -53,11 +53,6 @@ pub fn is_space(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 
-/// `text.strip()`.
-pub fn strip(text: &str) -> &str {
-    text.trim_matches(is_space)
-}
-
 /// `a == b` as Python compares values read from JSON: `True == 1 == 1.0`, dicts in any order, two ints exactly.
 pub fn eq(a: &Value, b: &Value) -> bool {
     let numeric = |v: &Value| match v {

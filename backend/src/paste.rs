@@ -2,8 +2,7 @@
 // Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 // Copyright (c) 2026 Rayek
 
-//! Paste the Client ID and the Soloist key from a phone: a five-minute page on the handheld's private LAN address
-//! (2.x's `phone_paste.py`).
+//! Paste the Client ID and the Soloist key from a phone: a five-minute page on the handheld's private LAN address.
 //!
 //! The page is plain HTTP, so it never sees a key in clear: the QR's address carries a one-time pad after `#`, which a
 //! browser does not send, and the page sends each value XORed with pad bytes no other value or attempt has used.
@@ -15,7 +14,10 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::time::Duration;
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use dk::Error;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -29,7 +31,7 @@ const LIFETIME: u64 = 300;
 const PAD_BYTES: usize = 144;
 const BODY_LIMIT: usize = 2048;
 const ATTEMPTS: u32 = 5;
-/// asyncio's stream limit given to 2.x's server: the longest request head.
+/// The longest request head.
 const HEAD_LIMIT: usize = 16384;
 const EXPIRED: &str =
     "This page has expired. Select Paste from phone on your handheld for a new code.";
@@ -76,55 +78,23 @@ fn first_private(candidates: Vec<IpAddr>) -> Option<Ipv4Addr> {
     })
 }
 
-/// `base64.urlsafe_b64decode(value + padding)`: lenient as binascii is (other characters skipped, input after a
-/// full pad ignored); None where Python raises.
-fn unpad(value: &Value) -> Option<Vec<u8>> {
-    let text = value.as_str()?;
-    if text.chars().count() > BODY_LIMIT || !text.is_ascii() {
-        return None;
-    }
-    let padded = format!("{text}{}", "=".repeat((4 - text.len() % 4) % 4));
-    let mut out = vec![];
-    let (mut quad, mut pads, mut left) = (0u8, 0u8, 0u32);
-    for c in padded.bytes() {
-        let c = match c {
-            b'-' => b'+',
-            b'_' => b'/',
-            other => other,
-        };
-        if c == b'=' {
-            pads += 1;
-            if quad >= 2 && quad + pads >= 4 {
-                return Some(out);
-            }
-            continue;
-        }
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => continue,
-        } as u32;
-        pads = 0;
-        match quad {
-            0 => left = v,
-            1 => {
-                out.push(((left << 2) | (v >> 4)) as u8);
-                left = v & 0x0f;
-            }
-            2 => {
-                out.push(((left << 4) | (v >> 2)) as u8);
-                left = v & 0x03;
-            }
-            _ => out.push(((left << 6) | v) as u8),
-        }
-        quad = (quad + 1) % 4;
-    }
-    (quad == 0).then_some(out)
+/// What the page sends: both values, sealed with the pad from `offset` on.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Sent {
+    offset: usize,
+    client_id: String,
+    key: String,
 }
 
+/// An answer to the phone.
+enum Reply {
+    /// The page, with how much of the pad is used.
+    Page(usize),
+    Json(&'static str, Value),
+}
+
+/// No Debug: the pad opens what the phone sends.
 struct Session {
     host: String,
     path: String,
@@ -259,31 +229,27 @@ impl PhonePaste {
     }
 
     async fn handle(&self, mut stream: TcpStream) {
-        let (status, kind, body, nonce) = match self.answer(&mut stream).await {
-            Ok(answer) => answer,
-            Err(()) => ("400 Bad Request", false, Value::String(String::new()), None),
-        };
-        let body = match (kind, body) {
-            (false, Value::String(_)) => json!({"error": INVALID}),
-            (_, body) => body,
-        };
-        let (payload, policy, content) = match kind {
-            true => {
-                let nonce = nonce.unwrap_or_default();
-                (
-                    body.as_str().unwrap_or_default().as_bytes().to_vec(),
-                    format!(
-                        "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; connect-src 'self'; \
-                         form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
-                    ),
-                    "text/html; charset=utf-8",
-                )
+        let reply = self.answer(&mut stream).await;
+        let reply =
+            reply.unwrap_or_else(|()| Reply::Json("400 Bad Request", json!({"error": INVALID})));
+        let (status, content, policy, payload) = match reply {
+            Reply::Page(used) => {
+                let nonce = crate::sp::token_urlsafe(18);
+                let redirect = crate::sp::html_escape(crate::spotify::REDIRECT);
+                let page = PAGE
+                    .replace("{nonce}", &nonce)
+                    .replace("{redirect}", &redirect)
+                    .replace("{used}", &used.to_string());
+                let policy = format!(
+                    "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; connect-src 'self'; \
+                     form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
+                );
+                ("200 OK", "text/html; charset=utf-8", policy, page)
             }
-            false => (
-                crate::sp::dumps_ascii(&body).into_bytes(),
-                "default-src 'none'; frame-ancestors 'none'".to_owned(),
-                "application/json",
-            ),
+            Reply::Json(status, body) => {
+                let policy = "default-src 'none'; frame-ancestors 'none'".to_owned();
+                (status, "application/json", policy, body.to_string())
+            }
         };
         let mut response = format!(
             "HTTP/1.1 {status}\r\nContent-Type: {content}\r\nCache-Control: no-store\r\n\
@@ -292,17 +258,13 @@ impl PhonePaste {
             payload.len()
         )
         .into_bytes();
-        response.extend_from_slice(&payload);
+        response.extend_from_slice(payload.as_bytes());
         let _ = stream.write_all(&response).await;
         let _ = stream.shutdown().await;
     }
 
-    /// The answer: status, HTML (true) or JSON, its body and the page's nonce; Err for 2.x's caught errors and its
-    /// unexpected ones alike (both answered with the default 400).
-    async fn answer(
-        &self,
-        stream: &mut TcpStream,
-    ) -> Result<(&'static str, bool, Value, Option<String>), ()> {
+    /// The reply, or Err for a request that is none and for an unexpected error: the phone learns no more than INVALID.
+    async fn answer(&self, stream: &mut TcpStream) -> Result<Reply, ()> {
         let deadline = Duration::from_secs(5);
         let mut buffer: Vec<u8> = vec![];
         let head_end = tokio::time::timeout(deadline, async {
@@ -337,9 +299,9 @@ impl PhonePaste {
         let mut lengths: Vec<&str> = vec![];
         for line in &lines[1..] {
             if let Some((name, value)) = line.split_once(':') {
-                match crate::py::strip(name).to_ascii_lowercase().as_str() {
-                    "host" => hosts.push(crate::py::strip(value)),
-                    "content-length" => lengths.push(crate::py::strip(value)),
+                match name.trim().to_ascii_lowercase().as_str() {
+                    "host" => hosts.push(value.trim()),
+                    "content-length" => lengths.push(value.trim()),
                     _ => {}
                 }
             }
@@ -351,20 +313,10 @@ impl PhonePaste {
                 && hosts == [s.host.as_str()]
                 && crate::sp::compare_digest(target.as_bytes(), s.path.as_bytes())
         }) else {
-            return Ok(("404 Not Found", false, json!({"error": EXPIRED}), None));
+            return Ok(Reply::Json("404 Not Found", json!({"error": EXPIRED})));
         };
         match method {
-            "GET" => {
-                let nonce = crate::sp::token_urlsafe(18);
-                let page = PAGE
-                    .replace("{nonce}", &nonce)
-                    .replace(
-                        "{redirect}",
-                        &crate::sp::html_escape(crate::spotify::REDIRECT),
-                    )
-                    .replace("{used}", &session.used.get().to_string());
-                Ok(("200 OK", true, Value::String(page), Some(nonce)))
-            }
+            "GET" => Ok(Reply::Page(session.used.get())),
             "POST" => {
                 let length = match lengths.as_slice() {
                     [one] if !one.is_empty() && one.bytes().all(|b| b.is_ascii_digit()) => {
@@ -373,11 +325,9 @@ impl PhonePaste {
                     _ => usize::MAX,
                 };
                 if length > BODY_LIMIT {
-                    return Ok((
+                    return Ok(Reply::Json(
                         "413 Content Too Large",
-                        false,
                         json!({"error": "The page sent too much data."}),
-                        None,
                     ));
                 }
                 let mut raw = buffer[head_end..].to_vec();
@@ -395,13 +345,11 @@ impl PhonePaste {
                 .map_err(|_| ())??;
                 raw.truncate(length);
                 let (status, body) = self.submit(&session, &raw).await?;
-                Ok((status, false, body, None))
+                Ok(Reply::Json(status, body))
             }
-            _ => Ok((
+            _ => Ok(Reply::Json(
                 "405 Method Not Allowed",
-                false,
                 json!({"error": "Use the page on your phone."}),
-                None,
             )),
         }
     }
@@ -415,18 +363,16 @@ impl PhonePaste {
                 json!({"error": "Too many attempts. Select Paste from phone on your handheld for a new code."}),
             ));
         }
-        let parsed = crate::sp::json_of(raw).ok().and_then(|data| {
-            let data = data.as_object()?.clone();
-            let offset = data.get("offset")?.clone();
-            let client = unpad(data.get("clientId")?)?;
-            let key = unpad(data.get("key")?)?;
-            crate::sp::int(&offset).map(|o| (o, client, key))
+        let sent = crate::sp::json_of(raw).ok().and_then(|data| {
+            let sent: Sent = crate::spotify::read(data).ok()??;
+            let client = URL_SAFE_NO_PAD.decode(sent.client_id).ok()?;
+            Some((sent.offset, client, URL_SAFE_NO_PAD.decode(sent.key).ok()?))
         });
         let used = session.used.get();
-        let Some((offset, client, key)) = parsed else {
+        let Some((offset, client, key)) = sent else {
             return Ok(("400 Bad Request", json!({"error": INVALID, "offset": used})));
         };
-        if offset != used as i64 {
+        if offset != used {
             return Ok((
                 "409 Conflict",
                 json!({"error": "This page is out of date. Reload it and try again.", "offset": used}),
@@ -452,7 +398,7 @@ impl PhonePaste {
         let open = |sealed: &[u8], pad: &[u8]| -> Option<Option<String>> {
             let plain: Vec<u8> = sealed.iter().zip(pad).map(|(a, b)| a ^ b).collect();
             let text = String::from_utf8(plain).ok()?;
-            let text = crate::py::strip(&text);
+            let text = text.trim();
             Some((!text.is_empty()).then(|| text.to_owned()))
         };
         let (Some(client_id), Some(key)) = (
@@ -481,7 +427,7 @@ impl PhonePaste {
         };
         match (self.save)(client_id, key).await {
             Ok(()) => {}
-            Err(e) if crate::sp::is_sp(&e) => {
+            Err(e) if e.is_refusal() => {
                 return Ok((
                     "400 Bad Request",
                     json!({"error": e.message(), "offset": session.used.get()}),
@@ -509,20 +455,8 @@ impl PhonePaste {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sp::tests::{any_json, cut, few, generated, odd};
+    use crate::sp::tests::{cut, few, generated, odd};
     use proptest::prelude::*;
-
-    #[test]
-    fn values_are_decoded_like_binascii() {
-        assert_eq!(unpad(&json!("aGk")), Some(b"hi".to_vec()));
-        assert_eq!(unpad(&json!("")), Some(vec![]));
-        assert_eq!(unpad(&json!("-_-_")), Some(vec![0xfb, 0xff, 0xbf]));
-        assert_eq!(unpad(&json!("a")), None);
-        assert_eq!(unpad(&json!("aG!k")), None);
-        assert_eq!(unpad(&json!("aGk=x")), Some(b"hi".to_vec()));
-        assert_eq!(unpad(&json!(5)), None);
-        assert_eq!(unpad(&json!("é")), None);
-    }
 
     #[test]
     fn only_private_addresses_are_offered() {
@@ -732,9 +666,31 @@ mod tests {
     }
 
     #[test]
+    fn only_an_object_with_whole_values_is_read() {
+        let (paste, saved) = open_page();
+        let session = paste.session.borrow().clone().unwrap();
+        crate::testing::block_local(async {
+            for body in [
+                json!([0, "aGk", "aGk"]),
+                json!({"offset": -1, "clientId": "aGk", "key": ""}),
+                json!({"offset": 0.5, "clientId": "aGk", "key": ""}),
+                json!({"offset": 0, "clientId": "aG!k", "key": ""}),
+                json!({"offset": 0, "clientId": "a", "key": ""}),
+                json!({"offset": 0, "clientId": "aGk"}),
+            ] {
+                session.attempts.set(0);
+                let raw = body.to_string();
+                let (status, _) = paste.submit(&session, raw.as_bytes()).await.unwrap();
+                assert_eq!(status, "400 Bad Request", "{raw}");
+            }
+        });
+        assert!(saved.borrow().is_empty() && session.used.get() == 0);
+    }
+
+    #[test]
     fn an_error_that_is_not_the_disk_stays_an_invalid_request() {
         crate::testing::block_local(async {
-            for name in ["ValueError", dk::fs::UNSAFE_PATH] {
+            for name in ["", dk::fs::UNSAFE_PATH] {
                 let paste = open_page_with(Rc::new(move |_, _| {
                     Box::pin(async move { Err(Error::new(name, "/home/deck/private")) })
                 }));
@@ -872,16 +828,6 @@ mod tests {
         #![proptest_config(generated())]
 
         #[test]
-        fn sealed_bytes_are_decoded(bytes in any::<Vec<u8>>(), any in any_json(), text in "[ -~]{0,40}") {
-            prop_assert_eq!(unpad(&json!(crate::sp::b64url(&bytes))), Some(bytes));
-            let _ = unpad(&any);
-            if let Some(read) = unpad(&json!(text)) {
-                prop_assert!(read.len() <= text.len() * 3 / 4);
-            }
-            prop_assert_eq!(unpad(&json!("A".repeat(BODY_LIMIT + 4))), None);
-        }
-
-        #[test]
         fn a_damaged_body_saves_nothing_and_the_next_is_read(
             bytes in any::<Vec<u8>>(),
             body in odd(json!({"offset": 0, "clientId": "aGk", "key": "aGk"})),
@@ -915,7 +861,7 @@ mod tests {
 
         #[test]
         fn any_two_values_arrive_as_they_were_pasted(id in "\\PC{0,20}", key in "[ -~]{0,64}") {
-            let text = |t: &str| Some(crate::py::strip(t).to_owned()).filter(|t| !t.is_empty());
+            let text = |t: &str| Some(t.trim().to_owned()).filter(|t| !t.is_empty());
             let (paste, saved) = open_page();
             let answer = crate::testing::block_local(ask(&paste, &sealed(0, &id, &key)));
             if id.is_empty() && key.is_empty() {

@@ -117,6 +117,8 @@ Known differences from 2.1.0, not in the cases:
   error in every request until the next sign-in. A saved `clientId` that is no text is not shown.
 - A Client ID typed or pasted, and a header of the browser or the phone, keep U+001C to U+001F at their ends, which
   Python takes for spaces; such an ID is refused.
+- The phone page's own requests are all that is read: an object with a whole `offset` and both values in URL-safe base64
+  without padding, as the page sends them. 2.1.0 skipped other characters in them and took padding.
 - A start that cannot save "the player is off" goes on and saves it later; 2.1.0 did not start.
 - Until a changed gain of another app is confirmed, its restore record also holds the gain before it (`previous`,
   `previousMute`; 2.1.0 skips them when it reads the file), so a failed or interrupted change is still restored. 2.1.0
