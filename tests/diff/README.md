@@ -57,7 +57,7 @@ timing, not behaviour. Two runs at once need a `TMPDIR` each: the sandbox is mad
 - `files`: the account file as 1.0.0, 1.1 and 2.x wrote it, with a write of 1.1 that was killed, with keys of a newer
   version, cut in half next to its good copy, and the good copy alone: the account, pins and searches read from it, and
   the file written after a refresh, a pin and a search.
-- `damaged`: 32 account files, each with one field of another type, empty or missing.
+- `damaged`: 34 account files, each with one field of another type, empty or missing.
 - `settings`: account files edited by hand (tabs, keys no version knows, settings of the balance, the player and the pins
   in another form), each read by the panel and then changed once; the whole file is compared after it.
 - `tokens`: the refresh of the access token: a new refresh token, an access token that ends early or is never taken,
@@ -130,7 +130,8 @@ Known differences from 2.1.0, not in the cases:
   account counts as signed out and Spotify is not asked, and nothing is removed from the file; 2.1.0 sent what was there
   (`None`, `5`), a refusal that signs out. An `expires_at` that is no number means a refresh; 2.1.0 had an unexpected
   error in every request until the next sign-in. A saved `clientId` that is no text is not shown, and a Soloist key that
-  is no text counts as missing.
+  is no text counts as missing. A saved account ID that is a number does not clear pins and searches; 2.1.0 took it for
+  another account's.
 - A Client ID typed or pasted, and a header of the browser or the phone, keep U+001C to U+001F at their ends, which
   Python takes for spaces; such an ID is refused.
 - The phone page's own requests are all that is read: an object with a whole `offset` and both values in URL-safe base64

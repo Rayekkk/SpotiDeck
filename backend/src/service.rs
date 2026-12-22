@@ -1083,11 +1083,11 @@ impl Service {
         let account: Account = self.spotify.get("/me", &[]).await?.unwrap_or_default();
         self.check_epoch(epoch)?;
         self.cloud_ready_at.set(Some(mono()));
-        let saved = self.spotify.store.get("catalog_account_id");
+        let saved = self.spotify.store.text("catalog_account_id");
         if let Some(id) = account.id.text()
-            && saved != id
+            && saved.as_deref() != Some(id)
         {
-            if !saved.is_null() {
+            if saved.is_some() {
                 self.clear_personal_data().await?;
             }
             self.spotify

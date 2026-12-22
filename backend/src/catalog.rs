@@ -1283,6 +1283,36 @@ mod tests {
         assert_eq!(store.get("catalog_account_id"), json!("me"));
     }
 
+    /// Nor does the first profile after a damaged ID in the file cost the user anything.
+    #[test]
+    fn only_the_id_of_another_account_clears_pins_and_searches() {
+        for (id, kept) in [
+            (json!("me"), true),
+            (json!("someone else"), false),
+            (Value::Null, true),
+            (json!(""), true),
+            (json!(false), true),
+            (json!(0), true),
+            (json!(5), true),
+            (json!([]), true),
+        ] {
+            let dir = crate::testing::Scratch::new();
+            let (service, _) = signed_in(&dir, &[me()]);
+            let store = service.spotify.store.clone();
+            let saved = [
+                ("catalog_account_id", id.clone()),
+                ("search_history", json!(["jazz"])),
+                ("pinned_collections", json!([{"uri": SONG}])),
+            ];
+            store.update(&saved).unwrap();
+            crate::testing::block_local(service.load_profile()).unwrap();
+            let left =
+                ["search_history", "pinned_collections"].map(|key| store.get(key) != json!([]));
+            assert_eq!(left, [kept; 2], "{id}");
+            assert_eq!(store.get("catalog_account_id"), json!("me"), "{id}");
+        }
+    }
+
     #[test]
     fn a_search_shows_its_results_on_a_full_disk_and_saves_the_history_later() {
         let dir = crate::testing::Scratch::new();

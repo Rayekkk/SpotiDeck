@@ -523,12 +523,14 @@ def files_case():
     for field, values in {
         "client_id": [None, 5, ""], "access_token": [None, 5, "", ["AT-OLD"]], "refresh_token": [None, 0, "", False],
         "expires_at": [None, "soon", True, -5, 1e300, []], "granted_scopes": [None, 5, "", ["user-read-private"]],
-        "search_history": [None, "x", [1, "a", None]], "catalog_account_id": [5, "other"],
+        "search_history": [None, "x", [1, "a", None]], "catalog_account_id": [5, "", False, "other"],
         "pinned_collections": [{}, [5, {"uri": 5}, {"title": "x"}, *pins]], "setup_client_id": [5, "", CLIENT[::-1]],
     }.items():
         for value in values:
-            steps += [*start(saved(**{**account(), field: value})), call("library", "albums"), call("library", "pinned"),
-                      call("get_state"), {"sleep": 1}, {"exec": ["account"]}]
+            # what another account must not see, and this one must not lose
+            own = {"search_history": ["Song"], "pinned_collections": pins} if field == "catalog_account_id" else {}
+            steps += [*start(saved(**{**account(**own), field: value})), call("library", "albums"),
+                      call("library", "pinned"), call("get_state"), {"sleep": 1}, {"exec": ["account"]}]
     home("damaged", scenario())
     case("damaged", [*steps, {"lifecycle": "unload"}])
 
