@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { App } from '../src/App';
+import { ClientError } from '../src/client';
 import { previewClient } from '../preview/fixtures';
 
 vi.mock('qrcode', () => ({ default: { toDataURL: vi.fn().mockResolvedValue('data:image/png;base64,cHJldmlldw==') } }));
@@ -28,6 +29,29 @@ it('shows the text of a refusal that is not an Error', async () => {
   render(<App client={client}/>);
   await userEvent.click(await screen.findByRole('button', { name: 'Pause' }));
   expect((await screen.findByRole('alert')).textContent).toContain('Spotify refused this request.');
+});
+
+it.each([
+  ['pin', ['Playlists', 'Open Night Drive', 'Options for Night Drive', 'Pin collection'], 'Unpin collection'],
+  ['audio', ['More', 'Settings', 'Game / Spotify balance mode'], null],
+  ['preferences', ['Search', 'Clear search history'], null],
+  ['player', ['More', 'Settings', 'Save key'], null],
+  ['disconnect', ['More', 'Settings', 'Sign out', 'Confirm sign out'], 'Connect Spotify'],
+] as const)('says to check free space when a full disk refuses %s, and changes nothing', async (method, path, changed) => {
+  const client = previewClient(); await client.search('Silver', 'track');
+  const text = 'Could not save this on your handheld. Check free space and retry.';
+  const refused = vi.fn().mockRejectedValue(new ClientError(text, 'disk', 0, await client.snapshot()));
+  client[method] = refused;
+  render(<App client={client}/>);
+  for (const name of path) {
+    if (name === 'Save key') await userEvent.type(screen.getByRole('textbox', { name: 'Soloist API key' }), 'demo-player-key');
+    await userEvent.click(await screen.findByRole('button', { name }));
+  }
+  expect(refused).toHaveBeenCalledOnce();
+  expect((await screen.findByRole('alert')).textContent).toContain(text);
+  expect(enabled(path[path.length - 1])).toBe(true);
+  if (changed) expect(screen.queryByRole('button', { name: changed })).toBeNull();
+  if (method === 'player') expect((screen.getByRole('textbox', { name: 'Soloist API key' }) as HTMLInputElement).value).toBe('demo-player-key');
 });
 
 it('blocks only playback while a device connects; albums, artists and Options stay open', async () => {

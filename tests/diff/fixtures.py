@@ -595,13 +595,18 @@ def tokens_case():
 
 
 def disk_case():
-    """A full disk: a new refresh token is used and saved when there is room; a sign-in and a sign-out are refused."""
+    """A full disk: a new refresh token is used and saved when there is room; every change is refused, then works."""
     read, shown = call("library", "albums"), {"exec": ["account"]}
-    steps = [{"exec": ["fill-disk"]}, read, call("library", "liked"), shown, call("preferences", "clear_search_history"),
-             call("disconnect"), call("connect", CLIENT), {"exec": ["browser"], "input": 7}, call("cancel_connect"),
-             call("get_state"), {"sleep": 1}, shown, {"exec": ["free-disk"]},
-             call("preferences", "clear_search_history"), shown, call("library", "recent"), {"lifecycle": "unload"}]
-    home("disk", scenario(rotate=True), account_file=saved(**account())["account.json"])
+    changes = [call("pin", "add", {"uri": f"spotify:album:{ALBUM}", "title": "Płyta"}), call("audio", "mode", "balance"),
+               call("audio", "mode", "separate"), call("preferences", "clear_search_history"),
+               call("player", "key", "a-new-soloist-key"), call("disconnect")]
+    steps = [{"exec": ["fill-disk"]}, read, call("library", "liked"), shown, *changes, call("connect", CLIENT),
+             {"exec": ["browser"], "input": 11}, call("cancel_connect"), call("get_state"), {"sleep": 1}, shown,
+             {"exec": ["free-disk"]}]
+    for change in changes:
+        steps += [change, shown]
+    home("disk", scenario(rotate=True), graph=pipewire(),
+         account_file=saved(**account(search_history=["Song"]))["account.json"])
     case("disk", steps, small_disk=True)
     # nothing asks the backend for anything once the disk has room again
     steps = [{"exec": ["fill-disk"]}, read, shown, {"exec": ["free-disk"]}, {"sleep": 31}, shown, {"lifecycle": "unload"}]

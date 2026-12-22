@@ -64,8 +64,9 @@ timing, not behaviour. Two runs at once need a `TMPDIR` each: the sandbox is mad
   every refusal (400, 401, 403, 404, 429, 500, 503; with and without a reason, and one that is no JSON), no network and
   its return, three reads at once, a sign-out and a new sign-in (then cancelled) during a refresh. The account file and
   its copy are compared after each.
-- `disk`: a full disk (a small one of its own) during a refresh, a preference, a sign-out and a sign-in, then free
-  again. 2.1.0 lost the new refresh token here: compare it with an earlier Rust build instead.
+- `disk`: a full disk (a small one of its own) during a refresh, a pin, a change of the balance mode, clearing the
+  searches, saving the player key, a sign-out and a sign-in, then the same changes with room again. 2.1.0 lost the new
+  refresh token here: compare it with an earlier Rust build instead.
 - `later`: the same with nothing asked of the backend after the disk has room again: the token is saved within 30 s
   (3.0.0 saved it only with the next request).
 
@@ -110,6 +111,9 @@ Known differences from 2.1.0, not in the cases:
   (`1_0`).
 - An unexpected error, also a call with a wrong number of arguments, is `Unexpected error. Details are in the Decky log.`;
   2.1.0 named Python's exception class there.
+- A disk that refuses a pin, the balance mode, clearing the searches, the player key or a sign-out is named, with the
+  text of the phone page: `Could not save this on your handheld. Check free space and retry.`; 2.1.0 and 3.0.0 had an
+  unexpected error. An unsafe path and settings beyond their limit are still unexpected errors.
 - A small number reads `0.000032` in the account file and in what `pw-cli` gets, not `3.2e-05`: the same value.
 - Playback accepted from a command is compared with the last snapshot by value; 2.1.0 compared the same object.
 - A new refresh token that cannot be saved is used anyway and written later (every 30 s until it is saved, and at the
