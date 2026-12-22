@@ -16,6 +16,12 @@ use dk::fs::{Json, Status};
 use serde_json::{Map, Value};
 use tokio::task::JoinHandle;
 
+use crate::sp::sp;
+
+/// Shown when the disk refused the settings.
+pub const NOT_SAVED: &str = "Could not save this on your handheld. Check free space and retry.";
+/// The kind of that refusal.
+pub const DISK: &str = "disk";
 /// Of the settings as compact JSON.
 const MAX_BYTES: usize = 65536;
 /// The same settings as dk::fs writes them (indented).
@@ -186,6 +192,17 @@ impl Store {
     }
 }
 
+/// `error` of an `update` as the refusal that names the disk, when that is what refused it. An unsafe path is refused,
+/// not full: free space would not help.
+pub fn not_saved(error: Error) -> Error {
+    if !error.is_os() || error.name() == dk::fs::UNSAFE_PATH {
+        return error;
+    }
+    let errno = error.errno().unwrap_or(0);
+    dk::plugin::warn!("The account settings could not be saved (errno {errno})");
+    sp(NOT_SAVED, DISK)
+}
+
 /// Makes the folder for this user only (0700), and its parents.
 pub(crate) fn create_private(directory: &Path) -> Result<(), Error> {
     if let Some(parent) = directory.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -226,6 +243,29 @@ pub(crate) mod tests {
         if BUG.get() == Some(moment) {
             BUG.set(None);
             panic!("on trial");
+        }
+    }
+
+    #[test]
+    fn only_a_disk_that_refuses_is_named() {
+        let dir = Scratch::new();
+        let store = Store::new(&dir.path().join("settings")).unwrap();
+        let save = |text: &str| store.update(&[("k", json!(text))]).map_err(not_saved);
+        for errno in [dk::fs::fault::ENOSPC, 5, 30] {
+            dk::fs::fault::fail_after_bytes(0, errno); // full, broken, read-only
+            let refused = save("new");
+            dk::fs::fault::clear();
+            let refused = refused.unwrap_err();
+            assert!(refused.is_refusal());
+            assert_eq!(refused.message(), NOT_SAVED);
+            assert_eq!(store.get("k"), Value::Null);
+        }
+        let long = save(&"x".repeat(MAX_BYTES)).unwrap_err();
+        assert_eq!(long.message(), "Cannot save account settings.");
+        for other in [long, Error::new(dk::fs::UNSAFE_PATH, "/x"), dk::panicked()] {
+            let name = other.name().to_owned();
+            let same = not_saved(other);
+            assert!(!same.is_refusal() && same.name() == name, "{same:?}");
         }
     }
 

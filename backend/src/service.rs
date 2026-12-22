@@ -30,6 +30,7 @@ use crate::router::{Engine, Player};
 use crate::sp::{code, mono, now_ms, retry_after, sp, spe};
 use crate::spotify::{Connection, Spotify};
 use crate::state::{ChosenDevice, LocalPlayer, Page, Profile, State, Volumes};
+use crate::store::not_saved;
 
 const DEVICE_SELECTION_TIMEOUT: f64 = 20.0;
 const DEVICE_SELECTION_POLL: f64 = 0.75;
@@ -687,9 +688,8 @@ impl Service {
         let _command = self.command_lock.lock().await;
         let moved = match action {
             Audio::Mode(Mode::Separate) => {
-                self.spotify
-                    .store
-                    .update(&[("audio_mode", json!(Mode::Separate))])?;
+                let separate = [("audio_mode", json!(Mode::Separate))];
+                self.spotify.store.update(&separate).map_err(not_saved)?;
                 self.balance_target.set(None);
                 *self.balance_error.borrow_mut() = None;
                 return Ok(());
@@ -711,7 +711,7 @@ impl Service {
             None if moved.is_some() => Err(sp(BALANCE_HERE_ONLY, "audio")),
             None => {
                 self.release_balance().await?;
-                self.save_balance(balance)
+                self.save_balance(balance).map_err(not_saved)
             }
         }
     }
@@ -1435,8 +1435,8 @@ impl Service {
     pub async fn disconnect(&self) -> Result<(), Error> {
         self.cancel_device_selection().await;
         self.cancel_auto_select().await;
-        self.clear_personal_data().await?;
-        self.spotify.disconnect().await?;
+        self.clear_personal_data().await.map_err(not_saved)?;
+        self.spotify.disconnect().await.map_err(not_saved)?;
         self.invalidate();
         self.player.forget_session().await?;
         self.release_here().await;
@@ -1826,6 +1826,7 @@ mod tests {
     use crate::calls::tests::control;
     use crate::soloist::tests::{Server, TRACK};
     use crate::spotify::tests::{Fake, on_disk, online, rotated, signed_in};
+    use crate::store::{NOT_SAVED, Store};
 
     fn service(dir: &crate::testing::Scratch, answers: &[(u16, Value)]) -> (Rc<Service>, Rc<Fake>) {
         let (spotify, fake) = online(dir.path(), answers);
@@ -2015,6 +2016,44 @@ mod tests {
         assert_eq!(store.get("search_history"), json!([]));
         assert_eq!(store.get("audio_balance"), json!(80));
         assert_eq!(pipewire.gain(10), 1.0); // nothing plays here any more
+    }
+
+    /// The disk refuses each write of it in turn: it says so, the memory agrees with the file, and it works later.
+    #[test]
+    fn a_sign_out_that_the_disk_stops_halfway_says_so_and_can_be_repeated() {
+        const KEYS: [&str; 5] = [
+            "access_token",
+            "refresh_token",
+            "soloist_key",
+            "search_history",
+            "flatpak_device_id",
+        ];
+        let mut refused = 0;
+        for step in 0.. {
+            let dir = crate::testing::Scratch::new();
+            let (service, _) = service(&dir, &[]);
+            let store = service.spotify.store.clone();
+            store.update(&KEYS.map(|key| (key, json!("x")))).unwrap();
+            let kept = |store: &Store| KEYS.map(|key| store.get(key));
+            let file = || kept(&Store::new(&dir.path().join("settings")).unwrap());
+            let sign_out = || crate::testing::block_local(service.disconnect());
+            dk::fs::fault::fail_at_step(step, dk::fs::fault::ENOSPC);
+            let answer = sign_out();
+            let reached = dk::fs::fault::steps().len() > step;
+            dk::fs::fault::clear();
+            store.save_kept(); // "the player is off", which is written later
+            assert_eq!(kept(&store), file(), "step {step}");
+            if let Err(e) = answer {
+                assert_eq!(e.message(), NOT_SAVED, "step {step}");
+                refused += 1;
+                sign_out().unwrap();
+            }
+            assert_eq!(file()[..3], [Value::Null, Value::Null, Value::Null]);
+            if !reached {
+                break;
+            }
+        }
+        assert!(refused >= 4, "{refused}"); // the personal data, the account and both players
     }
 
     #[test]

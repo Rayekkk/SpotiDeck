@@ -21,6 +21,7 @@ use crate::media::{
 use crate::service::{ONLY, PROFILE_SECONDS, Service};
 use crate::sp::{code, mono, now_ms, retry_after, sp, sp_retry, spe, wall};
 use crate::state::{self, ChangedPlaylist, Listed, SleepTimer};
+use crate::store::not_saved;
 
 /// Playlist items: episodes are left out unless asked for.
 const ITEM_TYPES: (&str, &str) = ("additional_types", "track,episode");
@@ -280,11 +281,12 @@ impl Service {
             pins.push(pin);
         }
         let pins = [("pinned_collections", json!(pins))];
-        self.spotify.store.update(&pins)
+        self.spotify.store.update(&pins).map_err(not_saved)
     }
 
     pub fn clear_search_history(&self) -> Result<(), Error> {
-        self.spotify.store.update(&[("search_history", json!([]))])
+        let none = [("search_history", json!([]))];
+        self.spotify.store.update(&none).map_err(not_saved)
     }
 
     pub async fn library(

@@ -642,7 +642,8 @@ impl Soloist {
         if self.running() || self.recovery_pending() {
             return Err(sp("Stop the player before changing its key.", "player"));
         }
-        self.store.update(&[("soloist_key", json!(key))])
+        let key = [("soloist_key", json!(key))];
+        self.store.update(&key).map_err(crate::store::not_saved)
     }
 
     pub async fn start(self: &Rc<Self>, persist: bool) -> Result<(), Error> {
@@ -1097,10 +1098,13 @@ impl Soloist {
             let removed = session.clone();
             dk::blocking(move || Ok(std::fs::remove_dir_all(removed)?)).await?;
         }
-        self.store.update(&[
+        let forgotten = [
             ("soloist_key", Value::Null),
             ("soloist_paired", json!(false)),
-        ])
+        ];
+        self.store
+            .update(&forgotten)
+            .map_err(crate::store::not_saved)
     }
 }
 

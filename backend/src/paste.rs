@@ -23,7 +23,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
-use crate::sp::{mono, sp};
+use crate::sp::{code, mono, sp};
+use crate::store::{DISK, not_saved};
 
 const LIFETIME: u64 = 300;
 /// 144 bytes = 192 base64url characters: the longest address (http://192.168.100.200:65535/<43>#<192>, 265 bytes)
@@ -36,7 +37,6 @@ const HEAD_LIMIT: usize = 16384;
 const EXPIRED: &str =
     "This page has expired. Select Paste from phone on your handheld for a new code.";
 const INVALID: &str = "The page sent an invalid request. Reload it and try again.";
-const NOT_SAVED: &str = "Could not save this on your handheld. Check free space and retry.";
 const PAGE: &str = include_str!("paste_page.html");
 
 /// What a paste stores: the Client ID and the key (None when left empty), or a refusal for the phone.
@@ -436,20 +436,15 @@ impl PhonePaste {
             (Some(_), None) => "Client ID saved.",
             _ => "Player key saved.",
         };
-        match (self.save)(client_id, key).await {
+        match (self.save)(client_id, key).await.map_err(not_saved) {
             Ok(()) => {}
             Err(e) if e.is_refusal() => {
-                return Ok((
-                    "400 Bad Request",
-                    json!({"error": e.message(), "offset": session.used.get()}),
-                ));
-            }
-            // An unsafe path is refused, not full: free space would not help.
-            Err(e) if e.is_os() && e.name() != dk::fs::UNSAFE_PATH => {
-                return Ok((
-                    "500 Internal Server Error",
-                    json!({"error": NOT_SAVED, "offset": session.used.get()}),
-                ));
+                let status = match code(&e) {
+                    DISK => "500 Internal Server Error",
+                    _ => "400 Bad Request",
+                };
+                let error = json!({"error": e.message(), "offset": session.used.get()});
+                return Ok((status, error));
             }
             Err(_) => return Err(()),
         }
@@ -467,6 +462,7 @@ impl PhonePaste {
 mod tests {
     use super::*;
     use crate::sp::tests::{cut, few, generated, odd};
+    use crate::store::NOT_SAVED;
     use proptest::prelude::*;
 
     #[test]

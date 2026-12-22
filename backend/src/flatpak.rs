@@ -23,7 +23,7 @@ use crate::media::{Item, List, LocalState, Maybe, PlayOptions, Playback, Positio
 use crate::router::{Engine, Status as PlayerStatus};
 use crate::sp::{mono, now_ms, sp};
 use crate::spotify::Spotify;
-use crate::store::Store;
+use crate::store::{Store, not_saved};
 
 pub const APP: &str = "com.spotify.Client";
 const BUS: &str = "org.mpris.MediaPlayer2.spotify";
@@ -896,10 +896,11 @@ impl FlatpakPlayer {
 
     pub async fn forget_session(&self) -> Result<(), Error> {
         self.stop(false, false).await?;
-        self.store.update(&[
+        let forgotten = [
             ("flatpak_device_id", Value::Null),
             ("flatpak_device_name", Value::Null),
-        ])?;
+        ];
+        self.store.update(&forgotten).map_err(not_saved)?;
         *self.connect_id.borrow_mut() = None;
         Ok(())
     }

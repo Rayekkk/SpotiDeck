@@ -9,6 +9,7 @@ use tokio::time::{Duration, sleep, timeout};
 use super::*;
 use crate::audio::tests::{PipeWire, over, stream};
 use crate::spotify::tests::{Fake, PANIC, SIGN_IN_PORT, online};
+use crate::store::NOT_SAVED;
 use crate::store::tests::{BUG, Moment};
 use crate::testing::{Scratch, block_local};
 use dk::rpc::{Boundary, UNEXPECTED, on};
@@ -217,7 +218,7 @@ fn changes() -> Vec<Change> {
                 },
                 |w| w.save("pinned_collections", Value::Null),
             )),
-            disk_full: Some(UNEXPECTED),
+            disk_full: Some(NOT_SAVED),
             ..change("pin", json!(["add", pinned]))
         },
         Change {
@@ -225,7 +226,7 @@ fn changes() -> Vec<Change> {
                 let pin = json!([{"uri": format!("spotify:playlist:{LIST}"), "title": "Mine"}]);
                 w.save("pinned_collections", pin);
             },
-            disk_full: Some(UNEXPECTED),
+            disk_full: Some(NOT_SAVED),
             ..change("pin", json!(["remove", pinned]))
         },
         Change {
@@ -242,7 +243,7 @@ fn changes() -> Vec<Change> {
         change("timer", json!([5])),
         Change {
             before: |w| w.save("search_history", json!(["jazz"])),
-            disk_full: Some(UNEXPECTED),
+            disk_full: Some(NOT_SAVED),
             ..change("preferences", json!(["clear_search_history", null]))
         },
         Change {
@@ -272,12 +273,12 @@ fn changes() -> Vec<Change> {
         Change {
             // the other apps are quieter, and nothing plays here
             before: |w| w.save("audio_other_volume", json!(40)),
-            disk_full: Some(UNEXPECTED),
+            disk_full: Some(NOT_SAVED),
             ..change("audio", json!(["mode", "balance"]))
         },
         Change {
             before: |w| w.save("audio_mode", json!("balance")),
-            disk_full: Some(UNEXPECTED),
+            disk_full: Some(NOT_SAVED),
             ..change("audio", json!(["mode", "separate"]))
         },
         Change {
@@ -295,11 +296,11 @@ fn changes() -> Vec<Change> {
                 w.save("search_history", json!(["jazz"]));
                 w.save("soloist_key", json!("key"));
             },
-            disk_full: Some(UNEXPECTED),
+            disk_full: Some(NOT_SAVED),
             ..change("disconnect", json!([]))
         },
         Change {
-            disk_full: Some(UNEXPECTED),
+            disk_full: Some(NOT_SAVED),
             ..change("player", json!(["key", "a-soloist-key"]))
         },
         Change {
