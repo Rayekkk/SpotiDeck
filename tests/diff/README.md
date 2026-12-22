@@ -58,12 +58,16 @@ timing, not behaviour. Two runs at once need a `TMPDIR` each: the sandbox is mad
   version, cut in half next to its good copy, and the good copy alone: the account, pins and searches read from it, and
   the file written after a refresh, a pin and a search.
 - `damaged`: 32 account files, each with one field of another type, empty or missing.
+- `settings`: account files edited by hand (tabs, keys no version knows, settings of the balance, the player and the pins
+  in another form), each read by the panel and then changed once; the whole file is compared after it.
 - `tokens`: the refresh of the access token: a new refresh token, an access token that ends early or is never taken,
   every refusal (400, 401, 403, 404, 429, 500, 503; with and without a reason, and one that is no JSON), no network and
   its return, three reads at once, a sign-out and a new sign-in (then cancelled) during a refresh. The account file and
   its copy are compared after each.
 - `disk`: a full disk (a small one of its own) during a refresh, a preference, a sign-out and a sign-in, then free
   again. 2.1.0 lost the new refresh token here: compare it with an earlier Rust build instead.
+- `later`: the same with nothing asked of the backend after the disk has room again: the token is saved within 30 s
+  (3.0.0 saved it only with the next request).
 
 Left out of the comparison: the backend's log, the time an access token expires (`expires_at`), positions and times in
 the answers (`progress`, `updatedAt`, `sourceTimestamp`, `endsAt`, `remaining`, `retryAfter` and the like), the
@@ -92,9 +96,12 @@ Known differences from 2.1.0, not in the cases:
 - An answer of the session bus without the owner's process ID is "Cannot identify Spotify desktop.", and what busctl
   prints for a method without an answer is not read; 2.1.0 had an unexpected error or took the command for unconfirmed.
 - An answer of the Web API that is no object where one belongs is "an invalid response"; 2.1.0 had an unexpected error.
-- `library` and `tracks` with a kind that is an array or an object (the panel never sends one) are refused like any
-  unknown kind; 2.1.0 had an unexpected error. In the same way a pin's title or subtitle that is no text counts as
-  missing, and `contextUri` must be a text, null or missing.
+- An action, a kind, a command or a value that the panel never sends (an unknown name, a number where a text belongs, a
+  volume or a number of minutes as text) is an unexpected error and reaches no method; 2.1.0 refused most of them with a
+  text of their own. A pin's title or subtitle that is no text counts as missing.
+- `play` without an address (`uri` missing or null) is an unexpected error; 2.1.0 took it for "resume" on the local
+  player.
+- Only a saved `player_enabled` that is `true` counts as on; 2.1.0 also took `1` or a text.
 - Playing from Liked Songs leaves out a track whose address cannot be played; 2.1.0 refused to play at all.
 - Recent searches are compared in lower case, not with `casefold()`: `straße` and `STRASSE` are two.
 - `Retry-After` must be a plain number of seconds, else a minute is waited; 2.1.0 also took Python's other spellings
@@ -120,7 +127,8 @@ Known differences from 2.1.0, not in the cases:
 - Damaged fields of the account file (the case `damaged`): without a Client ID or a refresh token that is a text the
   account counts as signed out and Spotify is not asked, and nothing is removed from the file; 2.1.0 sent what was there
   (`None`, `5`), a refusal that signs out. An `expires_at` that is no number means a refresh; 2.1.0 had an unexpected
-  error in every request until the next sign-in. A saved `clientId` that is no text is not shown.
+  error in every request until the next sign-in. A saved `clientId` that is no text is not shown, and a Soloist key that
+  is no text counts as missing.
 - A Client ID typed or pasted, and a header of the browser or the phone, keep U+001C to U+001F at their ends, which
   Python takes for spaces; such an ID is refused.
 - The phone page's own requests are all that is read: an object with a whole `offset` and both values in URL-safe base64
@@ -131,7 +139,8 @@ Known differences from 2.1.0, not in the cases:
 - Until a changed gain of another app is confirmed, its restore record also holds the gain before it (`previous`,
   `previousMute`; 2.1.0 skips them when it reads the file), so a failed or interrupted change is still restored. 2.1.0
   took such a stream for another mixer's and left it quiet. After a change that worked the file is the same.
-- `updates_download` with a version that is not a string checks its text (`str(value)`), as the other Rust ports do.
+- `updates_check` and `updates_download` take the update channel as one more argument (`stable` without it), and a version
+  that is not a text is an unexpected error.
 - Spotify's Flatpak app is started in its own process group; 2.1.0 started it in its own session (no terminal either
   way).
 - A process found by the owner check is signalled by its pid after the check; 2.1.0 pinned it with a pidfd first.

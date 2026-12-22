@@ -357,4 +357,44 @@ mod tests {
         assert_eq!(store.get("player_enabled"), json!(false));
         assert_eq!(store.get("audio_other_volume"), json!(100));
     }
+
+    /// The account files of 1.0.0, 1.1 and 2.x to 3.0.0, each with a key of a version still to come.
+    #[test]
+    fn the_settings_of_every_released_version_are_read_and_the_rest_of_the_file_stays() {
+        const FIRST: &str = r#"{"client_id":"0123456789abcdef0123456789abcdef","access_token":"AT","refresh_token":"RT","expires_at":1764583200.123456,"granted_scopes":"user-read-private","catalog_account_id":"me","search_history":["Song","żółw"],"pinned_collections":[{"uri":"spotify:album:0123456789abcdefABCDEF","id":"0123456789abcdefABCDEF","kind":"album","title":"Płyta","subtitle":"A","image":null,"duration":0,"total":null,"explicit":false,"playable":true}],"soloist_key":"key","player_enabled":false,"soloist_paired":true,"audio_restore":[],"audio_other_volume":80,"audio_mode":"separate","audio_balance":30,"future":{"x":[1,null,2.50]}}"#;
+        let with = |more: &str| FIRST.replace(r#","future""#, &format!(r#"{more},"future""#));
+        let flatpak =
+            r#","player_engine":"flatpak","flatpak_device_id":"dev2","flatpak_device_name":"TV""#;
+        let last = format!(r#"{flatpak},"setup_client_id":"fedcba9876543210fedcba9876543210""#);
+        for (file, engine) in [
+            (FIRST.to_owned(), "soloist"),
+            (with(flatpak), "flatpak"),
+            (with(&last), "flatpak"),
+        ] {
+            let dir = crate::testing::Scratch::new();
+            let settings = dir.path().join("settings");
+            std::fs::create_dir(&settings).unwrap();
+            std::fs::write(settings.join("account.json"), &file).unwrap();
+            let store = Store::new(&settings).unwrap();
+            player_off(&store);
+            let player = Player::new(store.clone(), &dir.path().join("player"));
+            let mixer = AudioMixer::new(store.clone(), Box::new(|| None));
+            let service = Service::new(Spotify::new(store), player, Some(mixer), String::new());
+            crate::testing::block_local(async {
+                let state = json!(service.state());
+                assert_eq!(state["connected"], true, "{state}");
+                assert_eq!(state["searchHistory"], json!(["Song", "żółw"]));
+                assert_eq!(state["player"]["engine"], engine);
+                assert_eq!(state["audio"]["otherVolume"], 80, "{state}");
+                assert_eq!(state["audio"]["balance"], 30, "{state}");
+                let pinned = service.library(crate::calls::Section::Pinned, Start::At(0));
+                assert_eq!(json!(pinned.await.unwrap())["items"][0]["title"], "Płyta");
+                service.clear_search_history().unwrap();
+            });
+            let saved = std::fs::read_to_string(settings.join("account.json")).unwrap();
+            let want: Value =
+                serde_json::from_str(&file.replace(r#"["Song","żółw"]"#, "[]")).unwrap();
+            assert_eq!(saved, dk::json::dumps(&want, Some(1)) + "\n");
+        }
+    }
 }

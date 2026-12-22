@@ -530,6 +530,35 @@ def files_case():
     case("damaged", [*steps, {"lifecycle": "unload"}])
 
 
+def settings_case():
+    """Settings changed by hand, each followed by what the panel does: it reads the state and makes one change."""
+    pin = {"uri": f"spotify:album:{ALBUM}", "title": "Płyta", "mine": [1, None]}
+    kept = {"zażółć": {"b": 1, "a": 2.50}, "notes": "mine"}  # keys no version knows
+    volume, mode, key, pinned = (("audio", "other", 30), ("audio", "mode", "balance"),
+                                 ("player", "key", "a-new-soloist-key"), ("pin", "add", {"uri": f"spotify:show:{ALBUM}"}))
+    steps = []
+    for fields, change in (
+        ({}, volume), ({}, mode), ({}, key), ({}, pinned),
+        *(({"audio_other_volume": value}, volume) for value in (40.0, 40.6, "40", True, 150, -1, None, [])),
+        *(({"audio_mode": value, "audio_other_volume": 40}, ("audio", "mode", "separate"))
+          for value in ("balance", "Balance", "", 5, None)),
+        *(({"audio_balance": value, "audio_mode": "balance"}, ("audio", "balance", 60))
+          for value in (30.5, "30", True, 101, None)),
+        *(({"audio_restore": value}, volume) for value in (None, {}, "x", [5, {}], [{"id": 10}])),
+        *(({"player_enabled": value}, volume) for value in (True, 1, 0, "yes", "", None, [])),
+        *(({"player_engine": value}, key) for value in ("soloist", "flatpak", "Flatpak", 5, None)),
+        *(({"soloist_key": value}, pinned) for value in (" a-soloist-key ", "", 5, None)),
+        *(({"soloist_paired": value}, pinned) for value in (True, 1, "x", None)),
+        *(({"flatpak_device_id": value, "player_engine": "flatpak"}, pinned) for value in ("dev2", 5, None)),
+        *(({"pinned_collections": value}, pinned) for value in ([pin], [pin, pin], [pin] * 14, None, "x")),
+    ):
+        text = json.dumps({**kept, **fields, **account()}, ensure_ascii=False, indent="\t")
+        steps += [*start({"account.json": text}), call("get_state"), {"sleep": 1.5}, call("get_state"),
+                  call("library", "pinned"), call(*change), {"exec": ["account"]}, call("get_state")]
+    home("settings", scenario(), graph=pipewire())
+    case("settings", [*steps, {"lifecycle": "unload"}])
+
+
 def tokens_case():
     """The refresh of the access token: every answer of Spotify, no network, reads and a sign-out at the same time."""
     read, shown = call("library", "albums"), {"exec": ["account"]}
@@ -569,6 +598,10 @@ def disk_case():
              call("preferences", "clear_search_history"), shown, call("library", "recent"), {"lifecycle": "unload"}]
     home("disk", scenario(rotate=True), account_file=saved(**account())["account.json"])
     case("disk", steps, small_disk=True)
+    # nothing asks the backend for anything once the disk has room again
+    steps = [{"exec": ["fill-disk"]}, read, shown, {"exec": ["free-disk"]}, {"sleep": 31}, shown, {"lifecycle": "unload"}]
+    home("later", scenario(rotate=True), account_file=saved(**account())["account.json"])
+    case("later", steps, small_disk=True)
 
 
 def main():
@@ -577,8 +610,8 @@ def main():
     soloist_download(BUILD / "soloist")
     flatpak_app(BUILD / "desktop")
     for build in (rpc_case, account_case, errors_case, signin_case, soloist_case, audio_case, flatpak_case,
-                  local_case, app_case, switch_case, suspend_case, broken_case, files_case, tokens_case,
-                  disk_case):
+                  local_case, app_case, switch_case, suspend_case, broken_case, files_case, settings_case,
+                  tokens_case, disk_case):
         build()
     print("cases written to", BUILD)
 
