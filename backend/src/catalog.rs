@@ -2,7 +2,7 @@
 // Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 // Copyright (c) 2026 Rayek
 
-//! The catalog and the library (2.x's `catalog.py`): pages, search, playlists, pins and the sleep timer. Playback
+//! The catalog and the library: pages, search, playlists, pins and the sleep timer. Playback
 //! commands stay in the service.
 
 use std::collections::HashMap;
@@ -17,7 +17,7 @@ use crate::media::{
     KINDS, Kind, List, Maybe, Object, cursor_value, item_id, offset_value, uri_value,
 };
 use crate::service::Service;
-use crate::sp::{code, get, is_sp, mono, now_ms, retry_after, sp, sp_retry, spe, wall};
+use crate::sp::{code, get, mono, now_ms, retry_after, sp, sp_retry, spe, wall};
 
 /// Playlist items: episodes are left out unless asked for.
 const ITEM_TYPES: (&str, &str) = ("additional_types", "track,episode");
@@ -135,6 +135,48 @@ struct PlaylistInfo {
     editable: bool,
 }
 
+/// A pinned collection: in the account file and, as an item, in the panel.
+#[derive(Serialize)]
+struct Pin {
+    uri: String,
+    id: String,
+    kind: String,
+    title: String,
+    subtitle: String,
+    image: Option<String>,
+    duration: u32,
+    total: Option<u32>,
+    explicit: bool,
+    playable: bool,
+}
+
+impl Pin {
+    /// Only bounded display metadata of `value`, a saved pin or the panel's item, never its other properties.
+    fn new(value: &Value) -> Result<Self, Error> {
+        let uri = uri_value(get(value, "uri"), &["album", "playlist", "artist", "show"])?;
+        let mut parts = uri.split(':').skip(1).map(str::to_owned);
+        let (kind, id) = (parts.next(), parts.next());
+        let text = |key: &str, other: &str| -> String {
+            let text = value[key].as_str().filter(|text| !text.is_empty());
+            text.unwrap_or(other).chars().take(300).collect()
+        };
+        let image = value["image"].as_str();
+        let image = image.filter(|i| i.starts_with("https://") && i.chars().count() <= 2048);
+        Ok(Self {
+            id: id.unwrap_or_default(),
+            kind: kind.unwrap_or_default(),
+            title: text("title", "Pinned collection"),
+            subtitle: text("subtitle", ""),
+            image: image.map(str::to_owned),
+            duration: 0,
+            total: None,
+            explicit: false,
+            playable: true,
+            uri,
+        })
+    }
+}
+
 /// The account's ID in the profile the panel shows.
 fn id_of(profile: &Value) -> Option<String> {
     let id = profile["id"].as_str().filter(|id| !id.is_empty());
@@ -167,33 +209,21 @@ impl Service {
         Ok(())
     }
 
-    fn pins(&self) -> Vec<Value> {
-        let values = self.spotify.store.get_or("pinned_collections", json!([]));
-        match values.as_array() {
-            Some(list) => list
-                .iter()
-                .take(12)
-                .filter(|v| v.is_object() && get(v, "uri").is_string())
-                .cloned()
-                .collect(),
-            None => vec![],
-        }
+    fn pins(&self) -> Vec<Pin> {
+        let pins = Maybe::<Vec<Value>>::read(self.spotify.store.get("pinned_collections"));
+        let pins = pins.iter().flatten().take(12);
+        pins.filter_map(|pin| Pin::new(pin).ok()).collect()
+    }
+
+    fn search_history(&self) -> Vec<String> {
+        let history = List::<String>::read(self.spotify.store.get("search_history"));
+        history.each().take(8).cloned().collect()
     }
 
     pub fn feature_snapshot(&self) -> Value {
         self.catalog_identity();
-        let history = self.spotify.store.get_or("search_history", json!([]));
-        let history: Vec<Value> = match history.as_array() {
-            Some(list) => list
-                .iter()
-                .take(8)
-                .filter(|v| v.is_string())
-                .cloned()
-                .collect(),
-            None => vec![],
-        };
-        let pins: Vec<Value> = self.pins().iter().map(|v| v["uri"].clone()).collect();
-        json!({"pins": pins, "sleepTimer": self.timer_status(), "searchHistory": history,
+        let pins: Vec<String> = self.pins().into_iter().map(|pin| pin.uri).collect();
+        json!({"pins": pins, "sleepTimer": self.timer_status(), "searchHistory": self.search_history(),
                "needsReauthorization": self.spotify.needs_reauthorization()})
     }
 
@@ -212,41 +242,22 @@ impl Service {
         if !crate::sp::one_of(action, &["add", "remove"]) || !value.is_object() {
             return Err(spe("Invalid pinned item."));
         }
-        let uri = uri_value(get(value, "uri"), &["album", "playlist", "artist", "show"])?;
+        let pin = Pin::new(value)?;
         let _catalog = self.catalog_lock.lock().await;
-        let mut pins: Vec<Value> = self
-            .pins()
-            .into_iter()
-            .filter(|v| v["uri"] != uri.as_str())
-            .collect();
+        let mut pins = self.pins();
+        pins.retain(|other| other.uri != pin.uri);
         if action == "add" {
             if pins.len() >= 12 {
                 return Err(spe("You can pin up to 12 collections. Unpin one first."));
             }
-            let mut parts = uri.split(':').skip(1);
-            let (kind, id) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-            // Only bounded display metadata is stored, never arbitrary caller properties.
-            let text = |key: &str, other: &str| -> String {
-                let text = get(value, key).as_str().filter(|text| !text.is_empty());
-                text.unwrap_or(other).chars().take(300).collect()
-            };
-            let image = get(value, "image")
-                .as_str()
-                .filter(|i| i.starts_with("https://") && i.chars().count() <= 2048)
-                .map_or(Value::Null, |i| json!(i));
-            pins.push(
-                json!({"uri": uri, "id": id, "kind": kind, "title": text("title", "Pinned collection"),
-                             "subtitle": text("subtitle", ""), "image": image,
-                             "duration": 0, "total": null, "explicit": false, "playable": true}),
-            );
+            pins.push(pin);
         }
         self.spotify
             .store
-            .update(&[("pinned_collections", Value::Array(pins.clone()))])?;
+            .update(&[("pinned_collections", json!(pins))])?;
         self.cache_pop("library:pinned:0");
-        Ok(Value::Array(
-            pins.iter().map(|v| v["uri"].clone()).collect(),
-        ))
+        let uris: Vec<String> = pins.into_iter().map(|pin| pin.uri).collect();
+        Ok(json!(uris))
     }
 
     pub async fn preferences(&self, action: &Value) -> Result<Value, Error> {
@@ -264,7 +275,7 @@ impl Service {
         if kind == "pinned" {
             let start = offset_value(offset)? as usize;
             let pins = self.pins();
-            let page: Vec<Value> = pins.iter().skip(start).take(30).cloned().collect();
+            let page: Vec<&Pin> = pins.iter().skip(start).take(30).collect();
             return Ok(json!({"items": page, "next": null, "total": pins.len()}));
         }
         let paths = [
@@ -434,24 +445,17 @@ impl Service {
             .await?;
         self.check_epoch(epoch)?;
         if offset == 0 {
-            let history = self.feature_snapshot()["searchHistory"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
+            let history = self.search_history();
             let same = query.to_lowercase();
-            let mut updated = vec![json!(query)];
-            updated.extend(
-                history
-                    .iter()
-                    .filter(|v| v.as_str().unwrap_or("").to_lowercase() != same)
-                    .cloned(),
-            );
+            let mut updated = vec![query];
+            let others = history.iter().filter(|q| q.to_lowercase() != same);
+            updated.extend(others.cloned());
             updated.truncate(8);
             if updated != history {
                 // A full disk must not cost the results: the history is saved later.
                 self.spotify
                     .store
-                    .keep(&[("search_history", Value::Array(updated))]);
+                    .keep(&[("search_history", json!(updated))]);
             }
         }
         Ok(result)
@@ -514,7 +518,7 @@ impl Service {
             true => load().await?,
             false => self.cached(&key, load, 30.0).await?,
         };
-        serde_json::from_value(info).map_err(|e| Error::new("ValueError", e.to_string()))
+        serde_json::from_value(info).map_err(|e| Error::other(e.to_string()))
     }
 
     fn remember_playlist_version(&self, id: &str, snapshot: Option<&str>, previous: Option<&str>) {
@@ -637,10 +641,9 @@ impl Service {
                         params.push((ITEM_TYPES.0, ITEM_TYPES.1.into()));
                         match this.playlist_info(&id, false).await {
                             Ok(found) => info = Some(found),
-                            Err(e) if is_sp(&e) && code(&e) == "pending" => return Err(e),
-                            Err(e) if is_sp(&e) && this.denied(&e) => return Ok(hidden),
-                            Err(e) if is_sp(&e) => {}
-                            Err(e) => return Err(e),
+                            Err(e) if !e.is_refusal() || code(&e) == "pending" => return Err(e),
+                            Err(e) if this.denied(&e) => return Ok(hidden),
+                            Err(_) => {}
                         }
                         if let Some(info) = info.as_ref().filter(|info| !info.editable) {
                             let mut hidden = hidden;
@@ -657,7 +660,7 @@ impl Service {
                     };
                     let page = match page {
                         Ok(page) => page.unwrap_or_default(),
-                        Err(e) if kind == "playlist" && is_sp(&e) && this.denied(&e) => return Ok(hidden),
+                        Err(e) if kind == "playlist" && this.denied(&e) => return Ok(hidden),
                         Err(e) => return Err(e),
                     };
                     let mut values = vec![];
@@ -944,7 +947,7 @@ impl Service {
         if let Some(uri) = removed
             && let Err(e) = self.confirm_playlist_removal(&id, &uri, epoch).await
         {
-            if !is_sp(&e) || ["auth", "unconfirmed"].contains(&code(&e)) {
+            if !e.is_refusal() || ["auth", "unconfirmed"].contains(&code(&e)) {
                 return Err(e);
             }
             return Err(sp_retry(
@@ -1034,7 +1037,7 @@ impl Service {
         })
         .await;
         if let Err(e) = result {
-            *self.timer_error.borrow_mut() = Some(match is_sp(&e) {
+            *self.timer_error.borrow_mut() = Some(match e.is_refusal() {
                 true => e.message().to_owned(),
                 false => "The sleep timer could not pause Spotify.".into(),
             });
