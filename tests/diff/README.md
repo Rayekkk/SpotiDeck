@@ -134,7 +134,7 @@ Known differences from 2.1.0, not in the cases:
 - The phone page's own requests are all that is read: an object with a whole `offset` and both values in URL-safe base64
   without padding, as the page sends them. 2.1.0 skipped other characters in them and took padding.
 - A saved pin is read like a new one: one that has no valid address, or is damaged in another field, is left out or
-  shown with that field's default; 2.1.0 passed it on as it was.
+  shown with that field's default, and the next pin saves it that way; 2.1.0 passed it on as it was.
 - A start that cannot save "the player is off" goes on and saves it later; 2.1.0 did not start.
 - Until a changed gain of another app is confirmed, its restore record also holds the gain before it (`previous`,
   `previousMute`; 2.1.0 skips them when it reads the file), so a failed or interrupted change is still restored. 2.1.0
