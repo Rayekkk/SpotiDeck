@@ -1759,10 +1759,11 @@ impl Service {
 
     /// End everything for the unload: background work is cancelled, the sign-in and phone servers close, Soloist
     /// ends and the other apps' volume is restored while it exits; what time is left goes to a refresh of the sign-in
-    /// that waits for its answer. Settings and the account stay.
+    /// that waits for its answer. Settings and the account stay. Before an update or an uninstall it runs twice: the
+    /// second run tries a failed restore again, but does not wait for the refresh once more.
     pub async fn abandon(&self) {
         let end = mono() + UNLOAD_SECONDS;
-        self.closed.set(true);
+        let again = self.closed.replace(true);
         *self.device_selection.borrow_mut() = None;
         self.auto_select_generation
             .set(self.auto_select_generation.get() + 1);
@@ -1785,8 +1786,10 @@ impl Service {
             }
         };
         self.player.abandon(restore).await;
-        let left = (end - mono()).min(REFRESH_SECONDS);
-        self.spotify.finish_refresh(left).await;
+        if !again {
+            let left = (end - mono()).min(REFRESH_SECONDS);
+            self.spotify.finish_refresh(left).await;
+        }
     }
 
     /// A full close while the runtime still runs.
@@ -2244,6 +2247,24 @@ mod tests {
             service.abandon().await;
             let took = mono() - start;
             assert!((3.0..4.0).contains(&took), "{took}");
+            assert_eq!(pipewire.gain(10), 1.0);
+            // an update and an uninstall do it once more
+            service.abandon().await;
+            let took = mono() - start;
+            assert!(took < 4.0, "{took}");
+        });
+    }
+
+    #[test]
+    fn the_uninstall_tries_again_to_restore_the_other_apps() {
+        let dir = crate::testing::Scratch::new();
+        crate::testing::block_local(async {
+            let (service, _, pipewire, _) = refreshing(&dir).await;
+            *pipewire.fail.borrow_mut() = (0..100).collect();
+            service.abandon().await;
+            assert_eq!(pipewire.gain(10), 0.4);
+            pipewire.fail.borrow_mut().clear();
+            service.abandon().await;
             assert_eq!(pipewire.gain(10), 1.0);
         });
     }
