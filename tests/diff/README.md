@@ -73,6 +73,7 @@ Known differences from 2.1.0, not in the cases:
 - `library` and `tracks` with a kind that is an array or an object (the panel never sends one) are refused like any
   unknown kind; 2.1.0 had an unexpected error. In the same way a pin's title or subtitle that is no text counts as
   missing, and `contextUri` must be a text, null or missing.
+- Playing from Liked Songs leaves out a track whose address cannot be played; 2.1.0 refused to play at all.
 - Recent searches are compared in lower case, not with `casefold()`: `straße` and `STRASSE` are two.
 - `Retry-After` must be a plain number of seconds, else a minute is waited; 2.1.0 also took Python's other spellings
   (`1_0`).

@@ -747,6 +747,7 @@ impl Service {
             };
             json!({"context_uri": context, "offset": offset})
         } else if get(value, "source") == "liked" {
+            uri_value(&json!(uri), &["track"])?;
             let position = offset_value(get(value, "position"))?;
             let epoch = self.spotify.epoch();
             let (mut uris, mut index, mut pages): (Vec<String>, i64, u32) = (vec![], position, 0);
@@ -772,9 +773,11 @@ impl Service {
                 }
                 for (_, entry) in page.entries() {
                     let item = entry.object().and_then(Object::item);
-                    if let Some(item) = item.filter(|item| item.playable) {
-                        uris.push(uri_value(&json!(item.uri), &["track"])?);
-                    }
+                    let uri = item
+                        .filter(|item| item.playable)
+                        .map(|item| json!(item.uri));
+                    // an entry with an address that cannot be played costs only itself
+                    uris.extend(uri.and_then(|uri| uri_value(&uri, &["track"]).ok()));
                 }
                 index += page.len();
                 pages += 1;
@@ -1292,6 +1295,25 @@ mod tests {
             assert_eq!(saved(), Value::Null);
             service.spotify.abandon();
             assert_eq!(saved(), json!(["song"]));
+        });
+    }
+
+    #[test]
+    fn liked_songs_play_without_an_entry_that_cannot() {
+        let dir = crate::testing::Scratch::new();
+        let entry = |uri: Value| json!({"track": {"type": "track", "uri": uri, "is_playable": 0}});
+        let odd = [
+            json!("spotify:track:short"),
+            json!("spotify:local:A:B:C:1"),
+            json!(5),
+        ];
+        let mut entries = vec![entry(json!(SONG))];
+        entries.extend(odd.map(entry));
+        let (service, _) = signed_in(&dir, &[(200, json!({"items": entries, "next": null}))]);
+        crate::testing::block_local(async {
+            let chosen = json!({"uri": SONG, "source": "liked", "position": 0});
+            let body = service.play_body(&chosen).await.unwrap();
+            assert_eq!(body, json!({"uris": [SONG]}));
         });
     }
 
