@@ -12,9 +12,11 @@ use serde::de::{DeserializeOwned, Deserializer, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
 
+use crate::calls::Start;
 use crate::router::Engine;
 use crate::sp::{now_ms, spe};
 
+/// The names of `Kind`, in its order.
 pub const KINDS: &[&str] = &["track", "album", "playlist", "artist", "show", "episode"];
 pub const LOCAL_DEVICE: &str = "local:soloist";
 
@@ -75,6 +77,12 @@ pub enum Kind {
     Artist,
     Show,
     Episode,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        KINDS[self as usize]
+    }
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -279,26 +287,25 @@ impl Object {
     }
 }
 
-/// The place in a list the panel asks for.
-pub fn offset_value(value: &Value) -> Result<i64, Error> {
-    match value.as_i64() {
-        Some(n) if (0..=100_000).contains(&n) => Ok(n),
+/// A place in a list that the panel asks for.
+pub fn offset_value(offset: i64) -> Result<i64, Error> {
+    match offset {
+        0..=100_000 => Ok(offset),
         _ => Err(spe("Invalid page number.")),
     }
 }
 
 /// The Spotify ID the panel asks for.
-pub fn item_id(value: &Value) -> Result<String, Error> {
-    match value.as_str() {
-        Some(id) if crate::sp::is_spotify_id(id) => Ok(id.to_owned()),
-        _ => Err(spe("Invalid Spotify item.")),
+pub fn item_id(id: &str) -> Result<String, Error> {
+    match crate::sp::is_spotify_id(id) {
+        true => Ok(id.to_owned()),
+        false => Err(spe("Invalid Spotify item.")),
     }
 }
 
 /// The address of an item of one of `kinds`.
-pub fn uri_value(value: &Value, kinds: &[&str]) -> Result<String, Error> {
-    if let Some(uri) = value.as_str()
-        && let Some(rest) = uri.strip_prefix("spotify:")
+pub fn uri_value(uri: &str, kinds: &[&str]) -> Result<String, Error> {
+    if let Some(rest) = uri.strip_prefix("spotify:")
         && let Some((kind, id)) = rest.split_once(':')
         && kinds.contains(&kind)
         && crate::sp::is_spotify_id(id)
@@ -309,17 +316,14 @@ pub fn uri_value(value: &Value, kinds: &[&str]) -> Result<String, Error> {
 }
 
 /// Where the next page of a list without offsets starts: an artist's ID or a time, None for the first page.
-pub fn cursor_value(value: &Value, artist: bool) -> Result<Option<String>, Error> {
-    if value.as_i64() == Some(0) {
-        return Ok(None);
-    }
-    if artist {
-        return item_id(value).map(Some);
-    }
-    match value.as_str() {
-        Some(s) if crate::sp::full_match(s, 1, 16, |b| b.is_ascii_digit()) => {
-            Ok(Some(s.to_owned()))
+pub fn cursor_value(start: &Start, artist: bool) -> Result<Option<String>, Error> {
+    match start {
+        Start::At(0) => Ok(None),
+        Start::After(id) if artist => item_id(id).map(Some),
+        Start::After(time) if crate::sp::full_match(time, 1, 16, |b| b.is_ascii_digit()) => {
+            Ok(Some(time.clone()))
         }
+        _ if artist => Err(spe("Invalid Spotify item.")),
         _ => Err(spe("Invalid history cursor.")),
     }
 }
@@ -411,15 +415,81 @@ pub struct Playback {
     pub disallows: BTreeMap<String, bool>,
     pub source_timestamp: Option<Number>,
     pub updated_at: i64,
-    /// This handheld's player and its own count of changes; none for a Connect device.
+    /// None for a Connect device that Spotify names.
     #[serde(flatten)]
-    pub local: Option<Local>,
+    pub origin: Option<Origin>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct Local {
-    pub source: Engine,
-    pub revision: i64,
+/// Whose state it is, when it is not the account's own. `revision` is the local player's count of its changes.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(tag = "source", rename_all = "lowercase")]
+pub enum Origin {
+    Soloist {
+        revision: i64,
+    },
+    Flatpak {
+        revision: i64,
+    },
+    /// A device chosen while nothing plays.
+    Selection,
+}
+
+impl Playback {
+    /// Nothing yet, on a device chosen for what plays next.
+    pub fn chosen(device: &Device) -> Self {
+        Self {
+            device: Some(Device {
+                active: false,
+                ..device.clone()
+            }),
+            origin: Some(Origin::Selection),
+            ..PlayerState::default().playback()
+        }
+    }
+
+    /// The local player's own count of changes, None when the music does not play on this handheld.
+    pub fn revision(&self) -> Option<i64> {
+        match self.origin? {
+            Origin::Soloist { revision } | Origin::Flatpak { revision } => Some(revision),
+            Origin::Selection => None,
+        }
+    }
+
+    /// Whether it only shows the device chosen for what plays next.
+    pub fn is_choice(&self) -> bool {
+        self.origin == Some(Origin::Selection)
+    }
+
+    /// Whether Spotify plays on this handheld (Soloist or Flatpak): the only music the balance may change.
+    pub fn plays_here(&self) -> bool {
+        self.revision().is_some()
+    }
+
+    pub fn device_id(&self) -> Option<&str> {
+        self.device.as_ref().map(|device| &*device.id)
+    }
+
+    pub fn uri(&self) -> Option<&str> {
+        self.track.as_ref().map(|track| &*track.uri)
+    }
+
+    /// How far the music is at `now`, at most at its end.
+    pub fn progress_at(&self, now: i64) -> Number {
+        let passed = match self.playing {
+            true => now.saturating_sub(self.updated_at).max(0),
+            false => 0,
+        };
+        let progress = match self.progress.as_i64() {
+            Some(ms) => ms.saturating_add(passed).into(),
+            None => {
+                let ms = self.progress.as_f64().unwrap_or(0.0) + passed as f64;
+                Number::from_f64(ms).unwrap_or(0.into())
+            }
+        };
+        let end = self.track.as_ref().map(|track| &track.duration);
+        let past = |end: &&Number| end.as_f64() != Some(0.0) && end.as_f64() < progress.as_f64();
+        end.filter(past).cloned().unwrap_or(progress)
+    }
 }
 
 impl PlayerState {
@@ -440,7 +510,7 @@ impl PlayerState {
             disallows: disallows.collect(),
             source_timestamp: self.timestamp.clone().0,
             updated_at: now_ms(),
-            local: None,
+            origin: None,
         }
     }
 }
@@ -652,9 +722,13 @@ impl LocalState {
             disallows: disallows.unwrap_or_default(),
             source_timestamp: Some(self.received_at.into()),
             updated_at: now_ms(),
-            local: Some(Local {
-                source: self.source,
-                revision: self.revision,
+            origin: Some(match self.source {
+                Engine::Soloist => Origin::Soloist {
+                    revision: self.revision,
+                },
+                Engine::Flatpak => Origin::Flatpak {
+                    revision: self.revision,
+                },
             }),
         }
     }
@@ -786,18 +860,17 @@ mod tests {
     #[test]
     fn only_whole_values_are_taken_from_the_panel() {
         assert_eq!(
-            offset_value(&json!(true)).unwrap_err().message(),
+            offset_value(-1).unwrap_err().message(),
             "Invalid page number."
         );
-        assert_eq!(offset_value(&json!(30)).unwrap(), 30);
-        assert!(uri_value(&json!("spotify:track:0123456789abcdefABCDEF"), KINDS).is_ok());
-        assert!(uri_value(&json!("spotify:user:0123456789abcdefABCDEF"), KINDS).is_err());
-        assert_eq!(cursor_value(&json!(0), true).unwrap(), None);
-        assert!(cursor_value(&json!(false), false).is_err());
-        assert_eq!(
-            cursor_value(&json!("17"), false).unwrap(),
-            Some("17".into())
-        );
+        assert_eq!(offset_value(30).unwrap(), 30);
+        assert!(uri_value("spotify:track:0123456789abcdefABCDEF", KINDS).is_ok());
+        assert!(uri_value("spotify:user:0123456789abcdefABCDEF", KINDS).is_err());
+        assert_eq!(cursor_value(&Start::At(0), true).unwrap(), None);
+        assert!(cursor_value(&Start::At(1), false).is_err());
+        let after = |text: &str| cursor_value(&Start::After(text.into()), false);
+        assert_eq!(after("17").unwrap(), Some("17".into()));
+        assert!(after("").is_err() && after("x").is_err());
     }
 
     #[test]
@@ -899,7 +972,11 @@ mod tests {
         for key in ["id", "uri", "title", "subtitle"] {
             prop_assert!(item[key].is_string(), "{key} {item}");
         }
-        prop_assert!(crate::sp::one_of(&item["kind"], KINDS));
+        prop_assert!(
+            item["kind"]
+                .as_str()
+                .is_some_and(|kind| KINDS.contains(&kind))
+        );
         prop_assert!(item["duration"].is_number() && item["playable"].is_boolean());
         prop_assert!(item["total"].is_null() || item["total"].is_number());
         let image = &item["image"];
@@ -912,7 +989,7 @@ mod tests {
 
         #[test]
         fn an_odd_field_never_costs_the_item(item in items(), any in any_json()) {
-            let known = crate::sp::one_of(&item["type"], KINDS);
+            let known = item["type"].as_str().is_some_and(|kind| KINDS.contains(&kind));
             let item = shown(item);
             usable(&item)?;
             prop_assert_eq!(!item.is_null(), known);
@@ -967,22 +1044,22 @@ mod tests {
 
         #[test]
         fn only_whole_values_from_the_panel_are_taken(
-            any in any_json(),
+            any in any::<String>(),
             n in -2i64..200_000,
             kind in "track|album|show|user|",
             id in "[a-zA-Z0-9]{21,23}|[a-zA-Z0-9:/?ż]{20,22}",
         ) {
-            for value in [any, json!(n), json!(n.to_string()), json!(id)] {
-                let page = value.as_i64().is_some_and(|n| (0..=100_000).contains(&n));
-                prop_assert_eq!(offset_value(&value).is_ok(), page);
-                if let Ok(Some(cursor)) = cursor_value(&value, false) {
-                    prop_assert!(value == json!(cursor) && cursor.bytes().all(|b| b.is_ascii_digit()));
+            prop_assert_eq!(offset_value(n).is_ok(), (0..=100_000).contains(&n));
+            prop_assert_eq!(cursor_value(&Start::At(n), false).is_ok(), n == 0);
+            for text in [any, n.to_string(), id.clone()] {
+                if let Ok(Some(cursor)) = cursor_value(&Start::After(text.clone()), false) {
+                    prop_assert!(text == cursor && cursor.bytes().all(|b| b.is_ascii_digit()));
                 }
-                prop_assert!(uri_value(&value, KINDS).is_err());
+                prop_assert!(uri_value(&text, KINDS).is_err());
             }
             let whole = id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric());
-            prop_assert_eq!(item_id(&json!(id)).is_ok(), whole);
-            let uri = json!(format!("spotify:{kind}:{id}"));
+            prop_assert_eq!(item_id(&id).is_ok(), whole);
+            let uri = format!("spotify:{kind}:{id}");
             prop_assert_eq!(uri_value(&uri, KINDS).is_ok(), whole && KINDS.contains(&kind.as_str()));
         }
     }

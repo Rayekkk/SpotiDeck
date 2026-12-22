@@ -17,7 +17,7 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use dk::Error;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -94,6 +94,15 @@ enum Reply {
     Json(&'static str, Value),
 }
 
+/// The phone page while it is open. No `Debug`: its address, given only to who opened it, ends with the pad.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Open {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    expires_at: i64,
+}
+
 /// No Debug: the pad opens what the phone sends.
 struct Session {
     host: String,
@@ -126,14 +135,15 @@ impl PhonePaste {
         })
     }
 
-    pub fn status(&self) -> Value {
-        match self.session.borrow().as_ref() {
-            Some(session) => json!({"expiresAt": session.expires_at}),
-            None => Value::Null,
-        }
+    pub fn status(&self) -> Option<Open> {
+        let session = self.session.borrow();
+        session.as_ref().map(|session| Open {
+            url: None,
+            expires_at: session.expires_at,
+        })
     }
 
-    pub async fn start(self: &Rc<Self>) -> Result<Value, Error> {
+    pub async fn start(self: &Rc<Self>) -> Result<Open, Error> {
         self.cancel();
         let refused = || {
             sp(
@@ -174,10 +184,11 @@ impl PhonePaste {
                 paste.cancel();
             }
         }));
-        Ok(
-            json!({"url": format!("http://{address}:{port}{path}#{}", crate::sp::b64url(&pad)),
-                  "expiresAt": expires_at}),
-        )
+        let pad = crate::sp::b64url(&pad);
+        Ok(Open {
+            url: Some(format!("http://{address}:{port}{path}#{pad}")),
+            expires_at,
+        })
     }
 
     /// Answers the connections `listener` takes, at most 16 at once.
@@ -494,21 +505,21 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await; // the cancelled server drops its socket
             let mut open = vec![];
             for started in [a.unwrap(), b.unwrap()] {
-                let url = started["url"].as_str().unwrap().to_owned();
+                let url = started.url.unwrap();
                 let host = url["http://".len()..].split('/').next().unwrap();
                 let tried = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(host));
                 if let Ok(Ok(phone)) = tried.await {
                     let path = url.split_once(host).unwrap().1.split('#').next().unwrap();
                     let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n");
-                    open.push((phone, request, started["expiresAt"].clone()));
+                    open.push((phone, request, started.expires_at));
                 }
             }
             assert_eq!(open.len(), 1);
 
             // the one left answers for five minutes
             let (mut phone, request, expires) = open.remove(0);
-            assert_eq!(paste.status(), json!({"expiresAt": expires}));
-            let left = expires.as_i64().unwrap() - crate::sp::now_ms();
+            assert_eq!(json!(paste.status()), json!({"expiresAt": expires}));
+            let left = expires - crate::sp::now_ms();
             assert!((280_000..=300_000).contains(&left), "{left}");
             let left = paste.session.borrow().as_ref().unwrap().deadline - mono();
             assert!((280.0..=300.0).contains(&left), "{left}");
@@ -807,7 +818,7 @@ mod tests {
     fn an_unload_closes_the_page_and_its_open_connections() {
         crate::testing::block_local(async {
             let (paste, _) = open_page();
-            assert_eq!(paste.status(), json!({"expiresAt": 0}));
+            assert_eq!(json!(paste.status()), json!({"expiresAt": 0}));
             let (mut phone, page) = crate::testing::connection().await;
             let handler = paste.clone();
             let task = tokio::task::spawn_local(async move { handler.handle(page).await });
@@ -818,7 +829,7 @@ mod tests {
             let ended = phone.read_u8();
             let ended = tokio::time::timeout(Duration::from_secs(3), ended).await;
             assert!(ended.expect("closed at once").is_err());
-            assert_eq!(paste.status(), Value::Null);
+            assert!(paste.status().is_none());
             let answer = ask(&paste, "GET /secret HTTP/1.1\r\nHost: here\r\n\r\n").await;
             assert!(answer.starts_with("HTTP/1.1 404"), "{answer}");
         });

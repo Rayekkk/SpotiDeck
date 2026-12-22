@@ -2,8 +2,8 @@
 // Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 // Copyright (c) 2026 Rayek
 
-//! What every part of SpotiDeck shares: `SpotifyError` (a refusal the panel shows, with its `code` and
-//! `retry_after`), Python's clocks, random tokens and the few Python behaviours of JSON values the methods rely on.
+//! What every part of SpotiDeck shares: a refusal the panel shows, with its `code` and `retry_after`, clocks, random
+//! tokens, and the forms of addresses and JSON that Spotify and the saved files use.
 
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -11,59 +11,43 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use dk::Error;
 use serde_json::Value;
 
-pub const SPOTIFY_ERROR: &str = "SpotifyError";
-
-/// `SpotifyError(message, code)`.
+/// A refusal; `code` tells the panel its kind.
 pub fn sp(message: impl Into<String>, code: &str) -> Error {
     sp_retry(message, code, 0)
 }
 
-/// `SpotifyError(message, code, retry_after)`.
+/// A refusal that ends in `retry_after` seconds.
 pub fn sp_retry(message: impl Into<String>, code: &str, retry_after: i64) -> Error {
-    Error::new(SPOTIFY_ERROR, message)
-        .into_refusal()
+    Error::refusal(message)
         .with("code", code)
         .with("retry_after", retry_after)
 }
 
-/// `SpotifyError(message)`: the default code.
+/// A refusal of the most common kind.
 pub fn spe(message: impl Into<String>) -> Error {
     sp(message, "spotify_error")
 }
 
-/// `isinstance(e, SpotifyError)`.
-pub fn is_sp(e: &Error) -> bool {
-    e.name() == SPOTIFY_ERROR
-}
-
-/// `getattr(e, "code", "")`.
+/// The refusal's kind; empty for any other error.
 pub fn code(e: &Error) -> &str {
-    match is_sp(e) {
-        true => e.extra().get("code").and_then(Value::as_str).unwrap_or(""),
-        false => "",
-    }
+    e.extra().get("code").and_then(Value::as_str).unwrap_or("")
 }
 
-/// `getattr(e, "retry_after", 0)`.
 pub fn retry_after(e: &Error) -> i64 {
-    match is_sp(e) {
-        true => e
-            .extra()
-            .get("retry_after")
-            .and_then(Value::as_i64)
-            .unwrap_or(0),
-        false => 0,
-    }
+    e.extra()
+        .get("retry_after")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
 }
 
-/// `time.monotonic()`.
+/// Seconds that only grow, for deadlines.
 pub fn mono() -> f64 {
     static START: OnceLock<Instant> = OnceLock::new();
-    // offset like Python's (seconds since boot, never near 0): `0 < deadline` checks behave the same
+    // never near 0, which stands for "already over"
     1000.0 + START.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
 
-/// `time.time()`.
+/// Seconds since 1970.
 pub fn wall() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -71,12 +55,12 @@ pub fn wall() -> f64 {
         .unwrap_or_default()
 }
 
-/// `int(time.time() * 1000)`.
+/// Milliseconds since 1970.
 pub fn now_ms() -> i64 {
     (wall() * 1000.0) as i64
 }
 
-/// `n` bytes from the system's random source (`os.urandom`).
+/// `n` bytes from the system's random source.
 pub fn random_bytes(n: usize) -> Vec<u8> {
     #[cfg(unix)]
     {
@@ -95,65 +79,21 @@ pub fn random_bytes(n: usize) -> Vec<u8> {
         .collect()
 }
 
-/// `base64.urlsafe_b64encode(data).rstrip(b"=")`.
+/// URL-safe base64 without padding.
 pub fn b64url(data: &[u8]) -> String {
     use base64::Engine;
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data)
 }
 
-/// `base64.b64encode(data)`.
+/// Standard base64.
 pub fn b64std(data: &[u8]) -> String {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.encode(data)
 }
 
-/// `secrets.token_urlsafe(n)`.
+/// `n` random bytes as URL-safe text.
 pub fn token_urlsafe(n: usize) -> String {
     b64url(&random_bytes(n))
-}
-
-/// `data.get(key)` of a dict, `None` (null) when absent.
-pub fn get<'a>(map: &'a Value, key: &str) -> &'a Value {
-    static NULL: Value = Value::Null;
-    map.get(key).unwrap_or(&NULL)
-}
-
-/// `a or b`.
-pub fn or<'a>(a: &'a Value, b: &'a Value) -> &'a Value {
-    if crate::py::truthy(a) { a } else { b }
-}
-
-/// `value in ("a", "b")`: only an equal str matches.
-pub fn one_of(value: &Value, options: &[&str]) -> bool {
-    value.as_str().is_some_and(|s| options.contains(&s))
-}
-
-/// `type(value) is int` (not bool), as an i64 (Python's ints beyond 64 bits are refused here: every bound checked
-/// with this is far smaller).
-pub fn int(value: &Value) -> Option<i64> {
-    match value {
-        Value::Number(n) if !n.is_f64() => n.as_i64(),
-        _ => None,
-    }
-}
-
-/// A number, not a bool, as f64.
-pub fn real(value: &Value) -> Option<f64> {
-    value.as_f64()
-}
-
-/// `int(x)` of a Python int or float (truncated toward zero), for values already checked to be in range.
-pub fn trunc(value: &Value) -> i64 {
-    match value {
-        Value::Number(n) if !n.is_f64() => n.as_i64().unwrap_or(0),
-        Value::Bool(b) => i64::from(*b),
-        other => real(other).map_or(0, |f| f.trunc() as i64),
-    }
-}
-
-/// A float as Python holds it (`1.0` stays a float).
-pub fn num_f(f: f64) -> Value {
-    serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number)
 }
 
 /// The JSON of another program's or server's answer.
@@ -184,7 +124,7 @@ fn whole_characters(body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// `json.dumps(value)`: Python's defaults, `", "`, `": "` and non-ASCII as `\uXXXX`.
+/// JSON with `", "` and `": "`, and `\uXXXX` for what is not ASCII: the form under the saved fingerprints.
 pub fn dumps_ascii(value: &Value) -> String {
     let mut out = String::new();
     for c in dk::json::dumps(value, None).chars() {
@@ -200,15 +140,7 @@ pub fn dumps_ascii(value: &Value) -> String {
     out
 }
 
-/// `bytes.strip()`: ASCII whitespace.
-pub fn strip_bytes(raw: &[u8]) -> &[u8] {
-    let ws = |b: &u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
-    let start = raw.iter().position(|b| !ws(b)).unwrap_or(raw.len());
-    let end = raw.iter().rposition(|b| !ws(b)).map_or(start, |i| i + 1);
-    &raw[start..end]
-}
-
-/// `urllib.parse.quote_plus(text)`: `safe=''`, spaces as `+`.
+/// `text` in a query: spaces as `+`.
 pub fn quote_plus(text: &str) -> String {
     let mut out = String::new();
     for b in text.bytes() {
@@ -223,7 +155,7 @@ pub fn quote_plus(text: &str) -> String {
     out
 }
 
-/// `urllib.parse.urlencode(params)`.
+/// A query of these parameters.
 pub fn urlencode(params: &[(&str, String)]) -> String {
     params
         .iter()
@@ -232,7 +164,7 @@ pub fn urlencode(params: &[(&str, String)]) -> String {
         .join("&")
 }
 
-/// `urllib.parse.unquote(text)` (UTF-8, undecodable bytes replaced).
+/// `%XX` read as UTF-8; what is no UTF-8 becomes U+FFFD, a broken `%` stays.
 pub fn unquote(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -256,7 +188,7 @@ fn hex(b: u8) -> Option<u8> {
     (b as char).to_digit(16).map(|d| d as u8)
 }
 
-/// `urllib.parse.parse_qs(query)`: names in first-seen order, each with its values; blank values left out.
+/// The parameters of a query: names in first-seen order, each with its values; blank values left out.
 pub fn parse_qs(query: &str) -> Vec<(String, Vec<String>)> {
     let mut out: Vec<(String, Vec<String>)> = vec![];
     for pair in query.split('&') {
@@ -279,7 +211,7 @@ pub fn parse_qs(query: &str) -> Vec<(String, Vec<String>)> {
     out
 }
 
-/// `urllib.parse.urlsplit(url)`: (scheme, netloc, path, query, fragment).
+/// The parts of an address: (scheme, netloc, path, query, fragment).
 pub fn urlsplit(url: &str) -> (String, String, String, String, String) {
     let url: String = url
         .trim_start_matches(|c: char| (c as u32) <= 32)
@@ -317,7 +249,7 @@ pub fn urlsplit(url: &str) -> (String, String, String, String, String) {
     (scheme, netloc, path, query, fragment)
 }
 
-/// The date of a day number: `date.isoformat()`.
+/// The date of a day number, `2026-12-31`.
 pub fn iso_date(days: i64) -> String {
     let (y, m, d) = dk::time::civil(days);
     format!("{y:04}-{m:02}-{d:02}")
@@ -328,7 +260,7 @@ pub fn today() -> i64 {
     (wall() / 86400.0).floor() as i64
 }
 
-/// `html.escape(text)` (quotes too).
+/// `text` inside HTML, also in an attribute.
 pub fn html_escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -337,12 +269,12 @@ pub fn html_escape(text: &str) -> String {
         .replace('\'', "&#x27;")
 }
 
-/// `hmac.compare_digest` / `secrets.compare_digest` of two byte strings.
+/// Whether they are equal, in a time that does not tell where they differ.
 pub fn compare_digest(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// `re.fullmatch(r"[chars]{min,max}", text)` for a set of ASCII bytes.
+/// Whether `text` has `min` to `max` bytes, all of them `allowed`.
 pub fn full_match(text: &str, min: usize, max: usize, allowed: impl Fn(u8) -> bool) -> bool {
     (min..=max).contains(&text.len()) && text.bytes().all(allowed)
 }
@@ -366,7 +298,7 @@ pub(crate) mod tests {
     use serde_json::json;
 
     #[test]
-    fn urls_are_built_and_read_like_pythons() {
+    fn addresses_are_built_and_read() {
         let params = vec![
             ("q", "a b/ć".to_owned()),
             ("limit", "10".to_owned()),
@@ -408,10 +340,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn values_behave_like_pythons() {
-        assert_eq!(int(&json!(true)), None);
-        assert_eq!(int(&json!(3)), Some(3));
-        assert_eq!(strip_bytes(b" \n{}\t"), b"{}");
+    fn random_text_and_saved_json_have_their_form() {
         assert_eq!(token_urlsafe(32).len(), 43);
         assert_eq!(
             dumps_ascii(&json!({"n": "ć😀", "a": [1, 2.5]})),

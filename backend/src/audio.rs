@@ -2,7 +2,7 @@
 // Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 // Copyright (c) 2026 Rayek
 
-//! A temporary per-stream gain on the other apps' PipeWire streams (2.x's `audio.py`); their normal volumes and the
+//! A temporary per-stream gain on the other apps' PipeWire streams; their normal volumes and the
 //! device volume stay as they are. Before every change the intent is saved in the account file's `audio_restore`
 //! ledger, so a crash or an unload never leaves the other apps quiet: the next start restores them.
 
@@ -559,6 +559,16 @@ struct Entry {
     record: Record,
 }
 
+/// The mixer as the panel shows it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    pub supported: bool,
+    pub other_volume: i64,
+    pub other_streams: usize,
+    pub error: Option<String>,
+}
+
 pub struct AudioMixer {
     store: Rc<Store>,
     owned_player_pid: Box<dyn Fn() -> Option<u64>>,
@@ -625,9 +635,13 @@ impl AudioMixer {
         records.filter(Record::valid).collect()
     }
 
-    pub fn status(&self) -> Value {
-        json!({"supported": self.supported, "otherVolume": self.volume.get(),
-               "otherStreams": self.other_streams.get(), "error": *self.error.borrow()})
+    pub fn status(&self) -> Status {
+        Status {
+            supported: self.supported,
+            other_volume: self.volume.get(),
+            other_streams: self.other_streams.get(),
+            error: self.error.borrow().clone(),
+        }
     }
 
     fn save(&self, settings: &[(&str, Value)]) -> Result<(), Error> {
@@ -685,7 +699,7 @@ impl AudioMixer {
             .stderr
             .split(|b| *b == b'\n')
             .flat_map(|l| l.split(|b| *b == b'\r'))
-            .filter(|l| !registry_miss(crate::sp::strip_bytes(l)))
+            .filter(|l| !registry_miss(l.trim_ascii()))
             .collect();
         let errors = errors.join(&b'\n').to_ascii_lowercase();
         if done.returncode != 0 || (args[0] == "pw-cli" && errors.windows(5).any(|w| w == b"error"))
@@ -1024,10 +1038,8 @@ impl AudioMixer {
         Ok(())
     }
 
-    pub async fn set_volume(self: &Rc<Self>, volume: &Value) -> Result<(), Error> {
-        let Some(volume) = volume.as_i64().filter(|v| (0..=100).contains(v)) else {
-            return Err(audio("Choose an audio volume between 0 and 100."));
-        };
+    /// `volume` from 0 to 100.
+    pub async fn set_volume(self: &Rc<Self>, volume: i64) -> Result<(), Error> {
         if !self.supported || self.closed.get() {
             return Err(audio(
                 "Other audio volume requires the handheld desktop audio session.",
@@ -1162,7 +1174,7 @@ impl AudioMixer {
         if let Some(graph) = self.graph.borrow_mut().take() {
             graph.close();
         }
-        // The restore runs alone, as 2.x's synchronous one did. The apply in progress (set_volume or the start)
+        // The restore runs alone. The apply in progress (set_volume or the start)
         // makes its remaining PipeWire calls within the same bound; only a call already running keeps its own 4 s
         // timeout, so the unload can take up to about 4 s + ABANDON_SECONDS when it lands in one. A loader that
         // kills earlier leaves the ledger saved for the next start.
@@ -1486,7 +1498,7 @@ pub(crate) mod tests {
             let held = mixer.lock.lock().await;
             let change = tokio::task::spawn_local({
                 let mixer = mixer.clone();
-                async move { mixer.set_volume(&json!(40)).await }
+                async move { mixer.set_volume(40).await }
             });
             tokio::task::yield_now().await;
             mixer.closed.set(true);
@@ -1561,12 +1573,12 @@ pub(crate) mod tests {
         let (mixer, pipewire) = over(store(&dir), streams);
         let gains = || [10, 11, 12].map(|id| pipewire.gain(id));
         crate::testing::block_local(async {
-            mixer.set_volume(&json!(50)).await.unwrap();
+            mixer.set_volume(50).await.unwrap();
             assert_eq!(gains(), [0.5, 0.4, 1.0]);
-            mixer.set_volume(&json!(100)).await.unwrap();
+            mixer.set_volume(100).await.unwrap();
             assert_eq!(gains(), [1.0, 0.8, 1.0]);
             assert_eq!(mixer.store.get("audio_restore"), json!([]));
-            mixer.set_volume(&json!(0)).await.unwrap();
+            mixer.set_volume(0).await.unwrap();
             mixer.abandon().await;
             assert_eq!(gains(), [1.0, 0.8, 1.0]);
         });
@@ -1577,7 +1589,7 @@ pub(crate) mod tests {
         let dir = crate::testing::Scratch::new();
         let (killed, pipewire) = over(store(&dir), two_games());
         crate::testing::block_local(async {
-            killed.set_volume(&json!(0)).await.unwrap();
+            killed.set_volume(0).await.unwrap();
             let next = store(&dir);
             // as the start in Balance mode does
             next.update(&[("audio_other_volume", json!(100))]).unwrap();
@@ -1594,7 +1606,7 @@ pub(crate) mod tests {
         let (mixer, pipewire) = over(store(&dir), two_games());
         pipewire.fail.borrow_mut().push(2);
         crate::testing::block_local(async {
-            mixer.set_volume(&json!(0)).await.unwrap_err();
+            mixer.set_volume(0).await.unwrap_err();
         });
         assert_eq!([pipewire.gain(10), pipewire.gain(11)], [1.0, 0.8]);
         assert_eq!(mixer.volume.get(), 100);
@@ -1606,7 +1618,7 @@ pub(crate) mod tests {
         let dir = crate::testing::Scratch::new();
         let (mixer, pipewire) = over(store(&dir), two_games());
         crate::testing::block_local(async {
-            mixer.set_volume(&json!(0)).await.unwrap();
+            mixer.set_volume(0).await.unwrap();
             pipewire.fail.borrow_mut().push(3);
             mixer.abandon().await;
             assert_eq!([pipewire.gain(10), pipewire.gain(11)], [0.0, 0.8]);
@@ -1623,7 +1635,7 @@ pub(crate) mod tests {
         let (mixer, pipewire) = over(store(&dir), two_games());
         crate::testing::block_local(async {
             dk::fs::fault::fail_after_bytes(0, dk::fs::fault::ENOSPC);
-            let refused = mixer.set_volume(&json!(0)).await;
+            let refused = mixer.set_volume(0).await;
             dk::fs::fault::clear();
             refused.unwrap_err();
         });
@@ -1635,7 +1647,7 @@ pub(crate) mod tests {
         let dir = crate::testing::Scratch::new();
         let (mixer, pipewire) = over(store(&dir), two_games());
         crate::testing::block_local(async {
-            mixer.set_volume(&json!(50)).await.unwrap();
+            mixer.set_volume(50).await.unwrap();
             // another mixer takes one stream over, and a new program gets the id and the serial of the other
             pipewire.objects.borrow_mut()[1]["info"]["params"]["Props"][0]["softVolumes"] =
                 json!([0.7, 0.7]);
@@ -1650,7 +1662,7 @@ pub(crate) mod tests {
     /// Every way the other apps get their volume back.
     async fn give_back(way: usize, mixer: Rc<AudioMixer>, dir: &crate::testing::Scratch) {
         match way {
-            0 => mixer.set_volume(&json!(100)).await.unwrap(),
+            0 => mixer.set_volume(100).await.unwrap(),
             1 => mixer.abandon().await,
             2 => mixer.close().await,
             _ => {
@@ -1677,11 +1689,11 @@ pub(crate) mod tests {
             pipewire.props(12, &[("mute", json!(true)), ("softMute", json!(true))]);
             let before = pipewire.objects.borrow().clone();
             crate::testing::block_local(async {
-                mixer.set_volume(&json!(50)).await.unwrap();
+                mixer.set_volume(50).await.unwrap();
                 pipewire.fail.borrow_mut().extend(*fail);
                 pipewire.fail_late.set(late);
-                mixer.set_volume(&json!(30)).await.unwrap_err();
-                let _ = mixer.set_volume(&json!(20)).await; // fails too in some cases
+                mixer.set_volume(30).await.unwrap_err();
+                let _ = mixer.set_volume(20).await; // fails too in some cases
                 pipewire.fail.borrow_mut().clear();
                 give_back(way, mixer, &dir).await;
             });
@@ -1699,7 +1711,7 @@ pub(crate) mod tests {
                 let dir = crate::testing::Scratch::new();
                 let (mixer, pipewire) = over(store(&dir), two_games());
                 crate::testing::block_local(async {
-                    mixer.set_volume(&json!(50)).await.unwrap();
+                    mixer.set_volume(50).await.unwrap();
                     let full = || dk::fs::fault::fail_after_bytes(0, dk::fs::fault::ENOSPC);
                     if full_at == 2 {
                         full();
@@ -1715,7 +1727,7 @@ pub(crate) mod tests {
                             }
                         }));
                     }
-                    mixer.set_volume(&json!(30)).await.unwrap_err();
+                    mixer.set_volume(30).await.unwrap_err();
                     dk::fs::fault::clear();
                     *pipewire.before.borrow_mut() = None;
                     give_back(way, mixer, &dir).await;
@@ -1745,8 +1757,8 @@ pub(crate) mod tests {
                 }
             }));
             crate::testing::block_local(async {
-                mixer.set_volume(&json!(50)).await.unwrap();
-                mixer.set_volume(&json!(30)).await.unwrap();
+                mixer.set_volume(50).await.unwrap();
+                mixer.set_volume(30).await.unwrap();
                 *pipewire.before.borrow_mut() = None;
                 let (ledger, streams) = left.borrow_mut().take().unwrap();
                 *pipewire.objects.borrow_mut() = streams;
@@ -1770,7 +1782,7 @@ pub(crate) mod tests {
             let (mixer, pipewire) = over(store(&dir), two_games());
             let mut before = pipewire.objects.borrow().clone();
             crate::testing::block_local(async {
-                mixer.set_volume(&json!(50)).await.unwrap();
+                mixer.set_volume(50).await.unwrap();
                 pipewire.props(10, &[("mute", json!(true))]);
                 pipewire.fail.borrow_mut().push(3);
                 pipewire.fail_late.set(late);
@@ -1795,13 +1807,13 @@ pub(crate) mod tests {
                 // before the first change
                 pipewire.props(10, &taken);
                 pipewire.fail.borrow_mut().push(1);
-                mixer.set_volume(&json!(50)).await.unwrap_err();
+                mixer.set_volume(50).await.unwrap_err();
                 assert_eq!([pipewire.gain(10), pipewire.gain(11)], [0.7, 0.8]);
                 // after a failed one, whose way back fails too
-                mixer.set_volume(&json!(50)).await.unwrap();
+                mixer.set_volume(50).await.unwrap();
                 let next = pipewire.writes.get() + 1;
                 pipewire.fail.borrow_mut().extend([next, next + 1]);
-                mixer.set_volume(&json!(30)).await.unwrap_err();
+                mixer.set_volume(30).await.unwrap_err();
                 pipewire.props(10, &taken);
                 give_back(way, mixer, &dir).await;
             });
@@ -1822,7 +1834,7 @@ pub(crate) mod tests {
         let form = "id cookie serial fingerprint kind channels mute last lastMute";
         crate::testing::block_local(async {
             for volume in [50, 30] {
-                mixer.set_volume(&json!(volume)).await.unwrap();
+                mixer.set_volume(volume).await.unwrap();
                 assert_eq!(forms(), [form; 2]);
             }
             pipewire.props(10, &[("mute", json!(true))]);
@@ -1852,15 +1864,15 @@ pub(crate) mod tests {
         let before = pipewire.objects.borrow().clone();
         let lowered = || [10, 11, 12].map(|id| pipewire.gain(id)) == [0.5, 0.4, 0.3];
         crate::testing::block_local(async {
-            mixer.set_volume(&json!(100)).await.unwrap();
+            mixer.set_volume(100).await.unwrap();
             assert_eq!(pipewire.writes.get(), 0); // nothing was lowered
 
-            mixer.set_volume(&json!(50)).await.unwrap();
+            mixer.set_volume(50).await.unwrap();
             assert!(lowered());
-            mixer.set_volume(&json!(100)).await.unwrap();
+            mixer.set_volume(100).await.unwrap();
             assert_eq!(*pipewire.objects.borrow(), before);
 
-            mixer.set_volume(&json!(50)).await.unwrap();
+            mixer.set_volume(50).await.unwrap();
             assert!(lowered());
             let next = supported(store(&dir)); // after a crash
             next.volume.set(100);
@@ -1871,7 +1883,7 @@ pub(crate) mod tests {
                 let mixer = supported(store(&dir));
                 let graph = Rc::new(unfed());
                 *mixer.graph.borrow_mut() = Some(graph.clone());
-                mixer.set_volume(&json!(50)).await.unwrap();
+                mixer.set_volume(50).await.unwrap();
                 assert!(lowered());
                 match unload {
                     true => mixer.abandon().await,
@@ -1896,7 +1908,7 @@ pub(crate) mod tests {
 
             let mut unsupported = supported(store(&dir));
             Rc::get_mut(&mut unsupported).unwrap().supported = false;
-            unsupported.set_volume(&json!(50)).await.unwrap_err();
+            unsupported.set_volume(50).await.unwrap_err();
             assert_eq!((pipewire.dumps.get(), pipewire.writes.get()), (0, 0));
         });
     }
@@ -1918,8 +1930,8 @@ pub(crate) mod tests {
             }
         }));
         crate::testing::block_local(async {
-            mixer.set_volume(&json!(50)).await.unwrap();
-            mixer.set_volume(&json!(30)).await.unwrap();
+            mixer.set_volume(50).await.unwrap();
+            mixer.set_volume(30).await.unwrap();
             let own = json!([0.6, 0.6]);
             pipewire.props(10, &[("channelVolumes", own.clone()), ("softVolumes", own)]);
             tick(&mixer, 30).await;
@@ -1933,7 +1945,7 @@ pub(crate) mod tests {
         let dir = crate::testing::Scratch::new();
         let (mixer, pipewire) = over(store(&dir), two_games());
         crate::testing::block_local(async {
-            mixer.set_volume(&json!(50)).await.unwrap();
+            mixer.set_volume(50).await.unwrap();
             dk::fs::fault::fail_after_bytes(0, dk::fs::fault::ENOSPC);
             mixer.abandon().await;
             dk::fs::fault::clear();
@@ -1947,12 +1959,12 @@ pub(crate) mod tests {
         let dir = crate::testing::Scratch::new();
         let (mixer, pipewire) = over(store(&dir), two_games());
         crate::testing::block_local(async {
-            mixer.set_volume(&json!(50)).await.unwrap();
+            mixer.set_volume(50).await.unwrap();
             let own = json!([0.6, 0.6]);
             pipewire.props(10, &[("channelVolumes", own.clone()), ("softVolumes", own)]);
             tick(&mixer, 50).await;
             assert_eq!(pipewire.gain(10), 0.3);
-            mixer.set_volume(&json!(100)).await.unwrap();
+            mixer.set_volume(100).await.unwrap();
             assert_eq!([pipewire.gain(10), pipewire.gain(11)], [0.6, 0.8]);
         });
     }
@@ -1962,20 +1974,20 @@ pub(crate) mod tests {
         let dir = crate::testing::Scratch::new();
         let (mixer, pipewire) = over(store(&dir), two_games());
         crate::testing::block_local(async {
-            mixer.set_volume(&json!(50)).await.unwrap();
+            mixer.set_volume(50).await.unwrap();
             pipewire.props(10, &[("softVolumes", json!([0.7, 0.7]))]);
             for _ in 0..2 {
                 tick(&mixer, 50).await;
                 assert_eq!([pipewire.gain(10), pipewire.gain(11)], [0.7, 0.4]);
             }
-            mixer.set_volume(&json!(40)).await.unwrap();
+            mixer.set_volume(40).await.unwrap();
             assert_eq!(pipewire.gain(10), 0.4);
 
             // also when the stream's own volume changed with it
             let own = json!([0.6, 0.6]);
             let taken = json!([0.7, 0.7]);
             pipewire.props(10, &[("channelVolumes", own), ("softVolumes", taken)]);
-            mixer.set_volume(&json!(100)).await.unwrap();
+            mixer.set_volume(100).await.unwrap();
             assert_eq!([pipewire.gain(10), pipewire.gain(11)], [0.7, 0.8]);
         });
     }
@@ -1985,7 +1997,7 @@ pub(crate) mod tests {
         let dir = crate::testing::Scratch::new();
         let (mixer, pipewire) = over(store(&dir), two_games());
         crate::testing::block_local(async {
-            mixer.set_volume(&json!(50)).await.unwrap();
+            mixer.set_volume(50).await.unwrap();
             // it has the id, the serial and the volumes of the old one
             pipewire.objects.borrow_mut()[1]["info"]["props"]["application.name"] = json!("New");
             mixer.close().await;
@@ -1993,7 +2005,7 @@ pub(crate) mod tests {
 
             let dir = crate::testing::Scratch::new();
             let (mixer, pipewire) = over(store(&dir), two_games());
-            mixer.set_volume(&json!(50)).await.unwrap();
+            mixer.set_volume(50).await.unwrap();
             pipewire.objects.borrow_mut()[0]["info"]["cookie"] = json!(43); // PipeWire restarted
             let writes = pipewire.writes.get();
             mixer.abandon().await;
@@ -2006,7 +2018,7 @@ pub(crate) mod tests {
         let dir = crate::testing::Scratch::new();
         let (mixer, pipewire) = over(store(&dir), two_games());
         crate::testing::block_local(async {
-            mixer.set_volume(&json!(50)).await.unwrap();
+            mixer.set_volume(50).await.unwrap();
             pipewire.objects.borrow_mut().remove(1);
             tick(&mixer, 50).await;
             assert_eq!(saved(&dir).len(), 1);
@@ -2065,7 +2077,7 @@ pub(crate) mod tests {
         ended.close();
         for graph in [None, Some(ended)] {
             *mixer.graph.borrow_mut() = graph;
-            crate::testing::block_local(mixer.set_volume(&json!(50))).unwrap_err();
+            crate::testing::block_local(mixer.set_volume(50)).unwrap_err();
             assert_eq!(mixer.volume.get(), 100);
             assert!(mixer.error.borrow().is_some());
             assert!(saved(&dir).is_empty());
@@ -2080,7 +2092,7 @@ pub(crate) mod tests {
         let (mixer, pipewire) = over(store(&dir), streams);
         pipewire.fail.borrow_mut().push(2);
         *pipewire.before.borrow_mut() = Some(Box::new(|args| assert_ne!(args[2], "12")));
-        crate::testing::block_local(mixer.set_volume(&json!(0))).unwrap_err();
+        crate::testing::block_local(mixer.set_volume(0)).unwrap_err();
         assert_eq!(pipewire.gain(10), 1.0);
     }
 
@@ -2091,14 +2103,14 @@ pub(crate) mod tests {
         let (mixer, pipewire) = over(store(&dir), streams.collect());
         let gains = |wanted: f64| (10..74).all(|id| pipewire.gain(id) == wanted);
         crate::testing::block_local(async {
-            mixer.set_volume(&json!(50)).await.unwrap();
+            mixer.set_volume(50).await.unwrap();
             assert!(gains(0.5));
             let one_more = stream(74, 164, "Game", 1.0);
             pipewire.objects.borrow_mut().push(one_more);
-            mixer.set_volume(&json!(40)).await.unwrap_err();
+            mixer.set_volume(40).await.unwrap_err();
             assert!(gains(0.5));
             assert_eq!(pipewire.gain(74), 1.0);
-            mixer.set_volume(&json!(100)).await.unwrap();
+            mixer.set_volume(100).await.unwrap();
             assert!(gains(1.0));
         });
     }
@@ -2199,7 +2211,7 @@ pub(crate) mod tests {
         let dir = crate::testing::Scratch::new();
         let (mixer, pipewire) = over(store(&dir), two_games());
         crate::testing::block_local(async {
-            mixer.set_volume(&json!(50)).await.unwrap();
+            mixer.set_volume(50).await.unwrap();
             let two_seconds = |mixer: &AudioMixer, from: f64| {
                 let until = mixer.blocking_until.get().unwrap();
                 assert!((from + 2.0..=mono() + 2.0).contains(&until));
@@ -2276,7 +2288,7 @@ pub(crate) mod tests {
                     graph.feed(&pipewire.graph()).unwrap();
                 }
             });
-            mixer.set_volume(&json!(50)).await.unwrap();
+            mixer.set_volume(50).await.unwrap();
         });
         assert_eq!((pipewire.gain(10), pipewire.dumps.get()), (0.5, 0));
     }
@@ -2293,8 +2305,7 @@ pub(crate) mod tests {
                     pass(0.01).await;
                 }
             });
-            let half = json!(50);
-            let change = tokio::time::timeout(secs(30.0), mixer.set_volume(&half)).await;
+            let change = tokio::time::timeout(secs(30.0), mixer.set_volume(50)).await;
             change.expect("it never stopped waiting").unwrap();
         });
         assert_eq!((pipewire.gain(10), pipewire.dumps.get()), (0.5, 1));
@@ -2385,7 +2396,7 @@ pub(crate) mod tests {
             assert_eq!(pipewire.gain(11), 0.4);
             rests(&pipewire, &looks).await;
 
-            mixer.set_volume(&json!(100)).await.unwrap();
+            mixer.set_volume(100).await.unwrap();
             pass(60.0).await;
             assert!(!watching(&mixer));
             assert!(!graph.alive.get());
@@ -2467,7 +2478,7 @@ pub(crate) mod tests {
         let (killed, pipewire) = over(store(&dir), two_games());
         crate::testing::block_local(async {
             tokio::time::pause();
-            killed.set_volume(&json!(0)).await.unwrap();
+            killed.set_volume(0).await.unwrap();
             let mixer = supported(store(&dir));
             mixer.volume.set(100);
             pipewire.fail.borrow_mut().push(3);

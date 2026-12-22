@@ -2,7 +2,7 @@
 // Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 // Copyright (c) 2026 Rayek
 
-//! The local player the user chose, Soloist or Spotify's Flatpak app (2.x's `player_router.py`): the engine choice
+//! The local player the user chose, Soloist or Spotify's Flatpak app: the engine choice
 //! is kept apart from the account and the mixer.
 
 use std::cell::Cell;
@@ -10,33 +10,24 @@ use std::path::Path;
 use std::rc::Rc;
 
 use dk::Error;
-use serde::Serialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tokio::sync::Mutex;
 
+use crate::calls::Control;
 use crate::flatpak::{FlatpakPlayer, LOCAL as FLATPAK_DEVICE};
-use crate::media::{Item, LOCAL_DEVICE, LocalState};
+use crate::media::{Item, LOCAL_DEVICE, LocalState, Maybe, Playback};
 use crate::player::Soloist;
 use crate::sp::sp;
 use crate::spotify::Spotify;
 use crate::store::Store;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Engine {
     #[default]
     Soloist,
     Flatpak,
-}
-
-impl Engine {
-    fn read(name: &Value) -> Option<Self> {
-        match name.as_str()? {
-            "soloist" => Some(Self::Soloist),
-            "flatpak" => Some(Self::Flatpak),
-            _ => None,
-        }
-    }
 }
 
 /// The chosen player as the panel shows it.
@@ -80,7 +71,7 @@ pub struct Player {
 
 impl Player {
     pub fn new(store: Rc<Store>, directory: &Path) -> Rc<Self> {
-        let kind = Engine::read(&store.get("player_engine")).unwrap_or_default();
+        let kind = Maybe::<Engine>::read(store.get("player_engine")).unwrap_or_default();
         Rc::new(Self {
             soloist: Soloist::new(store.clone(), directory),
             flatpak: FlatpakPlayer::new(store.clone()),
@@ -132,7 +123,7 @@ impl Player {
         *self.flatpak.api.borrow_mut() = Some(spotify);
     }
 
-    pub fn observe_remote(&self, state: &Value) -> Result<(), Error> {
+    pub fn observe_remote(&self, state: Option<&Playback>) -> Result<(), Error> {
         match self.kind.get() {
             Engine::Flatpak => self.flatpak.observe_remote(state),
             Engine::Soloist => Ok(()),
@@ -184,10 +175,10 @@ impl Player {
         self.soloist.recover_login(allowed).await
     }
 
-    pub async fn local_command(&self, command: &str, value: &Value) -> Result<(), Error> {
+    pub async fn local_command(&self, control: &Control) -> Result<(), Error> {
         match self.kind.get() {
-            Engine::Flatpak => self.flatpak.local_command(command, value).await,
-            Engine::Soloist => self.soloist.local_command(command, value).await,
+            Engine::Flatpak => self.flatpak.local_command(control).await,
+            Engine::Soloist => self.soloist.local_command(control).await,
         }
     }
 
@@ -215,7 +206,7 @@ impl Player {
         }
     }
 
-    pub async fn save_key(&self, key: &Value) -> Result<(), Error> {
+    pub async fn save_key(&self, key: &str) -> Result<(), Error> {
         match self.kind.get() {
             Engine::Flatpak => Err(sp(
                 "Spotify Flatpak uses the account signed in to the app, not a Soloist key.",
@@ -239,9 +230,7 @@ impl Player {
         }
     }
 
-    pub async fn set_engine(&self, kind: &Value) -> Result<(), Error> {
-        let kind = Engine::read(kind)
-            .ok_or_else(|| sp("Choose Soloist or Spotify Flatpak.", "invalid"))?;
+    pub async fn set_engine(&self, kind: Engine) -> Result<(), Error> {
         let _transition = self.transition.lock().await;
         if kind == self.kind.get() {
             return Ok(());
@@ -281,10 +270,7 @@ impl Player {
     }
 
     /// The unload, without waiting on anything but Soloist's exit: see `Soloist::abandon`.
-    pub async fn abandon(
-        &self,
-        meanwhile: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>>,
-    ) {
+    pub async fn abandon(&self, meanwhile: impl Future<Output = ()>) {
         self.flatpak.abandon();
         self.soloist.abandon(meanwhile).await;
     }

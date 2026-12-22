@@ -10,12 +10,17 @@ use std::rc::Rc;
 
 use dk::Error;
 use dk::plugin::{error, info, warn};
-use dk::rpc::Ready;
+use dk::rpc::{Ready, ok, with};
 use dk::update::{Config, Updates};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::{Map, Value, json};
 
 use crate::audio::AudioMixer;
+use crate::calls::{
+    Audio, Control, Named, PinChange, PlayerAction, PlaylistChange, Preference, Section, Start,
+};
 use crate::env_path;
+use crate::media::Kind;
 use crate::router::Player;
 use crate::service::Service;
 use crate::sp::sp;
@@ -25,16 +30,16 @@ use crate::store::Store;
 const REPOSITORY: &str = "Rayekkk/SpotiDeck";
 const STARTING: &str = "SpotiDeck is starting. Please reopen the panel.";
 
-/// The plugin between calls (`self` of main.py's Plugin).
+/// The plugin between calls: its start and end, and one method for each call of the panel.
 pub struct Spotideck {
     plugin_dir: PathBuf,
     home: PathBuf,
     settings: PathBuf,
     pub ready: Ready,
-    pub service: RefCell<Option<Rc<Service>>>,
+    service: RefCell<Option<Rc<Service>>>,
     updates: RefCell<Option<Rc<Updates>>>,
     startup_error: RefCell<Option<String>>,
-    pub closing: Cell<bool>,
+    closing: Cell<bool>,
 }
 
 /// A service's full close while the runtime still runs (a failed start).
@@ -42,6 +47,23 @@ async fn close_gracefully(service: &Rc<Service>) {
     service.spotify.close().await;
     let _ = service.player.stop(false).await;
     service.close().await;
+}
+
+/// The answer of a read.
+fn found(name: &str, what: impl Serialize) -> Result<Value, Error> {
+    let what = Map::from_iter([(name.to_owned(), json!(what))]);
+    Ok(with(ok(None), &what))
+}
+
+/// The answer of a change: the new state.
+fn done(service: &Service) -> Result<Value, Error> {
+    Ok(ok(Some(json!(service.state()))))
+}
+
+/// `done` with the fields of `more`.
+fn done_with(service: &Service, more: impl Serialize) -> Result<Value, Error> {
+    let more = json!(more);
+    Ok(with(done(service)?, more.as_object().expect("a struct")))
 }
 
 impl Spotideck {
@@ -121,38 +143,157 @@ impl Spotideck {
         Ok(())
     }
 
-    /// The running service; a change is logged by name and action, never with its values.
-    pub fn service(&self, change: Option<&str>, detail: &Value) -> Result<Rc<Service>, Error> {
+    /// The running service.
+    fn service(&self) -> Result<Rc<Service>, Error> {
         let service = self.service.borrow().clone();
-        let Some(service) = service.filter(|_| !self.closing.get()) else {
-            let text = self
-                .startup_error
-                .borrow()
-                .clone()
-                .unwrap_or_else(|| STARTING.into());
-            return Err(sp(text, "startup"));
-        };
-        if let Some(change) = change {
-            info!(
-                "SpotiDeck request: {change} {}",
-                detail.as_str().unwrap_or("")
-            );
-        }
+        let running = service.filter(|_| !self.closing.get());
+        running.ok_or_else(|| self.not_running())
+    }
+
+    /// The service for a change, which is logged by its name and action, never with its values.
+    fn change(&self, change: &str, action: &str) -> Result<Rc<Service>, Error> {
+        let service = self.service()?;
+        info!("SpotiDeck request: {change} {action}");
         Ok(service)
     }
 
-    pub fn updates(&self) -> Result<Rc<Updates>, Error> {
-        match self.updates.borrow().clone() {
-            Some(updates) => Ok(updates),
-            None => {
-                let text = self
-                    .startup_error
-                    .borrow()
-                    .clone()
-                    .unwrap_or_else(|| STARTING.into());
-                Err(sp(text, "startup"))
-            }
+    fn updates(&self) -> Result<Rc<Updates>, Error> {
+        let updates = self.updates.borrow().clone();
+        updates.ok_or_else(|| self.not_running())
+    }
+
+    fn not_running(&self) -> Error {
+        let failed = self.startup_error.borrow().clone();
+        sp(failed.unwrap_or_else(|| STARTING.into()), "startup")
+    }
+
+    /// For the answer of a refusal: null unless the service runs.
+    pub async fn state(self: Rc<Self>) -> Result<Value, Error> {
+        let service = self.service();
+        Ok(service.map_or(Value::Null, |s| json!(s.state())))
+    }
+
+    pub async fn get_state(self: Rc<Self>, (): ()) -> Result<Value, Error> {
+        Ok(ok(Some(json!(self.service()?.quick_snapshot()))))
+    }
+
+    pub async fn library(self: Rc<Self>, (kind, offset): (Section, Start)) -> Result<Value, Error> {
+        found("page", self.service()?.library(kind, offset).await?)
+    }
+
+    pub async fn search(
+        self: Rc<Self>,
+        (query, kind, offset): (String, Kind, i64),
+    ) -> Result<Value, Error> {
+        found("page", self.service()?.search(&query, kind, offset).await?)
+    }
+
+    pub async fn tracks(
+        self: Rc<Self>,
+        (kind, id, offset): (Kind, String, i64),
+    ) -> Result<Value, Error> {
+        found("page", self.service()?.tracks(kind, &id, offset).await?)
+    }
+
+    pub async fn devices(self: Rc<Self>, (): ()) -> Result<Value, Error> {
+        found("devices", self.service()?.devices().await?)
+    }
+
+    pub async fn queue(self: Rc<Self>, (): ()) -> Result<Value, Error> {
+        found("items", self.service()?.queue().await?)
+    }
+
+    pub async fn library_state(self: Rc<Self>, (uris,): (Vec<String>,)) -> Result<Value, Error> {
+        found("states", self.service()?.library_state(&uris).await?)
+    }
+
+    pub async fn pin(self: Rc<Self>, change: Named<PinChange>) -> Result<Value, Error> {
+        let service = self.change("pin", &change.name)?;
+        service.pin(change.what).await?;
+        done(&service)
+    }
+
+    pub async fn playlist(self: Rc<Self>, change: Named<PlaylistChange>) -> Result<Value, Error> {
+        let service = self.change("playlist", &change.name)?;
+        let changed = service.playlist(&change.what).await?;
+        done_with(&service, changed)
+    }
+
+    pub async fn timer(self: Rc<Self>, (minutes,): (i64,)) -> Result<Value, Error> {
+        let service = self.change("timer", "")?;
+        service.timer(minutes).await?;
+        done(&service)
+    }
+
+    /// The second argument is the panel's, without a use so far.
+    pub async fn preferences(
+        self: Rc<Self>,
+        (action, _): (Preference, Value),
+    ) -> Result<Value, Error> {
+        let service = self.change("preferences", action.name())?;
+        match action {
+            Preference::ClearSearchHistory => service.clear_search_history()?,
         }
+        done(&service)
+    }
+
+    pub async fn command(self: Rc<Self>, command: Named<Control>) -> Result<Value, Error> {
+        let service = self.change("command", &command.name)?;
+        service.command(&command.what).await?;
+        done(&service)
+    }
+
+    pub async fn audio(self: Rc<Self>, action: Named<Audio>) -> Result<Value, Error> {
+        let service = self.change("audio", &action.name)?;
+        service.audio(action.what).await?;
+        done(&service)
+    }
+
+    pub async fn connect(self: Rc<Self>, (client_id,): (String,)) -> Result<Value, Error> {
+        let service = self.change("connect", "")?;
+        let connection = service.connect(&client_id).await?;
+        done_with(&service, json!({ "connection": connection }))
+    }
+
+    pub async fn cancel_connect(self: Rc<Self>, (): ()) -> Result<Value, Error> {
+        let service = self.change("cancel_connect", "")?;
+        service.cancel_connect().await;
+        done(&service)
+    }
+
+    pub async fn paste_start(self: Rc<Self>, (): ()) -> Result<Value, Error> {
+        let service = self.change("paste_start", "")?;
+        let paste = service.paste_start().await?;
+        done_with(&service, json!({ "paste": paste }))
+    }
+
+    pub async fn paste_cancel(self: Rc<Self>, (): ()) -> Result<Value, Error> {
+        let service = self.change("paste_cancel", "")?;
+        service.paste_cancel();
+        done(&service)
+    }
+
+    pub async fn disconnect(self: Rc<Self>, (): ()) -> Result<Value, Error> {
+        let service = self.change("disconnect", "")?;
+        service.disconnect().await?;
+        done(&service)
+    }
+
+    pub async fn player(self: Rc<Self>, action: Named<PlayerAction>) -> Result<Value, Error> {
+        let service = self.change("player", &action.name)?;
+        service.player_action(action.what).await?;
+        done(&service)
+    }
+
+    /// The panel decides when a check is due, so each one counts as a click (cached for 2 s only).
+    pub async fn updates_check(self: Rc<Self>, (): ()) -> Result<Value, Error> {
+        Ok(self.updates()?.check(true).await)
+    }
+
+    pub async fn updates_download(self: Rc<Self>, (version,): (String,)) -> Result<Value, Error> {
+        let updates = self.updates()?;
+        info!("SpotiDeck request: updates_download");
+        Ok(updates.download(&version).await)
     }
 
     pub async fn unload(&self) {
@@ -171,7 +312,7 @@ impl Spotideck {
 fn player_off(store: &Store) {
     // A saved Start choice from an older version is not consent to take over Spotify Connect on the next boot
     // or loader restart.
-    if crate::py::truthy(&store.get("player_enabled")) {
+    if store.get("player_enabled") == true {
         store.keep(&[("player_enabled", json!(false))]);
     }
     // Balance lowers other apps only while Spotify plays here.
@@ -188,6 +329,9 @@ fn uid() -> String {
     #[cfg(not(unix))]
     "unavailable".into()
 }
+
+#[cfg(test)]
+mod trials;
 
 #[cfg(test)]
 mod tests {

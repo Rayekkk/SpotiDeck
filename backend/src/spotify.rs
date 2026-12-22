@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use dk::Error;
 use dk::net::{NetError, Options, Redirects, Response};
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
@@ -255,6 +255,15 @@ struct Account {
     refresh_token: String,
 }
 
+/// The sign-in the handheld's browser opens. No `Debug`: the address holds its one-time state.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Connection {
+    url: String,
+    redirect: &'static str,
+    expires_at: i64,
+}
+
 struct Pending {
     state: String,
     verifier: String,
@@ -356,16 +365,14 @@ impl Spotify {
         self.connected() && !SCOPES.split(' ').all(|s| granted.contains(&s))
     }
 
-    pub async fn begin_auth(self: &Rc<Self>, client_id: &Value) -> Result<Value, Error> {
-        let client_id = match client_id.as_str().map(str::trim) {
-            Some(id) if crate::sp::is_client_id(id) => id.to_owned(),
-            _ => {
-                return Err(sp(
-                    "Enter the Client ID from your Spotify developer app.",
-                    "setup",
-                ));
-            }
-        };
+    pub async fn begin_auth(self: &Rc<Self>, client_id: &str) -> Result<Connection, Error> {
+        let client_id = client_id.trim().to_owned();
+        if !crate::sp::is_client_id(&client_id) {
+            return Err(sp(
+                "Enter the Client ID from your Spotify developer app.",
+                "setup",
+            ));
+        }
         let _auth = self.auth_lock.lock().await;
         self.cancel_auth().await;
         self.epoch.set(self.epoch.get() + 1);
@@ -419,10 +426,14 @@ impl Spotify {
             ("code_challenge_method", "S256".to_owned()),
             ("code_challenge", challenge),
         ];
-        Ok(
-            json!({"url": format!("https://accounts.spotify.com/authorize?{}", urlencode(&params)),
-                  "redirect": REDIRECT, "expiresAt": now_ms() + 300_000}),
-        )
+        Ok(Connection {
+            url: format!(
+                "https://accounts.spotify.com/authorize?{}",
+                urlencode(&params)
+            ),
+            redirect: REDIRECT,
+            expires_at: now_ms() + 300_000,
+        })
     }
 
     fn close_server(&self) {
@@ -943,6 +954,7 @@ pub(crate) mod tests {
                 .borrow_mut()
                 .pop_front()
                 .expect("an answer left");
+            assert_ne!(status, PANIC, "on trial");
             Ok(Answer {
                 status,
                 headers: match status {
@@ -964,6 +976,12 @@ pub(crate) mod tests {
             changes.cloned().collect()
         }
     }
+
+    /// A status for `Fake::answers`: a bug where the answer is awaited.
+    pub const PANIC: u16 = 0;
+
+    /// Held by a test that opens a sign-in, which has only one port.
+    pub static SIGN_IN_PORT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     const ID: &str = "0123456789abcdef0123456789abcdef";
 
@@ -1143,16 +1161,17 @@ pub(crate) mod tests {
         let dir = crate::testing::Scratch::new();
         let store = crate::store::Store::new(&dir.path().join("settings")).unwrap();
         let spotify = Spotify::new(store.clone());
-        let id = json!("0123456789abcdef0123456789abcdef");
+        let id = "0123456789abcdef0123456789abcdef";
+        let _port = SIGN_IN_PORT.lock().unwrap_or_else(|e| e.into_inner());
         crate::testing::block_local(async {
-            let e = spotify.begin_auth(&json!("my-id")).await.unwrap_err();
+            let e = spotify.begin_auth("my-id").await.err().unwrap();
             assert_eq!(crate::sp::code(&e), "setup");
             assert!(!spotify.pending());
 
             let before = spotify.epoch();
-            spotify.begin_auth(&id).await.unwrap();
+            spotify.begin_auth(id).await.unwrap();
             assert_ne!(spotify.epoch(), before); // reads of the account before it do not count
-            spotify.begin_auth(&id).await.unwrap();
+            spotify.begin_auth(id).await.unwrap();
             let left = spotify.pending.borrow().as_ref().unwrap().expires - mono();
             assert!((280.0..=300.0).contains(&left), "{left}");
 
@@ -1161,7 +1180,7 @@ pub(crate) mod tests {
             assert!(!spotify.pending());
             tokio::time::sleep(Duration::from_millis(50)).await;
             let next = Spotify::new(store);
-            next.begin_auth(&id).await.unwrap();
+            next.begin_auth(id).await.unwrap();
             next.close().await;
         });
     }

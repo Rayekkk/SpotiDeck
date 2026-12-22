@@ -2,7 +2,7 @@
 // Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 // Copyright (c) 2026 Rayek
 
-//! A private, bounded WebSocket client for the official Soloist API (2.x's `soloist.py`): one client belongs to one
+//! A private, bounded WebSocket client for the official Soloist API: one client belongs to one
 //! child process, never to a saved or stale endpoint.
 
 use std::cell::{Cell, RefCell};
@@ -17,6 +17,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{Mutex, Notify, oneshot};
 use tokio::task::JoinHandle;
 
+use crate::calls::{Control, Repeat};
 use crate::media::{
     Context, Entity, Item, List, LocalState, Maybe, PlayOptions, Position, Status, Upcoming,
     uri_value,
@@ -31,7 +32,7 @@ const HEALTH_INTERVAL: f64 = 10.0;
 const HEALTH_TIMEOUT: f64 = 5.0;
 const COMMAND_TIMEOUT: f64 = 3.0;
 
-/// An `asyncio.Event`.
+/// A flag that any number of tasks can wait for.
 #[derive(Default)]
 pub struct Event {
     flag: Cell<bool>,
@@ -57,7 +58,7 @@ impl Event {
     }
 }
 
-/// The socket broke, sent something unexpected or timed out (`SocketError`, `OSError`, `TimeoutError`...).
+/// The socket broke, sent something unexpected or timed out.
 #[derive(Debug)]
 pub struct Broken;
 
@@ -874,73 +875,64 @@ impl Drop for Uncertain {
 }
 
 /// The panel's command as Soloist's, checked before anything is sent.
-pub fn commands(command: &str, value: &Value) -> Result<Vec<Command>, Error> {
-    let number = |top: f64| {
-        let n = value.as_f64().filter(|n| (0.0..=top).contains(n));
-        n.map(|n| n as i64)
-    };
-    let one = match (command, value) {
-        ("pause", _) => Some(Command::Pause),
-        ("next", _) => Some(Command::SkipNext),
-        ("previous", _) => Some(Command::SkipPrev),
-        ("play", _) => {
-            let uri = match value {
-                Value::Object(map) => map.get("uri").unwrap_or(&Value::Null),
-                other => other,
-            };
-            if uri.is_null() {
-                return Ok(vec![Command::Play { uri: None }]);
-            }
-            if value
-                .as_object()
-                .is_some_and(|map| map.keys().any(|k| k != "uri"))
-            {
-                return Err(sp(
+pub fn commands(control: &Control) -> Result<Vec<Command>, Error> {
+    let invalid = || sp("Invalid local playback command.", "invalid");
+    let address = |uri: &str, kinds: &[&str]| uri_value(uri, kinds).map_err(|_| invalid());
+    let one = match control {
+        Control::Pause => Command::Pause,
+        Control::Resume => Command::Play { uri: None },
+        Control::Next => Command::SkipNext,
+        Control::Previous => Command::SkipPrev,
+        Control::Play(play) => {
+            let uri = play.alone().ok_or_else(|| {
+                sp(
                     "Context playback requires the Spotify Web API.",
                     "local_unavailable",
-                ));
-            }
-            let uri = uri_value(uri, &["track", "episode", "album", "playlist"]).ok();
-            uri.map(|uri| Command::Play { uri: Some(uri) })
+                )
+            })?;
+            let uri = address(uri, &["track", "episode", "album", "playlist"])?;
+            Command::Play { uri: Some(uri) }
         }
-        ("queue", _) if uri_value(value, &["episode"]).is_ok() => {
+        Control::Queue(uri) if uri_value(uri, &["episode"]).is_ok() => {
             return Err(sp(
                 "Episode queue changes require the Spotify Web API.",
                 "local_unavailable",
             ));
         }
-        ("queue", _) => {
-            let uri = uri_value(value, &["track"]).ok();
-            uri.map(|uri| Command::AddToQueue { uri })
-        }
-        ("seek", _) => number(f64::from(i32::MAX)).map(|position_ms| Command::Seek { position_ms }),
-        ("volume", _) => number(100.0).map(|volume| Command::SetVolume { volume }),
-        ("shuffle", Value::Bool(enabled)) => Some(Command::SetShuffle { enabled: *enabled }),
-        ("repeat", Value::String(mode)) => match mode.as_str() {
-            "track" => {
-                return Ok(vec![
-                    Command::SetRepeatContext { enabled: false },
-                    Command::SetRepeatTrack { enabled: true },
-                ]);
-            }
-            "off" | "context" => {
-                let enabled = mode == "context";
-                return Ok(vec![
-                    Command::SetRepeatTrack { enabled: false },
-                    Command::SetRepeatContext { enabled },
-                ]);
-            }
-            _ => None,
+        Control::Queue(uri) => Command::AddToQueue {
+            uri: address(uri, &["track"])?,
         },
-        _ => None,
+        Control::Seek(position) if (0.0..=f64::from(i32::MAX)).contains(position) => {
+            Command::Seek {
+                position_ms: *position as i64,
+            }
+        }
+        Control::Volume(volume) if (0.0..=100.0).contains(volume) => Command::SetVolume {
+            volume: *volume as i64,
+        },
+        Control::Shuffle(on) => Command::SetShuffle { enabled: *on },
+        Control::Repeat(Repeat::Track) => {
+            return Ok(vec![
+                Command::SetRepeatContext { enabled: false },
+                Command::SetRepeatTrack { enabled: true },
+            ]);
+        }
+        Control::Repeat(mode) => {
+            let enabled = *mode == Repeat::Context;
+            return Ok(vec![
+                Command::SetRepeatTrack { enabled: false },
+                Command::SetRepeatContext { enabled },
+            ]);
+        }
+        _ => return Err(invalid()),
     };
-    let invalid = || sp("Invalid local playback command.", "invalid");
-    one.map(|command| vec![command]).ok_or_else(invalid)
+    Ok(vec![one])
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::calls::tests::control;
     use crate::sp::tests::{any_json, few, generated, odd};
     use proptest::prelude::*;
     use proptest::sample::Index;
@@ -1080,7 +1072,8 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
     #[test]
     fn commands_are_checked_before_sending() {
         let sent = |command: &str, value: Value| {
-            commands(command, &value)
+            control(command, value)
+                .and_then(|control| commands(&control))
                 .map(|commands| json!(commands))
                 .map_err(|e| crate::sp::code(&e).to_owned())
         };
@@ -1094,7 +1087,8 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
             sent("volume", json!(55.9)),
             Ok(json!([{"command": "set_volume", "volume": 55}]))
         );
-        assert_eq!(sent("volume", json!(true)), invalid());
+        let unread = || Err(String::new()); // no command at all
+        assert_eq!(sent("volume", json!(true)), unread());
         assert_eq!(sent("volume", json!(101)), invalid());
         assert_eq!(
             sent("repeat", json!("track")),
@@ -1107,7 +1101,7 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
                       {"command": "set_repeat_context", "enabled": true}]))
         );
         assert_eq!(
-            sent("play", json!({"uri": null})),
+            sent("resume", json!(null)),
             Ok(json!([{"command": "play"}]))
         );
         assert_eq!(
@@ -1115,7 +1109,8 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
             Ok(json!([{"command": "play", "uri": TRACK}]))
         );
         assert_eq!(sent("play", json!({"uri": "x", "position": 1})), cloud());
-        assert_eq!(sent("play", json!("x")), invalid());
+        assert_eq!(sent("play", json!("x")), unread());
+        assert_eq!(sent("play", json!({"uri": "x"})), invalid());
         assert_eq!(
             sent("queue", json!(TRACK)),
             Ok(json!([{"command": "add_to_queue", "uri": TRACK}]))
@@ -1296,7 +1291,8 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
         fn commands_carry_only_values_in_range(value in any_json(), n in -10.0..120.0) {
             for command in ["pause", "play", "queue", "seek", "volume", "shuffle", "repeat", "x"] {
                 for value in [&value, &json!(n)] {
-                    let Ok(commands) = commands(command, value) else { continue };
+                    let Ok(control) = control(command, value.clone()) else { continue };
+                    let Ok(commands) = commands(&control) else { continue };
                     for sent in commands {
                         let fine = match sent {
                             Command::SetVolume { volume } => (0..=100).contains(&volume),

@@ -115,9 +115,7 @@ impl Store {
         if dk::json::dumps(&Value::Object(updated.clone()), None).len() > MAX_BYTES {
             return Err(Error::other("Cannot save account settings."));
         }
-        self.write(&updated)?;
-        *self.data.borrow_mut() = updated;
-        Ok(())
+        self.write(updated)
     }
 
     /// `update` for what has already happened, such as a new refresh token that ended the old one or a started player:
@@ -147,7 +145,7 @@ impl Store {
     pub fn save_kept(&self) {
         if self.unsaved.get() {
             let data = self.data.borrow().clone();
-            let _ = self.write(&data);
+            let _ = self.write(data);
         }
     }
 
@@ -172,8 +170,16 @@ impl Store {
         updated
     }
 
-    fn write(&self, data: &Map<String, Value>) -> Result<(), Error> {
-        dk::fs::write_json(&self.path, &Value::Object(data.clone()), &options())?;
+    fn write(&self, data: Map<String, Value>) -> Result<(), Error> {
+        #[cfg(test)]
+        tests::on_trial(tests::Moment::Before);
+        let data = Value::Object(data);
+        dk::fs::write_json(&self.path, &data, &options())?;
+        if let Value::Object(data) = data {
+            *self.data.borrow_mut() = data;
+        }
+        #[cfg(test)]
+        tests::on_trial(tests::Moment::After);
         self.unsaved.set(false);
         self.end_retry();
         Ok(())
@@ -197,12 +203,31 @@ pub(crate) fn create_private(directory: &Path) -> Result<(), Error> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::sp::tests::{any_json, cut, few};
     use crate::testing::Scratch;
     use proptest::prelude::*;
     use serde_json::json;
+
+    /// A bug while the file is written: before or after it has changed.
+    #[derive(Clone, Copy, PartialEq)]
+    pub enum Moment {
+        Before,
+        After,
+    }
+
+    thread_local! {
+        /// The next write has one.
+        pub static BUG: Cell<Option<Moment>> = const { Cell::new(None) };
+    }
+
+    pub fn on_trial(moment: Moment) {
+        if BUG.get() == Some(moment) {
+            BUG.set(None);
+            panic!("on trial");
+        }
+    }
 
     #[test]
     fn values_are_saved_and_read_back() {

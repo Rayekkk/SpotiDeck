@@ -2,7 +2,7 @@
 // Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 // Copyright (c) 2026 Rayek
 
-//! The local Soloist player (2.x's `player.py`): download and install, its key given on stdin, the child that dies
+//! The local Soloist player: download and install, its key given on stdin, the child that dies
 //! with the plugin, recovery after a crash, and its WebSocket client.
 
 use std::cell::{Cell, RefCell};
@@ -17,6 +17,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
+use crate::calls::Control;
 use crate::media::{Item, LocalState};
 use crate::router::{Build, Engine, Status};
 use crate::soloist::{Command, Event, SoloistClient, commands};
@@ -415,8 +416,8 @@ impl Soloist {
                     .is_some_and(|m| !m.is_finished()))
     }
 
-    pub async fn local_command(&self, command: &str, value: &Value) -> Result<(), Error> {
-        let commands = commands(command, value)?;
+    pub async fn local_command(&self, control: &Control) -> Result<(), Error> {
+        let commands = commands(control)?;
         let _control = self.local_control_lock.lock().await;
         let local = self.local.borrow().clone();
         let Some(local) = local.filter(|_| self.local_active()) else {
@@ -495,7 +496,7 @@ impl Soloist {
     }
 
     /// Retry a stuck, previously paired start only after the caller proved the network works. A failed restart is
-    /// returned, as 2.x raised it.
+    /// returned.
     pub async fn recover_login(
         self: &Rc<Self>,
         allowed: Rc<dyn Fn() -> bool>,
@@ -503,7 +504,7 @@ impl Soloist {
         let this = self.clone();
         let cancelled = Rc::new(Cell::new(false));
         let flag = cancelled.clone();
-        // In a task of its own, like 2.x's shield: a caller that goes away still leaves no orphan behind.
+        // In a task of its own: a caller that goes away still leaves no orphan behind.
         let transition = tokio::task::spawn_local(async move {
             let lock = this.lock.clone();
             let _lock = lock.lock().await;
@@ -632,18 +633,16 @@ impl Soloist {
             .map_err(|e| download_error(&e))
     }
 
-    pub async fn save_key(&self, key: &Value) -> Result<(), Error> {
-        let valid = key.as_str().is_some_and(|k| {
-            (8..=4096).contains(&k.chars().count()) && !k.chars().any(crate::py::is_space)
-        });
-        if !valid {
+    pub async fn save_key(&self, key: &str) -> Result<(), Error> {
+        let odd = |c: char| c.is_whitespace() || c.is_control();
+        if !(8..=4096).contains(&key.chars().count()) || key.chars().any(odd) {
             return Err(sp("Paste a valid personal Spotify Soloist key.", "player"));
         }
         let _lock = self.lock.lock().await;
         if self.running() || self.recovery_pending() {
             return Err(sp("Stop the player before changing its key.", "player"));
         }
-        self.store.update(&[("soloist_key", key.clone())])
+        self.store.update(&[("soloist_key", json!(key))])
     }
 
     pub async fn start(self: &Rc<Self>, persist: bool) -> Result<(), Error> {
@@ -1050,10 +1049,7 @@ impl Soloist {
 
     /// End Soloist for the unload: SIGTERM now, `meanwhile` (the mixer's restore) while it exits, then SIGKILL if it
     /// still runs STOP_SECONDS after the signal. A download in progress is cancelled.
-    pub async fn abandon(
-        &self,
-        meanwhile: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>>,
-    ) {
+    pub async fn abandon(&self, meanwhile: impl Future<Output = ()>) {
         self.abandoned.cancel();
         self.wanted.set(false);
         self.generation.set(self.generation.get() + 1);
@@ -1077,9 +1073,7 @@ impl Soloist {
         if let Some(process) = &process {
             process.signal(false);
         }
-        if let Some(meanwhile) = meanwhile {
-            meanwhile.await;
-        }
+        meanwhile.await;
         if let Some(process) = process
             && process.wait(deadline - mono()).await.is_none()
         {
@@ -1202,7 +1196,7 @@ pub(crate) mod tests {
         let store = Store::new(&dir.path().join("settings")).unwrap();
         let player = Soloist::new(store, &dir.path().join("player"));
         crate::testing::block_local(async {
-            player.abandon(None).await;
+            player.abandon(async {}).await;
             let error = player.launch(player.generation.get()).await.unwrap_err();
             assert_eq!(error.message(), "The local player was closed.");
             assert!(player.process.borrow().is_none());
@@ -1529,7 +1523,7 @@ pub(crate) mod tests {
         player.abandoned.cancel(); // no download reaches the network
         block_local(async {
             let check = async |what: &str, free: bool| {
-                let key = json!(format!("the key {what}").replace(' ', "-"));
+                let key = format!("the key {what}").replace(' ', "-");
                 let saved = player.save_key(&key).await;
                 let installed = player.install().await.unwrap_err();
                 let refused = "Stop the local player before updating it.";
@@ -1574,11 +1568,13 @@ pub(crate) mod tests {
                 (json!("x".repeat(4097)), false),
                 (json!("1234 5678"), false),
                 (json!("12345678\n"), false),
-                (json!(12345678), false),
-                (Value::Null, false),
             ] {
                 player.store.update(&[("soloist_key", json!(""))]).unwrap();
-                assert_eq!(player.save_key(&key).await.is_ok(), good, "{key}");
+                assert_eq!(
+                    player.save_key(key.as_str().unwrap()).await.is_ok(),
+                    good,
+                    "{key}"
+                );
                 assert_eq!(player.store.get("soloist_key") == key, good, "{key}");
             }
         });
@@ -1600,7 +1596,7 @@ pub(crate) mod tests {
                 ),
             ] {
                 Rc::get_mut(&mut player).unwrap().supported = supported;
-                player.abandon(None).await; // the unload: the download ends before it connects
+                player.abandon(async {}).await; // the unload: the download ends before it connects
                 let error = player.install().await.unwrap_err();
                 assert_eq!(error.message(), message);
                 let old = std::fs::read_to_string(folder.join("soloist")).unwrap();
@@ -2371,7 +2367,7 @@ mod program_tests {
             fake.start().await;
             fake.args().await;
             let process = fake.process();
-            soon(fake.player.abandon(None)).await;
+            soon(fake.player.abandon(async {})).await;
             assert_eq!(soon(process.wait(30.0)).await, Some(0));
             assert!(fake.has("closed"), "killed before it could close");
         });
@@ -2387,7 +2383,7 @@ mod program_tests {
                 tokio::time::pause(); // any more waiting moves the clock at once
                 at.set(Some(tokio::time::Instant::now()));
             });
-            soon(fake.player.abandon(Some(mixer))).await;
+            soon(fake.player.abandon(mixer)).await;
             let waited = restored.get().unwrap().elapsed();
             tokio::time::resume();
             assert!(waited < Duration::from_millis(500), "{waited:?}");

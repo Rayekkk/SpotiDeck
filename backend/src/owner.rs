@@ -2,7 +2,7 @@
 // Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 // Copyright (c) 2026 Rayek
 
-//! Retire only a verified orphan of this plugin's private Soloist session (2.x's `process_owner.py`): a killed
+//! Retire only a verified orphan of this plugin's private Soloist session: a killed
 //! loader can leave Soloist holding the session's lock.
 
 use std::path::Path;
@@ -102,7 +102,7 @@ pub async fn retire_orphan(
                 "player",
             ));
         }
-        // shortcut: signals by pid after the check (2.x pinned it with a pidfd first); a pid reused within these
+        // shortcut: signals by pid after the check (not pinned with a pidfd); a pid reused within these
         // milliseconds would be signalled, which needs a pidfd from dk::sys to close.
         for (signal, seconds) in [(Signal::SIGTERM, 3.0), (Signal::SIGKILL, 2.0)] {
             match kill(Pid::from_raw(pid), signal) {
