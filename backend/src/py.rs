@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Rayek
 
 //! What SpotiDeck's Python original got from Python itself and no other plugin needs: `str()` of JSON values, `==`,
-//! truth, spaces and `math.isclose`.
+//! truth and spaces.
 
 use serde_json::Value;
 
@@ -58,14 +58,6 @@ pub fn strip(text: &str) -> &str {
     text.trim_matches(is_space)
 }
 
-/// `text[:n]` (by characters).
-pub fn head(text: &str, n: usize) -> &str {
-    match text.char_indices().nth(n) {
-        Some((i, _)) => &text[..i],
-        None => text,
-    }
-}
-
 /// `a == b` as Python compares values read from JSON: `True == 1 == 1.0`, dicts in any order, two ints exactly.
 pub fn eq(a: &Value, b: &Value) -> bool {
     let numeric = |v: &Value| match v {
@@ -93,18 +85,6 @@ pub fn eq(a: &Value, b: &Value) -> bool {
         }
         _ => a == b,
     }
-}
-
-/// `math.isclose(a, b, rel_tol=rel, abs_tol=abs)`.
-pub fn isclose(a: f64, b: f64, rel: f64, abs: f64) -> bool {
-    if a == b {
-        return true;
-    }
-    if a.is_infinite() || b.is_infinite() {
-        return false;
-    }
-    let diff = (b - a).abs();
-    diff <= (rel * b).abs() || diff <= (rel * a).abs() || diff <= abs
 }
 
 #[cfg(test)]

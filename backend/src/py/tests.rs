@@ -36,18 +36,6 @@ fn equality_as_python() {
     assert!(!eq(&a, &b));
 }
 
-#[test]
-fn isclose_as_python() {
-    assert!(isclose(1.0, 1.00001, 0.0001, 0.00001) && !isclose(1.0, 1.1, 0.0001, 0.00001));
-    assert!(isclose(0.0, 0.000001, 0.0001, 0.00001) && !isclose(f64::INFINITY, 1.0, 0.1, 0.1));
-    // python3.14: math.isclose(a, b, rel_tol=..., abs_tol=...)
-    assert!(isclose(1.0, 1.0001, 1e-4, 0.0));
-    assert!(!isclose(0.0, 1e-10, 1e-9, 0.0));
-    assert!(!isclose(1e308, -1e308, 1.0, 0.0));
-    assert!(isclose(100.0, 101.0, 0.0, 1.0));
-    assert!(isclose(f64::INFINITY, f64::INFINITY, 0.0, 0.0));
-}
-
 proptest! {
     #[test]
     fn values_never_panic_and_equal_themselves(value in crate::sp::tests::any_json()) {
@@ -55,8 +43,4 @@ proptest! {
         prop_assert!(eq(&value, &value));
     }
 
-    #[test]
-    fn isclose_is_symmetric(a in any::<f64>(), b in any::<f64>(), rel in 0.0f64..1.0, abs in 0.0f64..1.0) {
-        prop_assert_eq!(isclose(a, b, rel, abs), isclose(b, a, rel, abs));
-    }
 }

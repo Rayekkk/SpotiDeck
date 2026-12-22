@@ -20,7 +20,7 @@ pub const LOCAL_DEVICE: &str = "local:soloist";
 
 /// A field that Spotify may leave out, send as null or, one day, in another shape: None then, so that it never costs
 /// the rest of the answer.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Maybe<T>(pub Option<T>);
 
 /// A list whose odd entries are None: they keep their place, which counts as a position in the list.

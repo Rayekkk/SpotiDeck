@@ -12,12 +12,14 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use dk::Error;
-use serde_json::{Map, Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Number, Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
 
-use crate::sp::{get, mono, num_f, sp};
+use crate::media::{List, Maybe};
+use crate::sp::{mono, sp};
 use crate::store::Store;
 
 const MAX_RECORDS: usize = 64;
@@ -43,113 +45,196 @@ fn audio(message: &str) -> Error {
     sp(message, "audio")
 }
 
-/// `_integer(value, maximum)`: an int, or the str of one, from 0 to `maximum`.
-pub fn integer(value: &Value, maximum: u64) -> Option<u64> {
-    let n = match value {
-        Value::Number(n) if !n.is_f64() => n.as_u64()?,
-        Value::String(s) => {
-            // int(s) accepts what its str() gives back only: plain digits, without a sign or leading zeros
-            if s.is_empty()
-                || !s.bytes().all(|b| b.is_ascii_digit())
-                || (s.len() > 1 && s.starts_with('0'))
-            {
-                return None;
-            }
-            s.parse().ok()?
-        }
-        _ => return None,
-    };
-    (n <= maximum).then_some(n)
+/// A property of an object: pw-dump writes a text that looks like a number or a bool as one.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(untagged)]
+enum Property {
+    Bool(bool),
+    Number(Number),
+    Text(String),
 }
 
-/// `_volumes(value)`: 1 to 32 finite numbers from 0 to 10, as floats.
-pub fn volumes(value: &Value) -> Option<Vec<f64>> {
-    let list = value.as_array()?;
-    if !(1..=32).contains(&list.len()) {
+impl Maybe<Property> {
+    /// Its text as 2.x read it, which the saved fingerprints hold: "" also for false and 0.
+    fn text(&self) -> String {
+        match self.as_ref() {
+            Some(Property::Text(text)) => text.clone(),
+            Some(Property::Number(n)) if n.as_f64() != Some(0.0) => n.to_string(),
+            Some(Property::Bool(true)) => "True".into(),
+            _ => String::new(),
+        }
+    }
+
+    /// A whole number, or the text of one, from 0 to `maximum`.
+    fn integer(&self, maximum: u64) -> Option<u64> {
+        let n = match self.as_ref()? {
+            Property::Number(n) => n.as_u64()?,
+            // plain digits, without a sign or leading zeros
+            Property::Text(text) => text.parse().ok().filter(|n: &u64| n.to_string() == *text)?,
+            Property::Bool(_) => return None,
+        };
+        (n <= maximum).then_some(n)
+    }
+}
+
+/// An object of PipeWire's graph, with what is read of it here.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Object {
+    id: Maybe<Property>,
+    #[serde(rename = "type")]
+    kind: Maybe<String>,
+    info: Maybe<Info>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+struct Info {
+    /// Of the core: another one after PipeWire restarted.
+    cookie: Maybe<Property>,
+    state: Maybe<String>,
+    props: Maybe<Props>,
+    params: Maybe<Params>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+struct Props {
+    #[serde(rename = "media.class")]
+    media_class: Maybe<String>,
+    #[serde(rename = "media.role")]
+    media_role: Maybe<Property>,
+    #[serde(rename = "node.name")]
+    node_name: Maybe<Property>,
+    #[serde(rename = "node.link-group")]
+    link_group: Maybe<Property>,
+    #[serde(rename = "alsa.loopback")]
+    loopback: Maybe<Property>,
+    #[serde(rename = "object.serial")]
+    serial: Maybe<Property>,
+    #[serde(rename = "client.id")]
+    client_id: Maybe<Property>,
+    #[serde(rename = "application.id")]
+    app_id: Maybe<Property>,
+    #[serde(rename = "application.name")]
+    app_name: Maybe<Property>,
+    #[serde(rename = "application.process.binary")]
+    binary: Maybe<Property>,
+    #[serde(rename = "application.process.id")]
+    process_id: Maybe<Property>,
+    #[serde(rename = "pipewire.sec.pid")]
+    client_pid: Maybe<Property>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+struct Params {
+    #[serde(rename = "Props")]
+    props: List<Gains>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Gains {
+    channel_volumes: Maybe<Vec<f64>>,
+    soft_volumes: Maybe<Vec<f64>>,
+    channel_map: Maybe<Vec<String>>,
+    mute: Maybe<bool>,
+    soft_mute: Maybe<bool>,
+}
+
+impl Object {
+    fn id(&self) -> Option<u64> {
+        self.id.integer(U32)
+    }
+
+    fn is(&self, interface: &str) -> bool {
+        let kind = self.kind.as_deref();
+        kind.and_then(|k| k.strip_prefix("PipeWire:Interface:")) == Some(interface)
+    }
+
+    fn props(&self) -> Option<&Props> {
+        self.info.as_ref()?.props.as_ref()
+    }
+
+    /// The properties of an app's output stream.
+    fn output(&self) -> Option<&Props> {
+        let props = self.props().filter(|_| self.is("Node"))?;
+        (props.media_class.as_deref() == Some("Stream/Output/Audio")).then_some(props)
+    }
+}
+
+impl Props {
+    /// The properties of the client a stream belongs to.
+    fn client<'a>(&self, objects: &'a [Object]) -> Option<&'a Props> {
+        let id = self.client_id.integer(U32)?;
+        let clients = objects.iter().rev().filter(|o| o.is("Client"));
+        clients
+            .filter(|c| c.id() == Some(id))
+            .find_map(Object::props)
+    }
+
+    /// The program's file name in lower case.
+    fn program(&self) -> String {
+        let binary = self.binary.text().replace('\\', "/");
+        binary.rsplit('/').next().unwrap_or("").to_lowercase()
+    }
+}
+
+/// The objects of one answer of pw-dump or one update of its monitor, None when it is no list.
+pub fn objects(data: Value) -> Option<Vec<Object>> {
+    let Value::Array(list) = data else {
         return None;
-    }
-    list.iter()
-        .map(|v| match v {
-            Value::Number(n) => n
-                .as_f64()
-                .filter(|f| f.is_finite() && (0.0..=10.0).contains(f)),
-            _ => None,
-        })
-        .collect()
+    };
+    let list = list.into_iter().filter(Value::is_object);
+    Some(list.filter_map(|object| Maybe::read(object).0).collect())
 }
 
-/// `_same(left, right)`.
+/// Whether Spotify's desktop app has a running output stream. Soloist calls its stream Spotify too: only the desktop
+/// binary or app ID counts.
+pub fn desktop_audio(objects: &[Object]) -> bool {
+    let desktop = |props: &Props| {
+        props.program() == "spotify"
+            || props
+                .app_id
+                .text()
+                .eq_ignore_ascii_case(crate::flatpak::APP)
+    };
+    objects.iter().any(|object| {
+        let running =
+            object.info.as_ref().and_then(|info| info.state.as_deref()) == Some("running");
+        object
+            .output()
+            .filter(|_| running)
+            .is_some_and(|props| desktop(props) || props.client(objects).is_some_and(desktop))
+    })
+}
+
+/// Gains that make sense: 1 to 32 numbers from 0 to 10.
+fn valid(gains: &[f64]) -> bool {
+    (1..=32).contains(&gains.len()) && gains.iter().all(|g| (0.0..=10.0).contains(g))
+}
+
 pub fn same(left: &[f64], right: &[f64]) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .all(|(a, b)| crate::py::isclose(*a, *b, 0.0001, 0.00001))
+    let close =
+        |(a, b): (&f64, &f64)| (a - b).abs() <= (0.0001 * a.abs().max(b.abs())).max(0.00001);
+    left.len() == right.len() && left.iter().zip(right).all(close)
 }
 
-fn floats(values: &[f64]) -> Value {
-    Value::Array(values.iter().map(|v| num_f(*v)).collect())
-}
-
-fn text_of(source: &Map<String, Value>, key: &str) -> String {
-    let value = source.get(key).unwrap_or(&Value::Null);
-    match crate::py::truthy(value) {
-        true => crate::py::str_of(value),
-        false => String::new(),
-    }
-}
-
-/// `_spotify(props, client, owned_pid)`: a stream of Spotify itself (any player), never balanced.
-fn is_spotify(
-    props: &Map<String, Value>,
-    client: &Map<String, Value>,
-    owned_pid: Option<u64>,
-) -> bool {
-    for source in [props, client] {
-        if let Some(pid) = owned_pid.filter(|p| *p != 0)
-            && ["pipewire.sec.pid", "application.process.id"]
-                .iter()
-                .any(|k| integer(source.get(*k).unwrap_or(&Value::Null), u64::MAX) == Some(pid))
-        {
-            return true;
-        }
-        let binary = text_of(source, "application.process.binary").replace('\\', "/");
-        let binary = binary.rsplit('/').next().unwrap_or("").to_lowercase();
-        let app_id = text_of(source, "application.id").to_lowercase();
-        let name = crate::py::strip(&text_of(source, "application.name")).to_lowercase();
-        let node = crate::py::strip(&text_of(source, "node.name")).to_lowercase();
-        if ["soloist", "spotify", "spotify.exe"].contains(&binary.as_str())
+/// A stream of Spotify itself (any player), never balanced.
+fn is_spotify(props: &Props, client: &Props, owned_pid: Option<u64>) -> bool {
+    [props, client].into_iter().any(|source| {
+        let pids = [&source.client_pid, &source.process_id];
+        let owned = owned_pid.filter(|pid| *pid != 0);
+        let app_id = source.app_id.text().to_lowercase();
+        let names = [&source.app_name, &source.node_name];
+        let mut names = names.map(|name| name.text().trim().to_lowercase()).into_iter();
+        owned.is_some() && pids.iter().any(|pid| pid.integer(u64::MAX) == owned)
+            || ["soloist", "spotify", "spotify.exe"].contains(&source.program().as_str())
             || ["com.spotify.client", "com.spotify"].contains(&app_id.as_str())
-        {
-            return true;
-        }
-        // The previous player name stays excluded while an existing session moves to SpotiDeck.
-        let names = ["spotify", "spotideck", "spotify for decky"];
-        if names.contains(&name.as_str()) || names.contains(&node.as_str()) {
-            return true;
-        }
-    }
-    false
-}
-
-/// `json.dumps(value, sort_keys=True)`.
-fn dumps_sorted(value: &Value) -> String {
-    fn sorted(value: &Value) -> Value {
-        match value {
-            Value::Object(map) => {
-                let mut keys: Vec<&String> = map.keys().collect();
-                keys.sort();
-                Value::Object(
-                    keys.into_iter()
-                        .map(|k| (k.clone(), sorted(&map[k])))
-                        .collect(),
-                )
-            }
-            Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
-            other => other.clone(),
-        }
-    }
-    crate::sp::dumps_ascii(&sorted(value))
+            // The previous player name stays excluded while an existing session moves to SpotiDeck.
+            || names.any(|name| ["spotify", "spotideck", "spotify for decky"].contains(&name.as_str()))
+    })
 }
 
 /// A stream the balance may change.
@@ -178,133 +263,78 @@ fn find(nodes: &Nodes, key: (u64, u64)) -> Option<&Node> {
     nodes.iter().find(|(k, _)| *k == key).map(|(_, n)| n)
 }
 
-/// `parse_snapshot(objects, owned_pid)`: only explicit output streams with a verifiable identity and volume.
-pub fn parse_snapshot(objects: &Value, owned_pid: Option<u64>) -> Result<(u64, Nodes), Error> {
-    let Some(objects) = objects.as_array().filter(|o| o.len() <= 8192) else {
+/// The session and its app streams: only explicit output streams with a verifiable identity and volume.
+pub fn parse_snapshot(objects: &[Object], owned_pid: Option<u64>) -> Result<(u64, Nodes), Error> {
+    if objects.len() > 8192 {
         return Err(audio("PipeWire returned an invalid audio graph."));
-    };
-    let empty = Map::new();
-    let info_of = |item: &Value| -> Map<String, Value> {
-        crate::sp::or_empty(get(item, "info"))
-            .cloned()
-            .unwrap_or_default()
-    };
-    let props_of = |info: &Map<String, Value>| -> Map<String, Value> {
-        crate::sp::or_empty(info.get("props").unwrap_or(&Value::Null))
-            .cloned()
-            .unwrap_or_default()
-    };
-    let mut clients: Vec<(Value, Map<String, Value>)> = vec![];
-    let mut cookie = None;
-    for item in objects.iter().filter(|i| i.is_object()) {
-        let info = info_of(item);
-        match get(item, "type").as_str() {
-            Some("PipeWire:Interface:Core") => {
-                cookie = integer(info.get("cookie").unwrap_or(&Value::Null), U32);
-            }
-            Some("PipeWire:Interface:Client") => {
-                let id = get(item, "id").clone();
-                let props = props_of(&info);
-                match clients.iter_mut().find(|(k, _)| crate::py::eq(k, &id)) {
-                    Some(entry) => entry.1 = props,
-                    None => clients.push((id, props)),
-                }
-            }
-            _ => {}
-        }
     }
+    let core = objects.iter().rev().find(|o| o.is("Core"));
+    let cookie = core.and_then(|core| core.info.as_ref()?.cookie.integer(U32));
     let Some(cookie) = cookie else {
         return Err(audio("Cannot identify the desktop audio session."));
     };
+    let unknown = Props::default();
     let mut nodes: Nodes = vec![];
-    for item in objects.iter().filter(|i| i.is_object()) {
-        if get(item, "type") != "PipeWire:Interface:Node" {
+    for object in objects {
+        let Some(props) = object.output() else {
             continue;
-        }
-        let info = info_of(item);
-        let props = props_of(&info);
-        if props.get("media.class") != Some(&json!("Stream/Output/Audio")) {
-            continue;
-        }
+        };
         // The mixed hardware output (and the playback side of a virtual sink such as DeckyEQ's filter, a loopback,
         // echo-cancel) carries Spotify too: infrastructure, not an app.
-        let loopback = matches!(props.get("alsa.loopback"), Some(v) if *v == json!(true) || *v == json!("true"));
-        if loopback
-            || crate::py::truthy(props.get("node.link-group").unwrap_or(&Value::Null))
-            || text_of(&props, "node.name").starts_with("alsa_loopback_stream.")
-                && crate::py::truthy(props.get("node.name").unwrap_or(&Value::Null))
+        let loopback = props.loopback.text();
+        if ["True", "true"].contains(&loopback.as_str())
+            || !props.link_group.text().is_empty()
+            || props.node_name.text().starts_with("alsa_loopback_stream.")
         {
             continue;
         }
-        let client_id = integer(props.get("client.id").unwrap_or(&Value::Null), u64::MAX);
-        let client = client_id
-            .and_then(|id| {
-                clients
-                    .iter()
-                    .find(|(k, _)| k.as_u64() == Some(id) && !k.is_f64())
-            })
-            .map_or(&empty, |(_, c)| c);
-        if is_spotify(&props, client, owned_pid) {
+        let client = props.client(objects).unwrap_or(&unknown);
+        if is_spotify(props, client, owned_pid) {
             continue;
         }
-        let (Some(id), Some(serial)) = (
-            integer(get(item, "id"), U32),
-            integer(props.get("object.serial").unwrap_or(&Value::Null), u64::MAX),
-        ) else {
+        let (Some(id), Some(serial)) = (object.id(), props.serial.integer(u64::MAX)) else {
             continue;
         };
-        let params = crate::sp::or_empty(info.get("params").unwrap_or(&Value::Null))
-            .and_then(|p| p.get("Props").cloned())
-            .unwrap_or(json!([]));
-        let values = match &params {
-            Value::Array(list) => list
-                .iter()
-                .find(|p| p.is_object() && volumes(get(p, "channelVolumes")).is_some())
-                .cloned(),
-            _ => None,
-        };
-        let Some(values) = values else {
+        let params = object.info.as_ref().and_then(|info| info.params.as_ref());
+        let gains = params.and_then(|params| {
+            let mut gains = params.props.each();
+            gains.find(|g| g.channel_volumes.as_deref().is_some_and(valid))
+        });
+        let Some(gains) = gains else {
             continue;
         };
-        let channel = volumes(get(&values, "channelVolumes")).expect("checked above");
-        let Some(soft) = volumes(get(&values, "softVolumes")).filter(|s| s.len() == channel.len())
-        else {
+        let volumes = gains.channel_volumes.clone().0.unwrap_or_default();
+        let soft = gains.soft_volumes.clone().0.filter(|soft| valid(soft));
+        let Some(soft) = soft.filter(|soft| soft.len() == volumes.len()) else {
             continue;
         };
-        let mut identity: Vec<Value> = [
-            "application.id",
-            "application.name",
-            "application.process.binary",
-            "media.role",
-            "node.name",
-        ]
-        .iter()
-        .map(|k| {
-            let own = props.get(*k).unwrap_or(&Value::Null);
-            let value = if crate::py::truthy(own) {
-                own
+        let identity = |field: fn(&Props) -> &Maybe<Property>| -> String {
+            let own = field(props).text();
+            let text = if own.is_empty() {
+                field(client).text()
             } else {
-                client.get(*k).unwrap_or(&Value::Null)
+                own
             };
-            let text = match crate::py::truthy(value) {
-                true => crate::py::str_of(value),
-                false => String::new(),
-            };
-            Value::String(crate::py::head(&text, 256).to_owned())
-        })
-        .collect();
-        identity.push(json!(channel.len()));
-        identity.push(values.get("channelMap").cloned().unwrap_or(json!([])));
-        let fingerprint = dk::fs::sha256(dumps_sorted(&Value::Array(identity)).as_bytes());
+            text.chars().take(256).collect()
+        };
+        let identity = json!([
+            identity(|p| &p.app_id),
+            identity(|p| &p.app_name),
+            identity(|p| &p.binary),
+            identity(|p| &p.media_role),
+            identity(|p| &p.node_name),
+            volumes.len(),
+            gains.channel_map.clone().0.unwrap_or_default(),
+        ]);
         let node = Node {
             id,
             cookie,
             serial,
-            fingerprint,
-            volumes: channel,
+            fingerprint: dk::fs::sha256(crate::sp::dumps_ascii(&identity).as_bytes()),
+            volumes,
             soft,
-            mute: crate::py::truthy(get(&values, "mute")),
-            soft_mute: crate::py::truthy(get(&values, "softMute")),
+            mute: gains.mute.unwrap_or(false),
+            soft_mute: gains.soft_mute.unwrap_or(false),
         };
         match nodes.iter_mut().find(|(k, _)| *k == node.key()) {
             Some(entry) => entry.1 = node,
@@ -317,7 +347,8 @@ pub fn parse_snapshot(objects: &Value, owned_pid: Option<u64>) -> Result<(u64, N
 /// The PipeWire graph kept from one `pw-dump --monitor` (a full dump is ~400 KB on SteamOS, too much to read several
 /// times a second for as long as other audio is quieter).
 pub struct GraphMonitor {
-    objects: RefCell<Map<String, Value>>,
+    /// By ID, in the order they appeared.
+    objects: RefCell<Vec<(u64, Object)>>,
     /// The initial dump has arrived.
     pub ready: Cell<bool>,
     pub alive: Cell<bool>,
@@ -345,7 +376,7 @@ impl GraphMonitor {
         dk::sys::die_with_plugin(&mut command);
         let mut child = command.spawn()?;
         let graph = Rc::new(Self {
-            objects: RefCell::new(Map::new()),
+            objects: RefCell::new(vec![]),
             ready: Cell::new(false),
             alive: Cell::new(true),
             generation: Cell::new(0),
@@ -407,19 +438,18 @@ impl GraphMonitor {
                 }
             };
             *text = rest[read.byte_offset()..].to_owned();
-            let Some(objects) = objects.as_array() else {
-                return Err(());
-            };
-            let mut map = self.objects.borrow_mut();
-            for item in objects {
-                if !item.is_object() || integer(get(item, "id"), U32).is_none() {
+            let mut known = self.objects.borrow_mut();
+            for object in self::objects(objects).ok_or(())? {
+                let Some(id) = object.id() else {
                     continue;
-                }
-                let key = serde_json::to_string(get(item, "id")).unwrap_or_default();
-                if get(item, "info").is_null() && item.get("type").is_none() {
-                    map.shift_remove(&key);
-                } else {
-                    map.insert(key, item.clone());
+                };
+                let place = known.iter().position(|(k, _)| *k == id);
+                match place {
+                    _ if object.info.is_none() && object.kind.is_none() => {
+                        place.map(|at| known.remove(at));
+                    }
+                    Some(at) => known[at].1 = object,
+                    None => known.push((id, object)),
                 }
             }
             self.ready.set(true);
@@ -432,9 +462,10 @@ impl GraphMonitor {
         Ok(())
     }
 
-    pub fn snapshot(&self) -> Option<Value> {
-        (self.ready.get() && self.alive.get())
-            .then(|| Value::Array(self.objects.borrow().values().cloned().collect()))
+    pub fn snapshot(&self) -> Option<Vec<Object>> {
+        let known = self.objects.borrow();
+        let objects = known.iter().map(|(_, object)| object.clone());
+        (self.ready.get() && self.alive.get()).then(|| objects.collect())
     }
 
     /// True when the graph changed after generation `since` (or now) or the monitor ended, within `timeout`.
@@ -465,39 +496,67 @@ impl GraphMonitor {
     }
 }
 
-/// A saved restore entry: a JSON object kept in the key order it was written in (2.x wrote new entries and loaded
-/// ones in different orders). `last` and `lastMute` are the gain being set; until the stream is known to have it,
-/// `previous` and `previousMute` hold the gain it had, so a change that failed or was cut short is still ours.
-type Record = Map<String, Value>;
+/// A saved restore entry. `last` and `last_mute` are the gain being set; until the stream is known to have it,
+/// `previous` and `previous_mute` hold the gain it had, so a change that failed or was cut short is still ours.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Record {
+    id: u64,
+    cookie: u64,
+    serial: u64,
+    fingerprint: String,
+    kind: Mode,
+    channels: Vec<f64>,
+    mute: bool,
+    last: Vec<f64>,
+    last_mute: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_mute: Option<bool>,
+}
 
-/// A record and the identity Python's dict object had (its place in the list can change).
+/// How the gain is set; `softVolumes` is the only way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Mode {
+    #[default]
+    Soft,
+}
+
+impl Record {
+    fn key(&self) -> (u64, u64) {
+        (self.cookie, self.serial)
+    }
+
+    fn valid(&self) -> bool {
+        let fits = |gains: &Vec<f64>| valid(gains) && gains.len() == self.channels.len();
+        let hex = |b| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+        fits(&self.channels)
+            && fits(&self.last)
+            && self.previous.as_ref().is_none_or(fits)
+            && self.previous.is_some() == self.previous_mute.is_some()
+            && crate::sp::full_match(&self.fingerprint, 64, 64, hex)
+    }
+
+    /// Whether the stream has a gain that was set here.
+    fn set(&self, node: &Node) -> bool {
+        let has = |gains: &[f64], mute| same(gains, &node.soft) && mute == node.soft_mute;
+        let previous = self.previous.as_ref().zip(self.previous_mute);
+        has(&self.last, self.last_mute) || previous.is_some_and(|(gains, mute)| has(gains, mute))
+    }
+
+    /// Whether there was one.
+    fn forget_previous(&mut self) -> bool {
+        self.previous_mute = None;
+        self.previous.take().is_some()
+    }
+}
+
+/// A record and what tells it from an equal one (its place in the list can change).
 struct Entry {
     uid: u64,
-    map: Record,
-}
-
-fn record_key(r: &Record) -> (u64, u64) {
-    (
-        r.get("cookie").and_then(Value::as_u64).unwrap_or(0),
-        r.get("serial").and_then(Value::as_u64).unwrap_or(0),
-    )
-}
-
-fn record_floats(r: &Record, key: &str) -> Vec<f64> {
-    r.get(key)
-        .and_then(Value::as_array)
-        .map(|l| l.iter().filter_map(Value::as_f64).collect())
-        .unwrap_or_default()
-}
-
-fn record_bool(r: &Record, key: &str) -> bool {
-    r.get(key) == Some(&Value::Bool(true))
-}
-
-/// Whether there was one.
-fn forget_previous(r: &mut Record) -> bool {
-    r.shift_remove("previousMute");
-    r.shift_remove("previous").is_some()
+    record: Record,
 }
 
 pub struct AudioMixer {
@@ -524,7 +583,7 @@ pub struct AudioMixer {
 
 impl AudioMixer {
     pub fn new(store: Rc<Store>, owned_player_pid: Box<dyn Fn() -> Option<u64>>) -> Rc<Self> {
-        let saved = integer(&store.get("audio_other_volume"), 100);
+        let saved = Maybe::<Property>::read(store.get("audio_other_volume")).integer(100);
         let supported = cfg!(target_os = "linux")
             && !dk::fs::is_root()
             && dk::process::which("pw-dump").is_some()
@@ -532,9 +591,9 @@ impl AudioMixer {
         let records: Vec<Entry> = Self::load_records(&store.get("audio_restore"))
             .into_iter()
             .enumerate()
-            .map(|(uid, map)| Entry {
+            .map(|(uid, record)| Entry {
                 uid: uid as u64,
-                map,
+                record,
             })
             .collect();
         let next_uid = records.len() as u64;
@@ -560,66 +619,10 @@ impl AudioMixer {
     }
 
     fn load_records(value: &Value) -> Vec<Record> {
-        let mut records = vec![];
-        let Some(list) = value.as_array().filter(|l| l.len() <= MAX_RECORDS) else {
-            return records;
-        };
-        for entry in list {
-            let Some(map) = entry.as_object() else {
-                continue;
-            };
-            let channels = volumes(get(entry, "channels"));
-            let last = volumes(get(entry, "last"));
-            let fingerprint = get(entry, "fingerprint").as_str();
-            let (Some(channels), Some(last), Some(fingerprint)) = (channels, last, fingerprint)
-            else {
-                continue;
-            };
-            if get(entry, "kind") != "soft"
-                || channels.len() != last.len()
-                || fingerprint.len() != 64
-                || !fingerprint
-                    .bytes()
-                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-                || !get(entry, "mute").is_boolean()
-                || !get(entry, "lastMute").is_boolean()
-            {
-                continue;
-            }
-            let ids: Vec<Option<u64>> = ["cookie", "serial", "id"]
-                .iter()
-                .map(|k| integer(map.get(*k).unwrap_or(&Value::Null), u64::MAX))
-                .collect();
-            if ids.iter().any(Option::is_none) {
-                continue;
-            }
-            let previous = match (map.get("previous"), map.get("previousMute")) {
-                (None, None) => None,
-                (Some(gain), Some(mute)) => match volumes(gain) {
-                    Some(gain) if gain.len() == last.len() && mute.is_boolean() => {
-                        Some((gain, mute.clone()))
-                    }
-                    _ => continue,
-                },
-                _ => continue,
-            };
-            let mut record = Record::new();
-            for (k, v) in ["cookie", "serial", "id"].iter().zip(ids) {
-                record.insert((*k).into(), json!(v.expect("checked above")));
-            }
-            record.insert("kind".into(), json!("soft"));
-            record.insert("fingerprint".into(), json!(fingerprint));
-            record.insert("channels".into(), floats(&channels));
-            record.insert("last".into(), floats(&last));
-            record.insert("mute".into(), map["mute"].clone());
-            record.insert("lastMute".into(), map["lastMute"].clone());
-            if let Some((gain, mute)) = previous {
-                record.insert("previous".into(), floats(&gain));
-                record.insert("previousMute".into(), mute);
-            }
-            records.push(record);
-        }
-        records
+        let list = value.as_array().filter(|l| l.len() <= MAX_RECORDS);
+        let objects = list.into_iter().flatten().filter(|entry| entry.is_object());
+        let records = objects.filter_map(|entry| Record::deserialize(entry).ok());
+        records.filter(Record::valid).collect()
     }
 
     pub fn status(&self) -> Value {
@@ -627,18 +630,10 @@ impl AudioMixer {
                "otherStreams": self.other_streams.get(), "error": *self.error.borrow()})
     }
 
-    fn ledger(&self) -> Value {
-        Value::Array(
-            self.records
-                .borrow()
-                .iter()
-                .map(|e| Value::Object(e.map.clone()))
-                .collect(),
-        )
-    }
-
     fn save(&self, settings: &[(&str, Value)]) -> Result<(), Error> {
-        let ledger = self.ledger();
+        let records = self.records.borrow();
+        let ledger = json!(records.iter().map(|e| &e.record).collect::<Vec<_>>());
+        drop(records);
         if self.records.borrow().len() > MAX_RECORDS
             || crate::sp::dumps_ascii(&ledger).len() > MAX_LEDGER_BYTES
         {
@@ -710,10 +705,8 @@ impl AudioMixer {
         };
         if result.is_none() {
             let output = self.run(&["pw-dump"]).await?;
-            result = Some(
-                crate::sp::json_of(&output)
-                    .map_err(|_| audio("PipeWire returned an invalid audio graph."))?,
-            );
+            let graph = crate::sp::json_of(&output).ok().and_then(objects);
+            result = Some(graph.ok_or_else(|| audio("PipeWire returned an invalid audio graph."))?);
         }
         let (cookie, nodes) =
             parse_snapshot(&result.expect("set above"), (self.owned_player_pid)())?;
@@ -751,8 +744,8 @@ impl AudioMixer {
         // A channelVolumes write selects the normal volume and mute again; softVolumes in a restore would turn the
         // soft mode back on.
         let payload = match restore {
-            true => json!({"channelVolumes": floats(&current.volumes)}),
-            false => json!({"softVolumes": floats(target), "softMute": current.mute}),
+            true => json!({"channelVolumes": current.volumes}),
+            false => json!({"softVolumes": target, "softMute": current.mute}),
         };
         let id = current.id.to_string();
         self.run(&["pw-cli", "set-param", &id, "Props", &payload.to_string()])
@@ -828,9 +821,7 @@ impl AudioMixer {
             .retain(|k| find(&nodes, *k).is_some());
         let before_count = self.records.borrow().len();
         self.records.borrow_mut().retain(|e| {
-            find(&nodes, record_key(&e.map)).is_some_and(|n| {
-                Some(n.fingerprint.as_str()) == e.map.get("fingerprint").and_then(Value::as_str)
-            })
+            find(&nodes, e.record.key()).is_some_and(|n| n.fingerprint == e.record.fingerprint)
         });
         if self.records.borrow().len() != before_count {
             save(&mut restore_errors)?;
@@ -838,7 +829,7 @@ impl AudioMixer {
         // {key: record}: the last record of each key
         let mut matches: Vec<((u64, u64), u64)> = vec![];
         for e in self.records.borrow().iter() {
-            let key = record_key(&e.map);
+            let key = e.record.key();
             matches.retain(|(k, _)| *k != key);
             matches.push((key, e.uid));
         }
@@ -847,14 +838,10 @@ impl AudioMixer {
             let mut ours = false; // the gain the stream has now was set here
             let mut record = matches.iter().find(|(k, _)| k == key).map(|(_, uid)| *uid);
             if let Some(uid) = record {
-                let map = self.entry(uid);
-                let standard_changed = !same(&record_floats(&map, "channels"), &node.volumes)
-                    || record_bool(&map, "mute") != node.mute;
-                let has = |gain, mute| {
-                    same(&record_floats(&map, gain), &node.soft)
-                        && record_bool(&map, mute) == node.soft_mute
-                };
-                ours = has("last", "lastMute") || has("previous", "previousMute");
+                let saved = self.entry(uid);
+                let standard_changed =
+                    !same(&saved.channels, &node.volumes) || saved.mute != node.mute;
+                ours = saved.set(node);
                 if !ours && (restore || volume == 100 || !standard_changed) {
                     // Another soft mixer took the stream over: never restore over its gain.
                     self.remove_equal(uid);
@@ -874,17 +861,17 @@ impl AudioMixer {
                     if restore || volume == 100 {
                         continue;
                     }
-                    let mut map = Record::new();
-                    map.insert("id".into(), json!(node.id));
-                    map.insert("cookie".into(), json!(node.cookie));
-                    map.insert("serial".into(), json!(node.serial));
-                    map.insert("fingerprint".into(), json!(node.fingerprint));
-                    map.insert("kind".into(), json!("soft"));
-                    map.insert("channels".into(), floats(&node.volumes));
-                    map.insert("mute".into(), json!(node.mute));
-                    map.insert("last".into(), floats(&node.soft));
-                    map.insert("lastMute".into(), json!(node.soft_mute));
-                    let uid = self.push(map);
+                    let uid = self.push(Record {
+                        id: node.id,
+                        cookie: node.cookie,
+                        serial: node.serial,
+                        fingerprint: node.fingerprint.clone(),
+                        channels: node.volumes.clone(),
+                        mute: node.mute,
+                        last: node.soft.clone(),
+                        last_mute: node.soft_mute,
+                        ..Record::default()
+                    });
                     if let Err(e) = save(&mut restore_errors) {
                         self.remove_equal(uid);
                         return Err(e);
@@ -903,17 +890,19 @@ impl AudioMixer {
             };
             let before = self.entry(uid);
             if !resetting {
-                let mut map = before.clone();
-                map.insert("last".into(), floats(&target));
-                map.insert("lastMute".into(), json!(node.mute));
-                map.insert("channels".into(), floats(&node.volumes));
-                map.insert("mute".into(), json!(node.mute));
-                forget_previous(&mut map);
-                if ours && !(same(&node.soft, &target) && node.soft_mute == node.mute) {
-                    map.insert("previous".into(), floats(&node.soft));
-                    map.insert("previousMute".into(), json!(node.soft_mute));
-                }
-                self.set_entry(uid, map);
+                let moved = ours && !(same(&node.soft, &target) && node.soft_mute == node.mute);
+                self.set_entry(
+                    uid,
+                    Record {
+                        last: target.clone(),
+                        last_mute: node.mute,
+                        channels: node.volumes.clone(),
+                        mute: node.mute,
+                        previous: moved.then(|| node.soft.clone()),
+                        previous_mute: moved.then_some(node.soft_mute),
+                        ..before.clone()
+                    },
+                );
                 if self.entry(uid) != before {
                     save(&mut restore_errors)?; // the durable intent comes before every change, mute too
                 } else if !reassert && same(&node.soft, &target) && node.soft_mute == node.mute {
@@ -940,9 +929,9 @@ impl AudioMixer {
                 self.remove_equal(uid);
                 save(&mut restore_errors)?;
             } else {
-                let mut map = self.entry(uid);
-                if forget_previous(&mut map) {
-                    self.set_entry(uid, map);
+                let mut record = self.entry(uid);
+                if record.forget_previous() {
+                    self.set_entry(uid, record);
                     confirmed = true;
                 }
             }
@@ -956,47 +945,34 @@ impl AudioMixer {
         }
     }
 
-    /// A record's content (also after it left the list, as a dict Python still holds).
+    /// A record's content (also after it left the list, while an apply still holds it).
     fn entry(&self, uid: u64) -> Record {
-        let records = self.records.borrow();
-        records
-            .iter()
-            .find(|e| e.uid == uid)
-            .map(|e| e.map.clone())
-            .or_else(|| {
-                self.detached
-                    .borrow()
-                    .iter()
-                    .find(|e| e.uid == uid)
-                    .map(|e| e.map.clone())
-            })
-            .unwrap_or_default()
+        let (records, detached) = (self.records.borrow(), self.detached.borrow());
+        let entry = records.iter().chain(&*detached).find(|e| e.uid == uid);
+        entry.map(|e| e.record.clone()).unwrap_or_default()
     }
 
-    fn set_entry(&self, uid: u64, map: Record) {
+    fn set_entry(&self, uid: u64, record: Record) {
         let mut records = self.records.borrow_mut();
         let mut detached = self.detached.borrow_mut();
-        let entry = records
-            .iter_mut()
-            .chain(detached.iter_mut())
-            .find(|e| e.uid == uid);
-        if let Some(entry) = entry {
-            entry.map = map;
+        let mut entries = records.iter_mut().chain(detached.iter_mut());
+        if let Some(entry) = entries.find(|e| e.uid == uid) {
+            entry.record = record;
         }
     }
 
-    fn push(&self, map: Record) -> u64 {
+    fn push(&self, record: Record) -> u64 {
         let uid = self.next_uid.get();
         self.next_uid.set(uid + 1);
-        self.records.borrow_mut().push(Entry { uid, map });
+        self.records.borrow_mut().push(Entry { uid, record });
         uid
     }
 
-    /// `records.remove(record)`: the first equal record leaves the list.
+    /// The first record equal to this one leaves the list.
     fn remove_equal(&self, uid: u64) {
-        let map = self.entry(uid);
+        let record = self.entry(uid);
         let mut records = self.records.borrow_mut();
-        if let Some(first) = records.iter().position(|e| e.map == map) {
+        if let Some(first) = records.iter().position(|e| e.record == record) {
             let entry = records.remove(first);
             if entry.uid == uid {
                 self.detached.borrow_mut().push(entry);
@@ -1040,9 +1016,7 @@ impl AudioMixer {
             .await;
             match result {
                 Ok(()) => *self.error.borrow_mut() = None,
-                Err(e) if crate::sp::is_sp(&e) => {
-                    *self.error.borrow_mut() = Some(e.message().into())
-                }
+                Err(e) if e.is_refusal() => *self.error.borrow_mut() = Some(e.message().into()),
                 Err(e) => return Err(e),
             }
         }
@@ -1050,7 +1024,7 @@ impl AudioMixer {
         Ok(())
     }
 
-    pub async fn set_volume(self: &Rc<Self>, volume: &Value) -> Result<Value, Error> {
+    pub async fn set_volume(self: &Rc<Self>, volume: &Value) -> Result<(), Error> {
         let Some(volume) = crate::sp::int(volume).filter(|v| (0..=100).contains(v)) else {
             return Err(audio("Choose an audio volume between 0 and 100."));
         };
@@ -1078,7 +1052,7 @@ impl AudioMixer {
                 Ok(())
             }
             Err(e) => {
-                if crate::sp::is_sp(&e) {
+                if e.is_refusal() {
                     *self.error.borrow_mut() = Some(e.message().into());
                     // The ledger stays, so a later retry or the unload can restore.
                     let _ = self.apply(previous, false, false, true).await;
@@ -1088,7 +1062,7 @@ impl AudioMixer {
         };
         drop(lock);
         self.ensure_monitor();
-        outcome.map(|()| self.status())
+        outcome
     }
 
     /// The running monitor, a new one, or None to poll with pw-dump.
@@ -1146,9 +1120,7 @@ impl AudioMixer {
                 seen = graph.as_ref().map(|g| g.generation.get());
                 match self.apply(self.volume.get(), false, false, reassert).await {
                     Ok(()) => *self.error.borrow_mut() = None,
-                    Err(e) if crate::sp::is_sp(&e) => {
-                        *self.error.borrow_mut() = Some(e.message().into())
-                    }
+                    Err(e) if e.is_refusal() => *self.error.borrow_mut() = Some(e.message().into()),
                     Err(_) => return,
                 }
             }
@@ -1172,7 +1144,7 @@ impl AudioMixer {
         let restore = self.supported && !self.records.borrow().is_empty();
         if restore
             && let Err(e) = self.apply(100, false, true, true).await
-            && crate::sp::is_sp(&e)
+            && e.is_refusal()
         {
             *self.error.borrow_mut() = Some(e.message().into());
         }
@@ -1202,7 +1174,7 @@ impl AudioMixer {
         }
         self.blocking_until.set(Some(mono() + ABANDON_SECONDS));
         if let Err(e) = self.apply(100, false, true, true).await
-            && crate::sp::is_sp(&e)
+            && e.is_refusal()
         {
             *self.error.borrow_mut() = Some(e.message().into());
         }
@@ -1387,29 +1359,50 @@ pub(crate) mod tests {
         vec![stream(10, 100, "Game", 1.0), stream(11, 101, "Chat", 0.8)]
     }
 
+    fn read(objects: &Value) -> Vec<Object> {
+        super::objects(objects.clone()).unwrap()
+    }
+
+    fn parsed(objects: &Value, owned_pid: Option<u64>) -> Result<(u64, Nodes), Error> {
+        parse_snapshot(&read(objects), owned_pid)
+    }
+
+    fn integer_of(value: Value, maximum: u64) -> Option<u64> {
+        Maybe::<Property>::read(value).integer(maximum)
+    }
+
     #[test]
     fn integers_are_read_like_2x() {
-        assert_eq!(integer(&json!(5), 100), Some(5));
-        assert_eq!(integer(&json!("5"), 100), Some(5));
-        assert_eq!(integer(&json!("05"), 100), None);
-        assert_eq!(integer(&json!(5.0), 100), None);
-        assert_eq!(integer(&json!(true), 100), None);
-        assert_eq!(integer(&json!(101), 100), None);
-        assert_eq!(integer(&json!(-1), 100), None);
-        assert_eq!(integer(&json!("0"), 100), Some(0));
-        assert_eq!(integer(&json!("10"), 100), Some(10));
-        assert_eq!(integer(&json!("+5"), 100), None);
-        assert_eq!(integer(&json!(""), 100), None);
+        assert_eq!(integer_of(json!(5), 100), Some(5));
+        assert_eq!(integer_of(json!("5"), 100), Some(5));
+        assert_eq!(integer_of(json!("05"), 100), None);
+        assert_eq!(integer_of(json!(5.0), 100), None);
+        assert_eq!(integer_of(json!(true), 100), None);
+        assert_eq!(integer_of(json!(101), 100), None);
+        assert_eq!(integer_of(json!(-1), 100), None);
+        assert_eq!(integer_of(json!("0"), 100), Some(0));
+        assert_eq!(integer_of(json!("10"), 100), Some(10));
+        assert_eq!(integer_of(json!("+5"), 100), None);
+        assert_eq!(integer_of(json!(""), 100), None);
     }
 
     #[test]
     fn volumes_out_of_range_are_refused() {
-        assert_eq!(volumes(&json!([0, 10])), Some(vec![0.0, 10.0]));
-        assert_eq!(volumes(&json!([1.0, 10.1])), None);
-        assert_eq!(volumes(&json!([-0.1])), None);
-        assert_eq!(volumes(&json!([])), None);
-        assert!(volumes(&json!(vec![1.0; 32])).is_some());
-        assert_eq!(volumes(&json!(vec![1.0; 33])), None);
+        let gains = |list: Value| Maybe::<Vec<f64>>::read(list).0.filter(|gains| valid(gains));
+        assert_eq!(gains(json!([0, 10])), Some(vec![0.0, 10.0]));
+        assert_eq!(gains(json!([1.0, 10.1])), None);
+        assert_eq!(gains(json!([-0.1])), None);
+        assert_eq!(gains(json!([])), None);
+        assert_eq!(gains(json!([true])), None);
+        assert!(gains(json!(vec![1.0; 32])).is_some());
+        assert_eq!(gains(json!(vec![1.0; 33])), None);
+    }
+
+    #[test]
+    fn gains_are_the_same_within_what_pipewire_rounds() {
+        assert!(same(&[1.0, 0.0], &[1.0001, 0.000009]));
+        assert!(!same(&[1.0], &[1.0003]) && !same(&[0.0], &[0.0001]));
+        assert!(!same(&[1.0], &[1.0, 1.0]));
     }
 
     #[test]
@@ -1438,7 +1431,7 @@ pub(crate) mod tests {
             {"type": "PipeWire:Interface:Node", "id": 32, "info": {"props": {"media.class": "Stream/Output/Audio", "object.serial": 302, "node.link-group": "eq"},
              "params": {"Props": [{"channelVolumes": [1], "softVolumes": [1]}]}}}
         ]);
-        let (cookie, nodes) = parse_snapshot(&graph, None).unwrap();
+        let (cookie, nodes) = parsed(&graph, None).unwrap();
         assert_eq!(cookie, 42);
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].1.id, 30);
@@ -1448,7 +1441,7 @@ pub(crate) mod tests {
     /// A monitor without its process.
     fn unfed() -> GraphMonitor {
         GraphMonitor {
-            objects: RefCell::new(Map::new()),
+            objects: RefCell::new(vec![]),
             ready: Cell::new(false),
             alive: Cell::new(true),
             generation: Cell::new(0),
@@ -1515,7 +1508,7 @@ pub(crate) mod tests {
         let graph = Rc::new(unfed());
         graph.feed(&objects.to_string()).unwrap();
         *mixer.graph.borrow_mut() = Some(graph);
-        let (_, nodes) = parse_snapshot(&objects, None).unwrap();
+        let (_, nodes) = parsed(&objects, None).unwrap();
         let node = &nodes[0].1;
         mixer.closed.set(true);
         // no pw-cli is reached (none exists here, so a call would fail)
@@ -1534,15 +1527,8 @@ pub(crate) mod tests {
         graph
             .feed("fo\": null}] [{\"id\": 3, \"type\": \"c\"}]")
             .unwrap();
-        let ids: Vec<Value> = graph
-            .snapshot()
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|o| o["id"].clone())
-            .collect();
-        assert_eq!(ids, vec![json!(2), json!(3)]);
+        let known = json!([{"id": 2, "type": "b"}, {"id": 3, "type": "c"}]);
+        assert_eq!(graph.snapshot(), Some(read(&known)));
         assert!(graph.feed("{}").is_err());
     }
 
@@ -1564,7 +1550,7 @@ pub(crate) mod tests {
         objects.insert(0, good[0].clone());
         objects.push(good[1].clone());
         graph.feed(&json!(objects).to_string()).unwrap();
-        assert_eq!(graph.snapshot(), Some(json!(good)));
+        assert_eq!(graph.snapshot(), Some(read(&json!(good))));
     }
 
     #[test]
@@ -1664,7 +1650,7 @@ pub(crate) mod tests {
     /// Every way the other apps get their volume back.
     async fn give_back(way: usize, mixer: Rc<AudioMixer>, dir: &crate::testing::Scratch) {
         match way {
-            0 => drop(mixer.set_volume(&json!(100)).await.unwrap()),
+            0 => mixer.set_volume(&json!(100)).await.unwrap(),
             1 => mixer.abandon().await,
             2 => mixer.close().await,
             _ => {
@@ -2054,7 +2040,7 @@ pub(crate) mod tests {
         let dir = crate::testing::Scratch::new();
         let (mixer, pipewire) = over(store(&dir), two_games());
         let seen = pipewire.objects.borrow().clone();
-        let (_, nodes) = parse_snapshot(&json!(seen), None).unwrap();
+        let (_, nodes) = parsed(&json!(seen), None).unwrap();
         let node = &nodes[0].1;
         crate::testing::block_local(async {
             for (i, change) in changes.iter().enumerate() {
@@ -2122,12 +2108,15 @@ pub(crate) mod tests {
         let dir = crate::testing::Scratch::new();
         let mixer = mixer(&dir);
         let save = |text: usize| {
-            let map = json!({"x": "a".repeat(text)});
-            let map = map.as_object().unwrap().clone();
-            *mixer.records.borrow_mut() = vec![Entry { uid: 0, map }];
+            let fingerprint = "a".repeat(text);
+            let record = Record {
+                fingerprint,
+                ..Record::default()
+            };
+            *mixer.records.borrow_mut() = vec![Entry { uid: 0, record }];
             mixer.save(&[]).is_ok()
         };
-        let around = r#"[{"x": ""}]"#.len();
+        let around = crate::sp::dumps_ascii(&json!([Record::default()])).len();
         assert!(save(24 * 1024 - around));
         assert!(!save(24 * 1024 - around + 1));
     }
@@ -2170,7 +2159,7 @@ pub(crate) mod tests {
         let read = |objects: &[Value], pid| {
             let core = json!({"type": "PipeWire:Interface:Core", "id": 0, "info": {"cookie": 42}});
             let graph = json!([&[core], objects].concat());
-            let (_, nodes) = parse_snapshot(&graph, pid).unwrap();
+            let (_, nodes) = parsed(&graph, pid).unwrap();
             nodes.into_iter().map(|(_, n)| n.id).collect::<Vec<_>>()
         };
         let with = |id: u64, key: &str, value: Value| {
@@ -2321,7 +2310,7 @@ pub(crate) mod tests {
             mixer.closed.set(closed);
             mixer.volume.set(volume);
             if lowered {
-                mixer.push(Record::new());
+                mixer.push(Record::default());
             }
             crate::testing::block_local(async {
                 let task = || mixer.monitor.borrow().as_ref().map(JoinHandle::id);
@@ -2600,7 +2589,7 @@ head -c "$1" /dev/zero; head -c "$2" /dev/zero >&2; printf "$3" >&2"#;
             pipe.write_all(b"\xa9\"}]\n").unwrap();
             until("the second part", || graph.ready.get()).await;
             let known = json!([{"id": 1, "type": "\u{e9}"}]);
-            assert_eq!(graph.snapshot(), Some(known));
+            assert_eq!(graph.snapshot(), Some(read(&known)));
             assert!(Rc::ptr_eq(&graph, &open().unwrap())); // one at a time
             // what is no text ends it
             pipe.write_all(b"\xff").unwrap();
@@ -2625,6 +2614,11 @@ head -c "$1" /dev/zero; head -c "$2" /dev/zero >&2; printf "$3" >&2"#;
         });
     }
 
+    fn playing(binary: &str) -> Value {
+        json!({"type": "PipeWire:Interface:Node", "id": 5, "info": {"state": "running", "props": {
+            "media.class": "Stream/Output/Audio", "application.process.binary": binary, "client.id": 3}}})
+    }
+
     fn record() -> impl Strategy<Value = Value> {
         let gains = prop::collection::vec((0.0..=10.0, 0.0..=10.0, 0.0..=10.0), 1..5);
         let ids = any::<(u64, u64, u64)>();
@@ -2644,7 +2638,7 @@ head -c "$1" /dev/zero; head -c "$2" /dev/zero >&2; printf "$3" >&2"#;
 
     fn loaded(ledger: &[Value]) -> Vec<Value> {
         let records = AudioMixer::load_records(&json!(ledger));
-        records.into_iter().map(Value::Object).collect()
+        records.iter().map(|record| json!(record)).collect()
     }
 
     proptest! {
@@ -2673,15 +2667,25 @@ head -c "$1" /dev/zero; head -c "$2" /dev/zero >&2; printf "$3" >&2"#;
                 }
                 graph.push(object);
             }
-            prop_assert!(parse_snapshot(&json!(graph), pid).is_err()); // no session to tell the streams apart by
+            prop_assert!(parsed(&json!(graph), pid).is_err()); // no session to tell the streams apart by
             graph.push(json!({"type": "PipeWire:Interface:Core", "id": 0, "info": {"cookie": 42}}));
-            let (cookie, nodes) = parse_snapshot(&json!(graph), pid).unwrap();
+            let (cookie, nodes) = parsed(&json!(graph), pid).unwrap();
             let read: Vec<_> = nodes
                 .into_iter()
                 .filter(|(_, n)| expected.iter().any(|e| e.1 == n.key()))
                 .map(|(key, n)| (n.id, key, n.volumes))
                 .collect();
             prop_assert_eq!((cookie, read), (42, expected));
+        }
+
+        #[test]
+        fn the_desktop_stream_is_found_next_to_damaged_objects(
+            mut objects in prop::collection::vec(prop_oneof![any_json(), odd(playing("/usr/bin/game"))], 0..6),
+            at in any::<prop::sample::Index>(),
+        ) {
+            prop_assert!(!desktop_audio(&read(&json!(objects))));
+            objects.insert(at.index(objects.len() + 1), playing("/app/bin/spotify"));
+            prop_assert!(desktop_audio(&read(&json!(objects))));
         }
 
         #[test]
@@ -2722,7 +2726,7 @@ head -c "$1" /dev/zero; head -c "$2" /dev/zero >&2; printf "$3" >&2"#;
                 prop_assert_eq!(graph.feed(&text[part[0]..part[1]]), Ok(()));
             }
             let objects: Vec<Value> = expected.into_iter().map(|(_, o)| o).collect();
-            prop_assert_eq!(graph.snapshot(), (!updates.is_empty()).then(|| json!(objects)));
+            prop_assert_eq!(graph.snapshot(), (!updates.is_empty()).then(|| read(&json!(objects))));
         }
 
         #[test]
@@ -2754,20 +2758,21 @@ head -c "$1" /dev/zero; head -c "$2" /dev/zero >&2; printf "$3" >&2"#;
         #[test]
         fn only_plain_numbers_in_range_are_integers(any in any_json(), text in "[-+0-9 .]{0,21}", max in any::<u64>()) {
             for value in [any, json!(text)] {
-                if let Some(n) = integer(&value, max) {
-                    prop_assert!(n <= max && crate::py::str_of(&value) == n.to_string());
+                let text = value.as_str().map_or_else(|| value.to_string(), str::to_owned);
+                if let Some(n) = integer_of(value, max) {
+                    prop_assert!(n <= max && text == n.to_string());
                 }
             }
-            prop_assert_eq!(integer(&json!(max), max), Some(max));
-            prop_assert_eq!(integer(&json!(max.to_string()), max), Some(max));
+            prop_assert_eq!(integer_of(json!(max), max), Some(max));
+            prop_assert_eq!(integer_of(json!(max.to_string()), max), Some(max));
         }
     }
 
     #[test]
     fn graphs_and_ledgers_over_their_limits_are_refused() {
         let core = json!({"type": "PipeWire:Interface:Core", "id": 0, "info": {"cookie": 42}});
-        assert!(parse_snapshot(&json!(vec![core.clone(); 8192]), None).is_ok());
-        assert!(parse_snapshot(&json!(vec![core; 8193]), None).is_err());
+        assert!(parsed(&json!(vec![core.clone(); 8192]), None).is_ok());
+        assert!(parsed(&json!(vec![core; 8193]), None).is_err());
         let eight_mib = " ".repeat(8 * 1024 * 1024);
         assert!(unfed().feed(&eight_mib).is_ok());
         assert!(unfed().feed(&format!("{eight_mib} ")).is_err());

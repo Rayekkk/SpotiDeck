@@ -14,11 +14,11 @@ use std::time::Duration;
 use crate::py::truthy;
 use dk::Error;
 use serde::de::IgnoredAny;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-use crate::audio::GraphMonitor;
+use crate::audio::{GraphMonitor, Object, desktop_audio};
 use crate::media::{Item, List, LocalState, Maybe, PlayOptions, Position, Status};
 use crate::router::Engine;
 use crate::sp::{get, mono, now_ms, sp};
@@ -295,57 +295,6 @@ pub fn convert_state(props: &Value, name: &str, revision: i64, received: f64) ->
         revision,
         ..LocalState::default()
     }
-}
-
-/// Whether Spotify's desktop app has a running output stream.
-pub fn desktop_audio(objects: &Value) -> bool {
-    let Some(objects) = objects.as_array() else {
-        return false;
-    };
-    let props_of = |o: &Value| -> Map<String, Value> {
-        crate::sp::or_empty(get(o, "info"))
-            .and_then(|i| i.get("props").cloned())
-            .and_then(|p| p.as_object().cloned())
-            .unwrap_or_default()
-    };
-    let clients: Vec<(Value, Map<String, Value>)> = objects
-        .iter()
-        .filter(|o| get(o, "type") == "PipeWire:Interface:Client")
-        .map(|o| (get(o, "id").clone(), props_of(o)))
-        .collect();
-    let empty = Map::new();
-    for obj in objects {
-        let info = crate::sp::or_empty(get(obj, "info"))
-            .cloned()
-            .unwrap_or_default();
-        let props = props_of(obj);
-        if get(obj, "type") != "PipeWire:Interface:Node"
-            || props.get("media.class") != Some(&json!("Stream/Output/Audio"))
-        {
-            continue;
-        }
-        if info.get("state") != Some(&json!("running")) {
-            continue;
-        }
-        let client_id = props.get("client.id").cloned().unwrap_or(Value::Null);
-        let client = clients
-            .iter()
-            .rev()
-            .find(|(k, _)| crate::py::eq(k, &client_id))
-            .map_or(&empty, |(_, c)| c);
-        // Soloist calls its stream Spotify too: the desktop binary or app ID only.
-        let desktop = [&props, client].iter().any(|p| {
-            let binary =
-                crate::py::str_of(p.get("application.process.binary").unwrap_or(&json!("")));
-            let app = crate::py::str_of(p.get("application.id").unwrap_or(&json!("")));
-            binary.rsplit('/').next().unwrap_or("").to_lowercase() == "spotify"
-                || app.to_lowercase() == APP.to_lowercase()
-        });
-        if desktop {
-            return true;
-        }
-    }
-    false
 }
 
 pub struct FlatpakPlayer {
@@ -744,7 +693,7 @@ impl FlatpakPlayer {
     }
 
     /// The PipeWire graph from a monitor kept while the app runs; a ~400 KB pw-dump every second otherwise.
-    async fn audio_graph(&self) -> Result<Value, Error> {
+    async fn audio_graph(&self) -> Result<Vec<Object>, Error> {
         let mut graph = self.graph.borrow().clone();
         if graph.as_ref().is_none_or(|g| !g.alive.get())
             && self
@@ -760,7 +709,10 @@ impl FlatpakPlayer {
             return Ok(objects);
         }
         let (_, audio) = self.run(&["pw-dump"], 5.0, true).await?;
-        crate::sp::json_of(&audio).map_err(|e| Error::other(e.to_string()))
+        let graph = crate::sp::json_of(&audio)
+            .ok()
+            .and_then(crate::audio::objects);
+        graph.ok_or_else(|| Error::other("pw-dump gave no list of objects"))
     }
 
     fn close_graph(&self) {
@@ -1256,11 +1208,6 @@ mod tests {
         json!({"type": "v", "data": data})
     }
 
-    fn output(binary: &str) -> Value {
-        json!({"type": "PipeWire:Interface:Node", "id": 5, "info": {"state": "running", "props": {
-            "media.class": "Stream/Output/Audio", "application.process.binary": binary, "client.id": 3}}})
-    }
-
     proptest! {
         #![proptest_config(generated())]
 
@@ -1336,16 +1283,6 @@ mod tests {
             let expected = good.then(|| format!("spotify:{kind}:{id}"));
             prop_assert_eq!(track_uri(&json!(format!("{before}{kind}/{id}"))), expected);
             prop_assert_eq!(track_uri(&json!(format!("{before}{kind}/{id}?si=x"))), None);
-        }
-
-        #[test]
-        fn the_desktop_stream_is_found_next_to_damaged_objects(
-            mut objects in prop::collection::vec(prop_oneof![any_json(), odd(output("/usr/bin/game"))], 0..6),
-            at in any::<prop::sample::Index>(),
-        ) {
-            prop_assert!(!desktop_audio(&json!(objects)));
-            objects.insert(at.index(objects.len() + 1), output("/app/bin/spotify"));
-            prop_assert!(desktop_audio(&json!(objects)));
         }
     }
 
