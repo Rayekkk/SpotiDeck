@@ -54,6 +54,15 @@ timing, not behaviour.
   Flatpak app: the state is read again and commands work.
 - `broken`, `newer`: a damaged account file with no good copy (signed out, then written anew); an account file of a
   newer version with extra keys (kept), then uninstall.
+- `files`: the account file as 1.0.0, 1.1 and 2.x wrote it, with a write of 1.1 that was killed, with keys of a newer
+  version, cut in half next to its good copy, and the good copy alone: the account, pins and searches read from it, and
+  the file written after a refresh, a pin and a search.
+- `damaged`: 32 account files, each with one field of another type, empty or missing.
+- `tokens`: the refresh of the access token: a new refresh token, an access token that ends early or is never taken,
+  every refusal (400, 401, 403, 404, 429, 500, 503), no network and its return, three reads at once, a sign-out and a
+  new sign-in (then cancelled) during a refresh. The account file and its copy are compared after each.
+- `disk`: a full disk (a small one of its own) during a refresh, a preference, a sign-out and a sign-in, then free
+  again. 2.1.0 lost the new refresh token here: compare it with an earlier Rust build instead.
 
 Left out of the comparison: the backend's log, the time an access token expires (`expires_at`), positions and times in
 the answers (`progress`, `updatedAt`, `sourceTimestamp`, `endsAt`, `remaining`, `retryAfter` and the like), the

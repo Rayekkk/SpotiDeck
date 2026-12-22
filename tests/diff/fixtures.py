@@ -32,8 +32,8 @@ PLAYLIST = "37i9dQZF1DXcBWIGoYBM5M"
 TRACK = "4uLU6hMCjMI75M1A2tKUQC"
 TRACK2 = "0VjIjW4GlUZAMYd2vXMi3b"
 EPISODE = "512ojhOuo1ktJprKbVcKyQ"
-ROLES = ["pw-dump", "pw-cli", "flatpak", "busctl", "systemctl", "browser", "phone", "set", "change", "quit-app",
-         "kill-soloist", "freeze"]
+ROLES = ["pw-dump", "pw-cli", "flatpak", "busctl", "systemctl", "browser", "phone", "account", "fill-disk", "free-disk",
+         "scenario", "set", "change", "quit-app", "kill-soloist", "freeze"]
 # Spotify's Flatpak app: `bwrap` with a root of its own. It ends by itself when the sandbox goes away.
 APP_C = r"""
 #include <unistd.h>
@@ -486,13 +486,95 @@ def broken_case():
     case("newer", [call("get_state"), {"sleep": 1.5}, call("get_state"), {"lifecycle": "uninstall"}])
 
 
+def start(files, **world):
+    """The backend started again with these files, in another world."""
+    return [{"exec": ["scenario", json.dumps(scenario(**world))]}, {"restart": files}]
+
+
+def saved(**fields):
+    """An account file as 2.x and the Rust backend write it."""
+    return {"account.json": json.dumps(fields, indent=1, ensure_ascii=False) + "\n"}
+
+
+def files_case():
+    """The account files of every released version, and files with a damaged field: what is read, and what is written."""
+    pins = [{"uri": f"spotify:album:{ALBUM}", "id": ALBUM, "kind": "album", "title": "Płyta", "subtitle": "A",
+             "image": "https://i.scdn.co/image/x", "duration": 0, "total": None, "explicit": False, "playable": True}]
+    first = account(expires_at=1764583200.123456, catalog_account_id="listener", search_history=["Song", "żółw"],
+                    pinned_collections=pins, soloist_key="soloist-key-1234", player_enabled=False, soloist_paired=True,
+                    audio_restore=[], audio_other_volume=80, audio_mode="separate", audio_balance=30)
+    flatpak = {**first, "player_engine": "flatpak", "flatpak_device_id": "dev2", "flatpak_device_name": "Phone"}
+    second = {**flatpak, "setup_client_id": None}
+    old = [{"account.json": json.dumps(value, ensure_ascii=False)} for value in (first, flatpak)]  # 1.0.0, 1.1.x
+    old[1][".account-abc123"] = "a write of 1.1 that was killed"
+    new = saved(**second)  # 2.x and later
+    copy = {"account.json.last-good": new["account.json"]}
+    steps = []
+    for files in (*old, {**new, **copy}, saved(**second, version=9, future={"x": [1, None]}), copy,
+                  {"account.json": new["account.json"][:200], **copy}):
+        steps += [*start(files, rotate=True), call("library", "albums"), call("library", "pinned"), {"sleep": 1.5},
+                  call("get_state"), {"exec": ["account"]}, call("pin", "add", {"uri": f"spotify:artist:{ALBUM}"}),
+                  call("search", "new", "track"), {"exec": ["account"]}]
+    home("files", scenario())
+    case("files", [*steps, {"lifecycle": "unload"}])
+    steps = []
+    for field, values in {
+        "client_id": [None, 5, ""], "access_token": [None, 5, "", ["AT-OLD"]], "refresh_token": [None, 0, "", False],
+        "expires_at": [None, "soon", True, -5, 1e300, []], "granted_scopes": [None, 5, "", ["user-read-private"]],
+        "search_history": [None, "x", [1, "a", None]], "catalog_account_id": [5, "other"],
+        "pinned_collections": [{}, [5, {"uri": 5}, {"title": "x"}, *pins]], "setup_client_id": [5, "", CLIENT[::-1]],
+    }.items():
+        for value in values:
+            steps += [*start(saved(**{**account(), field: value})), call("library", "albums"), call("library", "pinned"),
+                      call("get_state"), {"sleep": 1}, {"exec": ["account"]}]
+    home("damaged", scenario())
+    case("damaged", [*steps, {"lifecycle": "unload"}])
+
+
+def tokens_case():
+    """The refresh of the access token: every answer of Spotify, no network, reads and a sign-out at the same time."""
+    read, shown = call("library", "albums"), {"exec": ["account"]}
+    steps = [*start(saved(**account()), rotate=True), read, shown,
+             # an access token that ends before its time, then one that Spotify never takes
+             *start(saved(**account(expires_at=4000000000)), rotate=True), read, shown,
+             *start(saved(**account(expires_at=4000000000)), revoked=True), read, shown]
+    for status, body in ((400, {"error": "invalid_grant"}), (400, {"error": "invalid_client"}),
+                         (401, {"error": "invalid_client"}), (400, {}), (403, {}), (404, {}), (429, {}), (500, {}),
+                         (503, {"error": "server_error"})):
+        headers = {"Retry-After": "7"} if status == 429 else {}
+        steps += [*start(saved(**account()), token_status=status, token_body=body, token_headers=headers), read, read,
+                  call("get_state"), shown]
+    steps += [*start(saved(**account()), token_drop=True), read, read, shown, {"exec": ["set", "token_drop", "false"]},
+              {"sleep": 2.1}, read, shown]
+    slow = {"rotate": True, "token_delay": 1}
+    steps += [*start(saved(**account()), **slow), {"parallel": [read, call("queue"), call("devices")]}, shown,
+              *start(saved(**account()), **slow), {"parallel": [read, {"after": 0.4, **call("disconnect")}]}, shown,
+              call("get_state"),
+              *start(saved(**account()), **slow), {"parallel": [read, {"after": 0.4, **call("connect", CLIENT)}]}, shown,
+              call("cancel_connect"), read, shown, {"lifecycle": "unload"}]
+    home("tokens", scenario())
+    case("tokens", steps)
+
+
+def disk_case():
+    """A full disk: a new refresh token is used and saved when there is room; a sign-in and a sign-out are refused."""
+    read, shown = call("library", "albums"), {"exec": ["account"]}
+    steps = [{"exec": ["fill-disk"]}, read, call("library", "liked"), shown, call("preferences", "clear_search_history"),
+             call("disconnect"), call("connect", CLIENT), {"exec": ["browser"], "input": 7}, call("cancel_connect"),
+             call("get_state"), shown, {"exec": ["free-disk"]}, call("preferences", "clear_search_history"), shown,
+             call("library", "recent"), {"lifecycle": "unload"}]
+    home("disk", scenario(rotate=True), account_file=saved(**account())["account.json"])
+    case("disk", steps, small_disk=True)
+
+
 def main():
     BUILD.mkdir(exist_ok=True)
     certificates(BUILD / "tls")
     soloist_download(BUILD / "soloist")
     flatpak_app(BUILD / "desktop")
     for build in (rpc_case, account_case, errors_case, signin_case, soloist_case, audio_case, flatpak_case,
-                  local_case, app_case, switch_case, suspend_case, broken_case):
+                  local_case, app_case, switch_case, suspend_case, broken_case, files_case, tokens_case,
+                  disk_case):
         build()
     print("cases written to", BUILD)
 

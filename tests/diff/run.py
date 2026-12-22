@@ -6,7 +6,8 @@
 accounts.spotify.com and soloist-builds.spotifycdn.com are the fake Spotify on 127.0.0.1:443 (fakeworld.py server,
 its CA in SSL_CERT_FILE, which Python's ssl and the Rust backend both read), the handheld has a private LAN address
 for the phone page (192.168.77.2) and /run/user/<uid> is an empty folder of the sandbox (no Flatpak app, no session
-bus). Nothing leaves the namespace; no sound can play.
+bus). A case with `small_disk` has its settings folder on a disk of 256 KB, which can be filled. Nothing leaves the
+namespace; no sound can play.
 
     python3.14 tests/diff/run.py <case.json> --diff <DeckyKit-RS>/tools/compare/diff.py --python <dir> --rust <bin>
         [--masked]
@@ -54,6 +55,11 @@ def patch(diff, diff_path: Path):
         hosts = "\\n".join(["127.0.0.1 localhost", "127.0.0.1 api.spotify.com", "127.0.0.1 accounts.spotify.com",
                             "127.0.0.1 soloist-builds.spotifycdn.com", f"127.0.1.1 {os.uname().nodename}"])
         net = sandbox / "net"
+        disk = home / "homebrew" / "settings" / case["name"]
+        mount = umount = ""
+        if case.get("small_disk"):
+            mount = f"cp -a {disk} {net}/disk; mount -t tmpfs -o size=256k,mode=700 none {disk}; cp -a {net}/disk/. {disk}"
+            umount = f"rm -r {net}/disk; cp -a {disk} {net}/disk; umount {disk}; cp -a {net}/disk/. {disk}"
         script = f"""set -e
 plain=$PATH
 export PATH=/usr/sbin:/sbin:$PATH
@@ -68,11 +74,13 @@ python3 {home / 'fakebin' / 'fakeworld.py'} server {home} 2>{net}/server.err &
 server=$!
 for i in $(seq 100); do [ -e {home}/.fakeworld/tls/ready ] && break; sleep 0.05; done
 rm -f {home}/.fakeworld/tls/ready
+{mount}
 set +e
 export PATH=$plain
 unshare --user --map-user={uid} --map-group={gid} {shlex.join(argv)}
 code=$?
 kill $server 2>/dev/null; wait $server 2>/dev/null
+{umount}
 rm -rf {net}
 exit $code
 """

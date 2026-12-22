@@ -17,7 +17,9 @@
   /run/user/<uid>/.flatpak, and the MPRIS properties in `<home>/.fakeworld/mpris.json`. It plays nothing.
 - `browser <step answer>`, `phone <step answer>`: a person signing in on the handheld's browser and pasting from a
   phone (run by side.py's `exec` steps with an earlier answer on stdin); they print only what is the same each run.
-- `set <key> <json>`: changes the scenario; `change <file> <path> <json>`: one value in another file of the world, such
+- `account`: prints the account file and its last good copy as they are now, with their modes. `fill-disk`, `free-disk`:
+  the disk of the settings folder full (a small one, see run.py) and free again.
+- `scenario <json>`: another scenario; `set <key> <json>`: one value of it; `change <file> <path> <json>`: one value in another file of the world, such
   as `change scenario.json routes/GET ~me~player null` (`~` is a slash within a key).
 - `quit-app`: the Flatpak app closed by its user. `kill-soloist`: Soloist killed. `freeze <seconds>`: the backend stands
   still, as in a suspend.
@@ -125,6 +127,8 @@ class Handler(BaseHTTPRequestHandler):
         query = urllib.parse.parse_qsl(url.query, keep_blank_values=True)
         auth = self.headers.get("Authorization") or ""
         scenario = load("scenario.json", {})
+        if url.path == "/api/token":
+            time.sleep(scenario.get("token_delay", 0))
         with LOCK:
             shown_query = "&".join(f"{k}={v}" for k, v in query if k not in ("code_challenge", "state"))
             append_sorted("requests.log", f"{self.command} {host}{url.path}?{shown_query} auth={auth[7:] if auth else '-'}"
@@ -160,8 +164,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def token(self, form, scenario):
         grant = form.get("grant_type")
+        if scenario.get("token_drop"):  # the network gone: the connection ends without an answer
+            self.close_connection = True
+            return None
         if scenario.get("token_status"):
-            return self.answer(scenario["token_status"], scenario.get("token_body", {"error": "invalid_grant"}))
+            return self.answer(scenario["token_status"], scenario.get("token_body", {"error": "invalid_grant"}),
+                               scenario.get("token_headers"))
         if grant == "authorization_code":
             challenge = STATE["codes"].pop(form.get("code"), None)
             verifier = form.get("code_verifier", "")
@@ -532,6 +540,34 @@ def phone(args):
     return 0
 
 
+def account(_args):
+    folder = HOME / "homebrew/settings/SpotiDeck"
+    for name in ("account.json", "account.json.last-good"):
+        path = folder / name
+        print(name, f"{oct(path.stat().st_mode & 0o7777)} {path.read_text()}" if path.exists() else "none")
+    return 0
+
+
+def fill_disk(_args):
+    with open(HOME / "homebrew/settings/SpotiDeck/filler", "wb", buffering=0) as f:
+        try:
+            while f.write(b"x" * 4096):
+                pass
+        except OSError as e:
+            print(e.strerror)
+    return 0
+
+
+def free_disk(_args):
+    (HOME / "homebrew/settings/SpotiDeck/filler").unlink()
+    return 0
+
+
+def scenario(args):
+    save("scenario.json", json.loads(args[0]))
+    return 0
+
+
 def set_scenario(args):
     scenario = load("scenario.json", {})
     scenario[args[0]] = json.loads(args[1])
@@ -567,8 +603,9 @@ def freeze(args):
 
 
 ROLES = {"pw-dump": pw_dump, "pw-cli": pw_cli, "flatpak": flatpak, "busctl": busctl, "systemctl": systemctl,
-         "soloist": soloist, "browser": browser, "phone": phone, "set": set_scenario,
-         "change": change, "quit-app": quit_app, "kill-soloist": kill_soloist, "freeze": freeze}
+         "soloist": soloist, "browser": browser, "phone": phone, "account": account,
+         "fill-disk": fill_disk, "free-disk": free_disk, "scenario": scenario, "set": set_scenario, "change": change,
+         "quit-app": quit_app, "kill-soloist": kill_soloist, "freeze": freeze}
 
 if __name__ == "__main__":
     role = os.path.basename(sys.argv[0])
