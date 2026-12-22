@@ -19,6 +19,11 @@ export const ButtonItem = ({ children, onClick, disabled }: any) =>
 export const ToggleField = ({ label, description, checked, onChange }: any) =>
   <label className="preview-field"><input type="checkbox" checked={checked} onChange={e => onChange?.(e.target.checked)}/>
     <span>{label}</span>{description && <small>{description}</small>}</label>;
+export const DropdownItem = ({ label, description, rgOptions, selectedOption, onChange }: any) =>
+  <label className="preview-field"><span>{label}</span>
+    <select aria-label={label} value={selectedOption} onChange={e => onChange?.(rgOptions[e.target.selectedIndex])}>
+      {rgOptions.map((option: any) => <option key={option.data} value={option.data}>{option.label}</option>)}</select>
+    {description && <small>{description}</small>}</label>;
 export const Spinner = () => <div role="progressbar" aria-label="Loading"/>;
 export const Focusable = ({ children, className }: any) => <div className={className}>{children}</div>;
 export const ConfirmModal = ({ strTitle, strDescription, strOKButtonText, strCancelButtonText, onOK, onCancel, closeModal }: any) =>

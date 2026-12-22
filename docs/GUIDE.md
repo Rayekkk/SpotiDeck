@@ -224,10 +224,14 @@ SpotiDeck installs nothing without your confirmation. It asks GitHub for a new r
 then once a day, and shows a green banner and Decky's update badge when there is one. Updating the plugin does not update Soloist: that is **Update player** (see
 [Listen on this handheld](#listen-on-this-handheld)).
 
+**Update channel** says which versions are offered: **Stable**, the default, only full releases; **Beta** also test
+versions such as `3.1.0-pre.1` before their full release. Back on **Stable** you keep the installed version until a
+newer full release is out.
+
 ### How updates are checked
 
-Only stable releases are offered, and only a `SpotiDeck-X.Y.Z.zip` that a GitHub Actions run in
-this repository uploaded to the release. Before the ZIP is saved, SpotiDeck checks its SHA-256
+Only releases of the chosen channel are offered, and only a `SpotiDeck-X.Y.Z.zip` that a GitHub Actions run
+in this repository uploaded to the release. Before the ZIP is saved, SpotiDeck checks its SHA-256
 digest, size, contents, plugin name and version. The digest proves the file arrived intact,
 not who built it; `gh attestation verify SpotiDeck-X.Y.Z.zip --repo Rayekkk/SpotiDeck` shows
 that GitHub Actions built it from this repository. A failed download never leaves a

@@ -163,14 +163,14 @@ fn plugin(app: Rc<Spotideck>) -> Plugin {
             &rpc,
             "updates_check",
             &[],
-            &[],
+            &[("channel", json!("stable"))],
             on(&app, Spotideck::updates_check),
         )
         .rpc(
             &rpc,
             "updates_download",
             &["version"],
-            &[],
+            &[("channel", json!("stable"))],
             on(&app, Spotideck::updates_download),
         )
         .on_main(move || async move { start.start().await })

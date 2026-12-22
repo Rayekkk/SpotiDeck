@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 import { callable } from '@decky/api';
-import type { UpdateCheck, UpdateDownload } from '@rayek/deckykit/frontend/about';
+import type { UpdateChannel, UpdateCheck, UpdateDownload } from '@rayek/deckykit/frontend/about';
 import { settle, type Result } from '@rayek/deckykit/frontend/result';
 import { common } from './texts';
 import type { Client, Connection, Device, LibraryKind, Media, MediaKind, Page, PageOffset, PasteSession, PlaylistMutation, Snapshot } from './types';
@@ -36,8 +36,8 @@ const pasteStart = callable<[], Answer<{ paste: PasteSession }>>('paste_start');
 const pasteCancel = callable<[], Answer>('paste_cancel');
 const disconnect = callable<[], Answer>('disconnect');
 const player = callable<[action: string, key?: string], Answer>('player');
-const updatesCheck = callable<[], UpdateCheck>('updates_check');
-const updatesDownload = callable<[version: string], UpdateDownload>('updates_download');
+const updatesCheck = callable<[channel?: UpdateChannel], UpdateCheck>('updates_check');
+const updatesDownload = callable<[version: string, channel?: UpdateChannel], UpdateDownload>('updates_download');
 
 async function answer<T>(call: Promise<Answer<T>>): Promise<Answer<T>> {
   const result = await settle(call);
@@ -58,8 +58,8 @@ function timed<T>(call: Promise<T>, ms: number): Promise<T> {
 }
 
 export const client: Client = {
-  updatesCheck: () => settle(updatesCheck()),
-  updatesDownload: version => settle(updatesDownload(version)),
+  updatesCheck: channel => settle(updatesCheck(channel)),
+  updatesDownload: (version, channel) => settle(updatesDownload(version, channel)),
   snapshot: () => timed(state(getState()), STATE_TIMEOUT),
   library: async (kind, offset = 0) => (await answer(library(kind, offset))).page!,
   search: async (query, kind, offset = 0) => (await answer(search(query, kind, offset))).page!,

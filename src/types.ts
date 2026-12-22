@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
-import type { UpdateCheck, UpdateDownload } from '@rayek/deckykit/frontend/about';
+import type { UpdateChannel, UpdateCheck, UpdateDownload } from '@rayek/deckykit/frontend/about';
 
 export type MediaKind = 'track' | 'playlist' | 'album' | 'artist' | 'show' | 'episode';
 export type LibraryKind = 'playlists' | 'albums' | 'liked' | 'artists' | 'shows' | 'episodes' | 'recent' | 'top_tracks' | 'top_artists' | 'pinned';
@@ -52,8 +52,8 @@ export interface Snapshot {
 }
 /** The panel's view of the backend. A change answers with the new state, which replaces the shown one. */
 export interface Client {
-  updatesCheck(): Promise<UpdateCheck>;
-  updatesDownload(version: string): Promise<UpdateDownload>;
+  updatesCheck(channel?: UpdateChannel): Promise<UpdateCheck>;
+  updatesDownload(version: string, channel?: UpdateChannel): Promise<UpdateDownload>;
   snapshot(): Promise<Snapshot>;
   library(kind: LibraryKind, offset?: PageOffset): Promise<Page>;
   search(query: string, kind: MediaKind, offset?: PageOffset): Promise<Page>;

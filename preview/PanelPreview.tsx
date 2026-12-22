@@ -10,7 +10,7 @@ export function PanelPreview() {
   const [mode, setMode] = useState('connected');
   const [width, setWidth] = useState(340);
   const client = useMemo(() => previewClient(mode === 'connected'), [mode]);
-  const updates = useMemo(() => new UpdateController({ check: client.updatesCheck, download: client.updatesDownload }), [client]);
+  const updates = useMemo(() => new UpdateController({ check: client.updatesCheck, download: client.updatesDownload, channels: true }), [client]);
   useEffect(() => () => updates.dispose(), [updates]);
   return <div className="preview-layout">
     <p className="preview-caption">Podgląd panelu QAM · przykładowe dane · bez dźwięku</p>

@@ -18,7 +18,7 @@ vi.mock('qrcode', () => ({ default: { toDataURL: encode } }));
 const sessions: UpdateController[] = [];
 afterEach(() => { cleanup(); vi.useRealTimers(); sessions.splice(0).forEach(updates => updates.dispose()); });
 const updater = (client: ReturnType<typeof previewClient>) => {
-  const updates = new UpdateController({ check: client.updatesCheck, download: client.updatesDownload });
+  const updates = new UpdateController({ check: client.updatesCheck, download: client.updatesDownload, channels: true });
   sessions.push(updates);
   return updates;
 };

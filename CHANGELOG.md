@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### ✨ Added
+
+- **Updates:** **Update channel** in About, Stable or Beta. Beta also offers test versions before their full release.
+
 ### 🔧 Changed
 
 - **Search:** recent searches that differ only in special letters, such as `straße` and `STRASSE`, count as two.

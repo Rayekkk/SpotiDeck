@@ -11,7 +11,7 @@ use std::rc::Rc;
 use dk::Error;
 use dk::plugin::{error, info, warn};
 use dk::rpc::{Ready, ok, with};
-use dk::update::{Config, Updates};
+use dk::update::{Channel, Config, Updates};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -286,14 +286,17 @@ impl Spotideck {
     }
 
     /// The panel decides when a check is due, so each one counts as a click (cached for 2 s only).
-    pub async fn updates_check(self: Rc<Self>, (): ()) -> Result<Value, Error> {
-        Ok(self.updates()?.check(true).await)
+    pub async fn updates_check(self: Rc<Self>, (channel,): (Channel,)) -> Result<Value, Error> {
+        Ok(self.updates()?.check_in(channel, true).await)
     }
 
-    pub async fn updates_download(self: Rc<Self>, (version,): (String,)) -> Result<Value, Error> {
+    pub async fn updates_download(
+        self: Rc<Self>,
+        (version, channel): (String, Channel),
+    ) -> Result<Value, Error> {
         let updates = self.updates()?;
         info!("SpotiDeck request: updates_download");
-        Ok(updates.download(&version).await)
+        Ok(updates.download_from(channel, &version).await)
     }
 
     pub async fn unload(&self) {
