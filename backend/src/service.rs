@@ -388,7 +388,7 @@ impl Service {
 
     /// Select the local receiver after the user explicitly starts its player.
     pub fn start_auto_select(self: &Rc<Self>) {
-        if self.player.kind() == Engine::Flatpak && !truthy(&self.player.owned_device_id()) {
+        if self.player.kind() == Engine::Flatpak && self.player.owned_device_id().is_none() {
             return; // the first link needs real desktop playback, not a guessed device name
         }
         if self.closed.get() {
@@ -1160,7 +1160,7 @@ impl Service {
             && !truthy(field(&current, "playing"));
         self.cancel_device_selection().await;
         let epoch = self.spotify.epoch();
-        let owned = self.player.owned_device_id();
+        let owned = json!(self.player.owned_device_id());
         let local = crate::py::eq(value, &owned) || value == self.local_device();
         if local {
             let weak = Rc::downgrade(self);
@@ -1767,7 +1767,7 @@ impl Service {
     }
 
     pub async fn devices(self: &Rc<Self>) -> Result<Vec<Value>, Error> {
-        let own = self.player.owned_device_id();
+        let own = json!(self.player.owned_device_id());
         let local_ready = truthy(field(&self.player.status(), "ready"));
         let this = self.clone();
         let loaded = self
@@ -1799,10 +1799,7 @@ impl Service {
             {
                 Some(found) => found["active"] = json!(active),
                 None => {
-                    let name = match self.local_device() == crate::flatpak::LOCAL {
-                        true => self.player.device_name(),
-                        false => json!("SpotiDeck"),
-                    };
+                    let name = self.player.device_name();
                     values.insert(
                         0,
                         json!({"id": local_id, "name": name, "type": "Computer", "active": active,

@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use dk::Error;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 pub const SPOTIFY_ERROR: &str = "SpotifyError";
 
@@ -54,18 +54,6 @@ pub fn retry_after(e: &Error) -> i64 {
             .unwrap_or(0),
         false => 0,
     }
-}
-
-/// Whether Python would catch this as a `ValueError` (its JSON and Unicode subclasses too).
-pub fn is_value_error(e: &Error) -> bool {
-    [
-        "ValueError",
-        "JSONDecodeError",
-        "UnicodeError",
-        "UnicodeDecodeError",
-        "UnicodeEncodeError",
-    ]
-    .contains(&e.name())
 }
 
 /// A `TypeError` with Python's text.
@@ -138,34 +126,6 @@ pub fn get<'a>(map: &'a Value, key: &str) -> &'a Value {
 /// `a or b`.
 pub fn or<'a>(a: &'a Value, b: &'a Value) -> &'a Value {
     if crate::py::truthy(a) { a } else { b }
-}
-
-/// `(data or {})`: the object, or an empty one for anything falsy; `None` for a truthy non-object (Python would fail
-/// on `.get`), which callers treat as Python's AttributeError.
-pub fn or_empty(value: &Value) -> Option<&Map<String, Value>> {
-    static EMPTY: OnceLock<Map<String, Value>> = OnceLock::new();
-    match value {
-        Value::Object(map) => Some(map),
-        v if !crate::py::truthy(v) => Some(EMPTY.get_or_init(Map::new)),
-        _ => None,
-    }
-}
-
-/// `(value or {}).get(key)`: a truthy non-object has no `.get`, which Python reports as an AttributeError.
-pub fn oget<'a>(value: &'a Value, key: &str) -> Result<&'a Value, Error> {
-    static NULL: Value = Value::Null;
-    match or_empty(value) {
-        Some(map) => Ok(map.get(key).unwrap_or(&NULL)),
-        None => Err(attribute_error(value, "get")),
-    }
-}
-
-/// `AttributeError: '<type>' object has no attribute '<name>'`.
-pub fn attribute_error(value: &Value, name: &str) -> Error {
-    Error::new(
-        "AttributeError",
-        format!("'{}' object has no attribute '{name}'", type_name(value)),
-    )
 }
 
 /// `type(value).__name__`.
@@ -469,11 +429,6 @@ pub(crate) mod tests {
     fn values_behave_like_pythons() {
         assert_eq!(int(&json!(true)), None);
         assert_eq!(int(&json!(3)), Some(3));
-        assert_eq!(
-            oget(&json!(5), "a").unwrap_err().message(),
-            "'int' object has no attribute 'get'"
-        );
-        assert_eq!(oget(&json!(null), "a").unwrap(), &Value::Null);
         assert_eq!(strip_bytes(b" \n{}\t"), b"{}");
         assert_eq!(token_urlsafe(32).len(), 43);
         assert_eq!(

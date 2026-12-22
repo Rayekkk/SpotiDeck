@@ -6,13 +6,12 @@
 //! The app is the user's own: it keeps running when SpotiDeck stops.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::py::truthy;
 use dk::Error;
+use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -21,7 +20,7 @@ use tokio::task::JoinHandle;
 use crate::audio::{GraphMonitor, Object, desktop_audio};
 use crate::media::{Item, List, LocalState, Maybe, PlayOptions, Position, Status};
 use crate::router::Engine;
-use crate::sp::{get, mono, now_ms, sp};
+use crate::sp::{mono, now_ms, sp};
 use crate::spotify::Spotify;
 use crate::store::Store;
 
@@ -42,7 +41,7 @@ type Ini = Vec<(String, Vec<(String, String)>)>;
 fn ini(text: &str, strict: bool) -> Option<Ini> {
     let mut sections: Vec<(String, Vec<(String, String)>)> = vec![];
     for line in text.lines() {
-        let trimmed = crate::py::strip(line);
+        let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
             continue;
         }
@@ -69,8 +68,8 @@ fn ini(text: &str, strict: bool) -> Option<Ini> {
         }
         let (_, values) = sections.last_mut()?; // a line before any section header
         let at = trimmed.find(['=', ':'])?;
-        let key = crate::py::strip(&trimmed[..at]).to_lowercase();
-        let value = crate::py::strip(&trimmed[at + 1..]).to_owned();
+        let key = trimmed[..at].trim().to_lowercase();
+        let value = trimmed[at + 1..].trim().to_owned();
         match values.iter_mut().find(|(k, _)| *k == key) {
             Some(_) if strict => return None,
             Some(entry) => entry.1 = value,
@@ -125,7 +124,7 @@ pub fn running_instance(runtime_dir: &Path, proc_root: &Path) -> Option<String> 
         };
         if pid.is_ascii() && !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) {
             let comm = std::fs::read_to_string(proc_root.join(&pid).join("comm"));
-            if comm.is_ok_and(|c| crate::py::strip(&c) == "bwrap") {
+            if comm.is_ok_and(|c| c.trim() == "bwrap") {
                 return Some(name);
             }
         }
@@ -149,8 +148,8 @@ fn display_environment() -> Vec<(String, String)> {
             }
             let path = proc.path();
             let owned = std::fs::metadata(&path).is_ok_and(|m| m.uid() == uid);
-            let steam = std::fs::read_to_string(path.join("comm"))
-                .is_ok_and(|c| crate::py::strip(&c) == "steam");
+            let steam =
+                std::fs::read_to_string(path.join("comm")).is_ok_and(|c| c.trim() == "steam");
             if !owned || !steam {
                 continue;
             }
@@ -202,14 +201,86 @@ pub fn unpack(value: Value) -> Value {
     }
 }
 
-/// The number itself (int or float) when it is finite, else None.
-fn finite(value: &Value) -> Option<f64> {
-    crate::sp::real(value).filter(|f| f.is_finite())
+/// The MPRIS properties that are read here.
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct Mpris {
+    playback_status: Maybe<String>,
+    loop_status: Maybe<String>,
+    shuffle: Maybe<bool>,
+    volume: Maybe<f64>,
+    /// In microseconds.
+    position: Maybe<f64>,
+    can_control: Maybe<bool>,
+    can_pause: Maybe<bool>,
+    can_play: Maybe<bool>,
+    can_seek: Maybe<bool>,
+    can_go_next: Maybe<bool>,
+    can_go_previous: Maybe<bool>,
+    metadata: Maybe<Metadata>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+struct Metadata {
+    #[serde(rename = "xesam:url")]
+    url: Maybe<String>,
+    #[serde(rename = "xesam:title")]
+    title: Maybe<String>,
+    #[serde(rename = "xesam:artist")]
+    artist: List<String>,
+    #[serde(rename = "mpris:artUrl")]
+    cover: Maybe<String>,
+    /// In microseconds.
+    #[serde(rename = "mpris:length")]
+    length: Maybe<f64>,
+    #[serde(rename = "mpris:trackid")]
+    track_id: Maybe<String>,
+}
+
+impl Mpris {
+    fn playing(&self) -> bool {
+        self.playback_status.as_deref() == Some("Playing")
+    }
+
+    /// The Spotify address of what plays.
+    fn uri(&self) -> Option<String> {
+        track_uri(self.metadata.as_ref()?.url.as_deref()?)
+    }
+
+    fn position_ms(&self) -> f64 {
+        self.position.unwrap_or(0.0) / 1000.0
+    }
+}
+
+/// What the account itself plays, of the panel's playback.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Remote {
+    playing: Maybe<bool>,
+    progress: Maybe<f64>,
+    track: Maybe<RemoteTrack>,
+    device: Maybe<RemoteDevice>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RemoteTrack {
+    uri: Maybe<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RemoteDevice {
+    id: Maybe<String>,
+    name: Maybe<String>,
+    #[serde(rename = "type")]
+    kind: Maybe<String>,
+    active: Maybe<bool>,
 }
 
 /// A Spotify track or episode from an MPRIS url.
-pub fn track_uri(value: &Value) -> Option<String> {
-    let text = value.as_str()?;
+pub fn track_uri(text: &str) -> Option<String> {
     let rest = text
         .strip_prefix("spotify:")
         .or_else(|| text.strip_prefix("https://open.spotify.com/"))?;
@@ -225,54 +296,44 @@ pub fn track_uri(value: &Value) -> Option<String> {
 }
 
 /// The MPRIS properties as the local player's state.
-pub fn convert_state(props: &Value, name: &str, revision: i64, received: f64) -> LocalState {
-    let meta = crate::sp::or_empty(get(props, "Metadata"))
-        .cloned()
-        .unwrap_or_default();
-    let meta = Value::Object(meta);
-    let uri = track_uri(get(&meta, "xesam:url"));
-    let duration = (finite(get(&meta, "mpris:length")).unwrap_or(0.0) / 1000.0).max(0.0);
+pub fn convert_state(props: &Mpris, name: &str, revision: i64, received: f64) -> LocalState {
+    let meta = props.metadata.clone().0.unwrap_or_default();
+    let duration = (meta.length.unwrap_or(0.0) / 1000.0).max(0.0);
+    let uri = props.uri();
     let item = uri.and_then(|uri| {
         Item::playing(
             &uri,
-            &Maybe::read(get(&meta, "xesam:title").clone()),
-            &List::read(get(&meta, "xesam:artist").clone()),
-            Maybe::read(get(&meta, "mpris:artUrl").clone()),
+            &meta.title,
+            &meta.artist,
+            meta.cover.clone(),
             duration,
         )
     });
-    let playing = get(props, "PlaybackStatus") == "Playing";
-    let mut progress = (finite(get(props, "Position")).unwrap_or(0.0) / 1000.0).max(0.0);
+    let playing = props.playing();
+    let mut progress = props.position_ms().max(0.0);
     if playing {
         progress += (mono() - received).max(0.0) * 1000.0;
     }
     if duration != 0.0 {
         progress = duration.min(progress);
     }
-    let mut available = BTreeMap::new();
-    for (prop, action) in [
-        ("CanPause", "pause"),
-        ("CanPlay", "play"),
-        ("CanSeek", "seek"),
-        ("CanGoNext", "skip_next"),
-        ("CanGoPrevious", "skip_prev"),
-    ] {
-        if get(props, prop) == &json!(true) {
-            available.insert(action.to_owned(), IgnoredAny);
-        }
-    }
-    if props.get("Shuffle").is_some() {
-        available.insert("shuffle".into(), IgnoredAny);
-    }
-    if props.get("LoopStatus").is_some() {
-        available.insert("set_repeat".into(), IgnoredAny);
-    }
-    let volume = finite(get(props, "Volume")).unwrap_or(0.0).clamp(0.0, 1.0);
-    let repeat = match get(props, "LoopStatus").as_str() {
+    let available = [
+        (props.can_pause.unwrap_or(false), "pause"),
+        (props.can_play.unwrap_or(false), "play"),
+        (props.can_seek.unwrap_or(false), "seek"),
+        (props.can_go_next.unwrap_or(false), "skip_next"),
+        (props.can_go_previous.unwrap_or(false), "skip_prev"),
+        (props.shuffle.is_some(), "shuffle"),
+        (props.loop_status.is_some(), "set_repeat"),
+    ];
+    let available = available.into_iter().filter(|(can, _)| *can);
+    let available = available.map(|(_, action)| (action.to_owned(), IgnoredAny));
+    let repeat = match props.loop_status.as_deref() {
         Some("Track") => "track",
         Some("Playlist") => "context",
         _ => "off",
     };
+    let volume = props.volume.unwrap_or(0.0).clamp(0.0, 1.0);
     let volume = (volume * 100.0).round_ties_even() as i64;
     LocalState {
         is_active: Maybe(Some(true)),
@@ -285,10 +346,10 @@ pub fn convert_state(props: &Value, name: &str, revision: i64, received: f64) ->
         volume: Maybe(Some(volume.into())),
         position: Maybe(Some(Position::now(progress, 0.0))),
         options: Maybe(Some(PlayOptions {
-            shuffle: Maybe(Some(truthy(get(props, "Shuffle")))),
+            shuffle: Maybe(Some(props.shuffle.unwrap_or(false))),
             repeat: Maybe(Some(repeat.to_owned())),
         })),
-        available_actions: Maybe(Some(available)),
+        available_actions: Maybe(Some(available.collect())),
         device_name: name.to_owned(),
         source: Engine::Flatpak,
         received_at: now_ms(),
@@ -304,7 +365,7 @@ pub struct FlatpakPlayer {
     pub error: RefCell<Option<String>>,
     owner: RefCell<Option<String>>,
     instance: RefCell<Option<String>>,
-    props: RefCell<Value>,
+    props: RefCell<Mpris>,
     received: Cell<f64>,
     revision: Cell<i64>,
     audio_running: Cell<bool>,
@@ -317,34 +378,22 @@ pub struct FlatpakPlayer {
     graph_opened: Cell<Option<f64>>,
     lock: Mutex<()>,
     pub api: RefCell<Option<Rc<Spotify>>>,
-    /// The desktop's Spotify Connect device ID once linked (any JSON value Spotify gave, as 2.x kept it).
-    connect_id: RefCell<Value>,
-    pub device_name: RefCell<Value>,
+    /// The desktop's Spotify Connect device ID once linked.
+    connect_id: RefCell<Option<String>>,
+    pub device_name: RefCell<String>,
     closed: Cell<bool>,
 }
 
-fn valid_connect_id(value: &Value) -> Value {
-    match value.as_str() {
-        Some(id)
-            if crate::sp::full_match(id, 1, 128, |b| {
-                b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
-            }) =>
-        {
-            value.clone()
-        }
-        _ => Value::Null,
-    }
+fn valid_connect_id(id: &str) -> bool {
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    crate::sp::full_match(id, 1, 128, allowed)
 }
 
 impl FlatpakPlayer {
     pub fn new(store: Rc<Store>) -> Rc<Self> {
-        let connect_id = valid_connect_id(&store.get("flatpak_device_id"));
-        let name = store.get("flatpak_device_name");
-        let device_name = if truthy(&name) {
-            name
-        } else {
-            json!("Spotify (Flatpak)")
-        };
+        let connect_id = Maybe::<String>::read(store.get("flatpak_device_id")).0;
+        let name = Maybe::<String>::read(store.get("flatpak_device_name"));
+        let device_name = name.text().unwrap_or("Spotify (Flatpak)").to_owned();
         Rc::new(Self {
             supported: cfg!(target_os = "linux")
                 && dk::process::which("flatpak").is_some()
@@ -354,7 +403,7 @@ impl FlatpakPlayer {
             error: RefCell::new(None),
             owner: RefCell::new(None),
             instance: RefCell::new(None),
-            props: RefCell::new(json!({})),
+            props: RefCell::new(Mpris::default()),
             received: Cell::new(0.0),
             revision: Cell::new(0),
             audio_running: Cell::new(false),
@@ -367,13 +416,13 @@ impl FlatpakPlayer {
             graph_opened: Cell::new(None),
             lock: Mutex::new(()),
             api: RefCell::new(None),
-            connect_id: RefCell::new(connect_id),
+            connect_id: RefCell::new(connect_id.filter(|id| valid_connect_id(id))),
             device_name: RefCell::new(device_name),
             closed: Cell::new(false),
         })
     }
 
-    /// `_run(*args, timeout, check)`: (exit code, stdout).
+    /// The exit code and the output; `check` refuses a failed program.
     async fn run(&self, args: &[&str], timeout: f64, check: bool) -> Result<(i32, Vec<u8>), Error> {
         // The user's session bus, and the system's libraries.
         let env = dk::process::session_env(&[("LC_ALL", "C.UTF-8")]);
@@ -388,13 +437,13 @@ impl FlatpakPlayer {
         .await;
         let done = match done {
             Ok(done) => done,
-            Err(e) if e.name() == "TimeoutExpired" => {
+            Err(e) if e.name() == dk::process::TIMED_OUT => {
                 return Err(sp(
                     "Spotify desktop did not respond in time.",
                     "local_unavailable",
                 ));
             }
-            Err(e) => return Err(e), // the program could not start: an OSError, as 2.x raised it
+            Err(e) => return Err(e), // the program could not start
         };
         if done.stdout.len() > 2 * 1024 * 1024 || done.stderr.len() > 65536 {
             return Err(sp(
@@ -411,6 +460,7 @@ impl FlatpakPlayer {
         Ok((done.returncode, done.stdout))
     }
 
+    /// Call a method and give what busctl prints.
     async fn bus(
         &self,
         destination: &str,
@@ -418,7 +468,7 @@ impl FlatpakPlayer {
         interface: &str,
         method: &str,
         args: &[&str],
-    ) -> Result<Value, Error> {
+    ) -> Result<Vec<u8>, Error> {
         let mut argv = vec![
             "busctl",
             "--user",
@@ -431,29 +481,32 @@ impl FlatpakPlayer {
             method,
         ];
         argv.extend_from_slice(args);
-        let (_, output) = self.run(&argv, 5.0, true).await?;
-        if crate::sp::strip_bytes(&output).is_empty()
-            && [
-                "Play",
-                "Pause",
-                "Next",
-                "Previous",
-                "Set",
-                "SetPosition",
-                "Raise",
-            ]
-            .contains(&method)
-        {
-            return Ok(json!([])); // a successful void method prints nothing
-        }
-        crate::sp::json_of(&output)
-            .map(unpack)
-            .map_err(|_| sp("Spotify returned an invalid desktop response.", "player"))
+        Ok(self.run(&argv, 5.0, true).await?.1)
+    }
+
+    /// The first value a method answers, null without one.
+    async fn ask(
+        &self,
+        destination: &str,
+        object: &str,
+        interface: &str,
+        method: &str,
+        args: &[&str],
+    ) -> Result<Value, Error> {
+        let output = self
+            .bus(destination, object, interface, method, args)
+            .await?;
+        let answer = crate::sp::json_of(&output)
+            .map_err(|_| sp("Spotify returned an invalid desktop response.", "player"))?;
+        Ok(match unpack(answer) {
+            Value::Array(values) => values.into_iter().next().unwrap_or(Value::Null),
+            _ => Value::Null,
+        })
     }
 
     async fn bus_owner(&self) -> Result<String, Error> {
-        let data = self
-            .bus(
+        let owner = self
+            .ask(
                 "org.freedesktop.DBus",
                 "/org/freedesktop/DBus",
                 "org.freedesktop.DBus",
@@ -461,28 +514,20 @@ impl FlatpakPlayer {
                 &["s", BUS],
             )
             .await?;
-        let owner = data
-            .as_array()
-            .and_then(|l| l.first())
-            .and_then(Value::as_str);
-        let valid = owner.is_some_and(|o| {
-            o.strip_prefix(':')
-                .and_then(|r| r.split_once('.'))
-                .is_some_and(|(a, b)| {
-                    !a.is_empty()
-                        && !b.is_empty()
-                        && a.chars().chain(b.chars()).all(|c| c.is_ascii_digit())
-                })
-        });
-        match owner.filter(|_| valid) {
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let valid = |owner: &&str| {
+            let parts = owner.strip_prefix(':').and_then(|o| o.split_once('.'));
+            parts.is_some_and(|(a, b)| digits(a) && digits(b))
+        };
+        match owner.as_str().filter(valid) {
             Some(owner) => Ok(owner.to_owned()),
             None => Err(sp("Cannot identify Spotify desktop.", "local_unavailable")),
         }
     }
 
     async fn verify_owner(&self, owner: &str) -> Result<(), Error> {
-        let data = self
-            .bus(
+        let pid = self
+            .ask(
                 "org.freedesktop.DBus",
                 "/org/freedesktop/DBus",
                 "org.freedesktop.DBus",
@@ -490,22 +535,7 @@ impl FlatpakPlayer {
                 &["s", owner],
             )
             .await?;
-        let pid = match &data {
-            Value::Array(list) if !list.is_empty() => list[0].clone(),
-            Value::Array(_) => return Err(Error::new("IndexError", "list index out of range")),
-            Value::String(s) if !s.is_empty() => {
-                Value::String(s.chars().next().expect("not empty").into())
-            }
-            Value::String(_) => return Err(Error::new("IndexError", "string index out of range")),
-            Value::Object(_) => return Err(Error::new("KeyError", "0")),
-            other => {
-                return Err(crate::sp::type_error(format!(
-                    "'{}' object is not subscriptable",
-                    crate::sp::type_name(other)
-                )));
-            }
-        };
-        let Some(pid) = crate::sp::int(&pid).filter(|p| *p > 1) else {
+        let Some(pid) = pid.as_i64().filter(|p| *p > 1) else {
             return Err(sp("Cannot identify Spotify desktop.", "player"));
         };
         let proc = PathBuf::from(format!("/proc/{pid}"));
@@ -536,23 +566,22 @@ impl FlatpakPlayer {
         }
         match self.run(&["flatpak", "info", APP], 5.0, false).await {
             Ok((code, _)) => self.installed.set(code == 0),
-            Err(e) if crate::sp::is_sp(&e) || e.is_os() => {
+            Err(_) => {
                 *self.error.borrow_mut() =
                     Some("Could not check the Spotify Flatpak installation.".into());
             }
-            Err(_) => {}
         }
     }
 
     fn controllable(&self) -> bool {
         self.owner.borrow().is_some()
-            && truthy(get(&self.props.borrow(), "CanControl"))
+            && self.props.borrow().can_control.unwrap_or(false)
             && mono() - self.received.get() < 5.0
     }
 
     pub fn status(&self) -> Value {
         let ready = self.controllable();
-        let linked = truthy(&self.connect_id.borrow());
+        let linked = self.connect_id.borrow().is_some();
         json!({"engine": "flatpak", "installed": self.installed.get(), "running": self.instance.borrow().is_some(),
                "hasKey": true, "paired": linked, "linked": linked,
                "supported": self.supported, "ready": ready, "wsConnected": ready,
@@ -569,66 +598,54 @@ impl FlatpakPlayer {
         self.local_active().then(|| {
             convert_state(
                 &self.props.borrow(),
-                self.device_name.borrow().as_str().unwrap_or(""),
+                &self.device_name.borrow(),
                 self.revision.get(),
                 self.received.get(),
             )
         })
     }
 
-    pub fn owned_device_id(&self) -> Value {
+    pub fn owned_device_id(&self) -> Option<String> {
         self.connect_id.borrow().clone()
     }
 
     pub fn observe_remote(&self, state: &Value) -> Result<(), Error> {
-        let active = crate::sp::or(
-            crate::sp::oget(crate::sp::or(state, &json!({})), "device")?,
-            &json!({}),
-        )
-        .clone();
-        if !truthy(crate::sp::oget(&active, "active")?) {
+        let remote = Remote::deserialize(state).unwrap_or_default();
+        let Some(device) = remote.device.as_ref().filter(|d| *d.active == Some(true)) else {
             return Ok(());
-        }
-        let props = self.props.borrow().clone();
-        let meta = crate::sp::or(get(&props, "Metadata"), &json!({})).clone();
-        let uri = track_uri(crate::sp::oget(&meta, "xesam:url")?);
-        let active_id = get(&active, "id").clone();
-        let connect = self.connect_id.borrow().clone();
-        // Bind the desktop's Connect ID only when its real output and its current Connect track agree; never by a
-        // display name, nor by Soloist's audio.
-        let matches = || -> Result<bool, Error> {
-            let track = crate::sp::or(crate::sp::oget(state, "track")?, &json!({})).clone();
-            let position = finite(get(&props, "Position")).unwrap_or(0.0) / 1000.0;
-            Ok(truthy(get(state, "playing"))
-                && uri.is_some()
-                && crate::sp::oget(&track, "uri")?.as_str() == uri.as_deref()
-                && (position - finite(get(state, "progress")).unwrap_or(0.0)).abs() < 5000.0
-                && get(&active, "type") == "Computer"
-                && !active_id.is_null()
-                && active_id != json!(LOCAL))
         };
-        if !truthy(&connect)
+        let active_id = device.id.text();
+        let props = self.props.borrow().clone();
+        let linked = self.connect_id.borrow().is_some();
+        if !linked
             && self.audio_running.get()
-            && get(&props, "PlaybackStatus") == "Playing"
-            && matches()?
+            && props.playing()
+            && let Some(id) = active_id.filter(|id| *id != LOCAL)
         {
-            let Some(name) = active.get("name").cloned() else {
-                return Err(Error::new("KeyError", "'name'"));
-            };
-            if !crate::py::eq(&connect, &active_id) {
+            // Bind the desktop's Connect ID only when its real output and its current Connect track agree; never by a
+            // display name, nor by Soloist's audio.
+            let uri = remote.track.as_ref().and_then(|track| track.uri.clone().0);
+            let apart = props.position_ms() - remote.progress.unwrap_or(0.0);
+            if *remote.playing == Some(true)
+                && uri.is_some()
+                && uri == props.uri()
+                && apart.abs() < 5000.0
+                && device.kind.as_deref() == Some("Computer")
+            {
+                let name = device.name.text().unwrap_or("Spotify (Flatpak)");
                 self.store.update(&[
-                    ("flatpak_device_id", active_id.clone()),
-                    ("flatpak_device_name", name.clone()),
+                    ("flatpak_device_id", json!(id)),
+                    ("flatpak_device_name", json!(name)),
                 ])?;
+                *self.connect_id.borrow_mut() = Some(id.to_owned());
+                *self.device_name.borrow_mut() = name.to_owned();
             }
-            *self.connect_id.borrow_mut() = active_id.clone();
-            *self.device_name.borrow_mut() = name;
         }
-        let connect = self.connect_id.borrow().clone();
-        let is_ours = crate::py::eq(&active_id, &connect);
-        self.active_hint.set(truthy(&connect) && is_ours);
+        let connect = self.connect_id.borrow();
+        let ours = connect.is_some() && connect.as_deref() == active_id;
+        self.active_hint.set(ours);
         self.remote_observed.set(mono());
-        self.remote_other.set(truthy(&connect) && !is_ours);
+        self.remote_other.set(connect.is_some() && !ours);
         Ok(())
     }
 
@@ -646,7 +663,7 @@ impl FlatpakPlayer {
         *self.instance.borrow_mut() = instance.clone();
         if instance.is_none() {
             *self.owner.borrow_mut() = None;
-            *self.props.borrow_mut() = json!({});
+            *self.props.borrow_mut() = Mpris::default();
             self.active_hint.set(false);
             self.audio_running.set(false);
             self.close_graph();
@@ -664,8 +681,8 @@ impl FlatpakPlayer {
             owner = Some(found);
         }
         let owner = owner.expect("set above");
-        let values = self
-            .bus(
+        let props = self
+            .ask(
                 &owner,
                 OBJECT,
                 "org.freedesktop.DBus.Properties",
@@ -673,19 +690,16 @@ impl FlatpakPlayer {
                 &["s", INTERFACE],
             )
             .await?;
-        let props = match values.as_array().and_then(|l| l.first()) {
-            Some(first) if first.is_object() => first.clone(),
-            _ => {
-                return Err(sp(
-                    "Spotify returned invalid playback properties.",
-                    "player",
-                ));
-            }
-        };
+        if !props.is_object() {
+            return Err(sp(
+                "Spotify returned invalid playback properties.",
+                "player",
+            ));
+        }
         let graph = self.audio_graph().await?;
         self.audio_running.set(desktop_audio(&graph));
         *self.owner.borrow_mut() = Some(owner);
-        *self.props.borrow_mut() = props;
+        *self.props.borrow_mut() = Maybe::read(props).0.unwrap_or_default();
         self.received.set(mono());
         self.revision.set(self.revision.get() + 1);
         *self.error.borrow_mut() = None;
@@ -731,11 +745,11 @@ impl FlatpakPlayer {
             if let Err(e) = result {
                 // odd bus output must not end the loop until the next Start
                 *self.owner.borrow_mut() = None;
-                *self.error.borrow_mut() =
-                    match crate::sp::is_sp(&e) && self.instance.borrow().is_some() {
-                        true => Some(e.message().to_owned()),
-                        false => None,
-                    };
+                *self.error.borrow_mut() = match e.is_refusal() && self.instance.borrow().is_some()
+                {
+                    true => Some(e.message().to_owned()),
+                    false => None,
+                };
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
@@ -760,7 +774,7 @@ impl FlatpakPlayer {
         {
             let _lock = self.lock.lock().await;
             match self.refresh().await {
-                Err(e) if !crate::sp::is_sp(&e) => return Err(e),
+                Err(e) if !e.is_refusal() => return Err(e),
                 _ => {}
             }
             if self.instance.borrow().is_none() {
@@ -770,9 +784,8 @@ impl FlatpakPlayer {
                     let (_, data) = self
                         .run(&["systemctl", "--user", "show-environment"], 5.0, false)
                         .await?;
-                    let data = String::from_utf8(data).map_err(|_| {
-                        Error::new("UnicodeDecodeError", "'utf-8' codec can't decode")
-                    })?;
+                    let data = String::from_utf8(data)
+                        .map_err(|_| Error::other("systemctl gave no UTF-8 text"))?;
                     let mut found: Vec<(String, String)> = vec![];
                     for line in data.lines() {
                         let (key, value) = line.split_once('=').unwrap_or((line, ""));
@@ -865,7 +878,7 @@ impl FlatpakPlayer {
             // An explicit Stop or an engine switch closes only the instance seen.
             let _lock = self.lock.lock().await;
             match self.refresh().await {
-                Err(e) if !crate::sp::is_sp(&e) => return Err(e),
+                Err(e) if !e.is_refusal() => return Err(e),
                 _ => {} // the login window may not show MPRIS yet
             }
             let instance = self.instance.borrow().clone();
@@ -877,7 +890,7 @@ impl FlatpakPlayer {
             self.store.keep(&[("player_enabled", json!(false))])?;
         }
         *self.owner.borrow_mut() = None;
-        *self.props.borrow_mut() = json!({});
+        *self.props.borrow_mut() = Mpris::default();
         *self.instance.borrow_mut() = None;
         self.active_hint.set(false);
         self.audio_running.set(false);
@@ -900,7 +913,7 @@ impl FlatpakPlayer {
             ("flatpak_device_id", Value::Null),
             ("flatpak_device_name", Value::Null),
         ])?;
-        *self.connect_id.borrow_mut() = Value::Null;
+        *self.connect_id.borrow_mut() = None;
         Ok(())
     }
 
@@ -930,7 +943,7 @@ impl FlatpakPlayer {
         }
         let connect = self.connect_id.borrow().clone();
         let api = self.api.borrow().clone();
-        let (true, Some(api)) = (truthy(&connect), api) else {
+        let (Some(connect), Some(api)) = (connect, api) else {
             return Err(sp(
                 "Play a song on this computer in Spotify once to link its playback device.",
                 "player",
@@ -966,11 +979,7 @@ impl FlatpakPlayer {
         if self.bus_owner().await? != owner {
             return Err(unavailable());
         }
-        let real = || {
-            value
-                .as_f64()
-                .filter(|f| value.is_number() && f.is_finite())
-        };
+        let within = |max: f64| value.as_f64().filter(|v| (0.0..=max).contains(v));
         match command {
             "pause" | "next" | "previous" => {
                 let method = match command {
@@ -987,12 +996,8 @@ impl FlatpakPlayer {
             }
             "volume" | "shuffle" | "repeat" => {
                 let (prop, signature, data) = match (command, value) {
-                    ("volume", _) if real().is_some_and(|v| (0.0..=100.0).contains(&v)) => {
-                        let level = match value.as_i64().filter(|_| !value.is_f64()) {
-                            Some(i) => i as f64 / 100.0,
-                            None => real().expect("checked above") / 100.0,
-                        };
-                        ("Volume", "d", format!("{level:?}"))
+                    ("volume", _) if let Some(volume) = within(100.0) => {
+                        ("Volume", "d", format!("{:?}", volume / 100.0))
                     }
                     ("shuffle", Value::Bool(b)) => ("Shuffle", "b", b.to_string()),
                     ("repeat", Value::String(s))
@@ -1016,31 +1021,20 @@ impl FlatpakPlayer {
                 )
                 .await?;
             }
-            "seek" if real().is_some_and(|v| (0.0..=f64::from(i32::MAX)).contains(&v)) => {
+            "seek" if let Some(position) = within(f64::from(i32::MAX)) => {
                 let props = self.props.borrow().clone();
-                let track = crate::sp::or_empty(get(&props, "Metadata"))
-                    .and_then(|m| m.get("mpris:trackid").cloned())
-                    .unwrap_or(Value::Null);
-                let valid = track.as_str().is_some_and(|t| {
-                    t.starts_with('/')
-                        && t.len() > 1
-                        && t.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'/')
-                });
-                if !valid {
-                    return Err(sp("Spotify cannot seek this item.", "local_unavailable"));
-                }
-                let position = (real().expect("checked above") * 1000.0) as i64;
+                let track = props.metadata.0.and_then(|meta| meta.track_id.0);
+                let allowed = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'/';
+                let track = track
+                    .filter(|t| t.starts_with('/') && t.len() > 1 && t.bytes().all(allowed))
+                    .ok_or_else(|| sp("Spotify cannot seek this item.", "local_unavailable"))?;
+                let position = ((position * 1000.0) as i64).to_string();
                 self.write_bus(
                     &owner,
                     OBJECT,
                     INTERFACE,
                     "SetPosition",
-                    &[
-                        "ox",
-                        track.as_str().expect("checked above"),
-                        &position.to_string(),
-                    ],
+                    &["ox", &track, &position],
                 )
                 .await?;
             }
@@ -1051,11 +1045,8 @@ impl FlatpakPlayer {
                 ));
             }
         }
-        match self.refresh().await {
-            Err(e) if crate::sp::is_sp(&e) || e.is_os() || crate::sp::is_value_error(&e) => {
-                *self.owner.borrow_mut() = None; // a confirmed write is never sent again because its read-back failed
-            }
-            other => other?,
+        if self.refresh().await.is_err() {
+            *self.owner.borrow_mut() = None; // a confirmed write is never sent again because its read-back failed
         }
         Ok(())
     }
@@ -1067,15 +1058,14 @@ impl FlatpakPlayer {
         interface: &str,
         method: &str,
         args: &[&str],
-    ) -> Result<Value, Error> {
-        match self.bus(destination, object, interface, method, args).await {
-            Ok(v) => Ok(v),
-            Err(e) if crate::sp::is_sp(&e) || e.is_os() => Err(sp(
+    ) -> Result<(), Error> {
+        let done = self.bus(destination, object, interface, method, args).await;
+        done.map(drop).map_err(|_| {
+            sp(
                 "The desktop command could not be confirmed. Check playback before retrying.",
                 "local_uncertain",
-            )),
-            Err(e) => Err(e),
-        }
+            )
+        })
     }
 }
 
@@ -1092,30 +1082,30 @@ mod tests {
     use crate::sp::tests::{any_json, cut, few, generated, odd};
     use proptest::prelude::*;
 
+    fn mpris(props: Value) -> Mpris {
+        Maybe::read(props).0.unwrap_or_default()
+    }
+
     #[test]
     fn mpris_reads_like_2x() {
         assert_eq!(
-            track_uri(&json!(
-                "https://open.spotify.com/track/0123456789abcdefABCDEF"
-            ))
-            .as_deref(),
+            track_uri("https://open.spotify.com/track/0123456789abcdefABCDEF").as_deref(),
             Some("spotify:track:0123456789abcdefABCDEF")
         );
         assert_eq!(
-            track_uri(&json!("spotify:episode:0123456789abcdefABCDEF")).as_deref(),
+            track_uri("spotify:episode:0123456789abcdefABCDEF").as_deref(),
             Some("spotify:episode:0123456789abcdefABCDEF")
         );
-        assert_eq!(
-            track_uri(&json!("spotify:album:0123456789abcdefABCDEF")),
-            None
-        );
+        assert_eq!(track_uri("spotify:album:0123456789abcdefABCDEF"), None);
         assert_eq!(
             unpack(json!({"type": "a", "data": [{"type": "s", "data": ":1.2"}]})),
             json!([":1.2"])
         );
         let state = convert_state(
-            &json!({"PlaybackStatus": "Paused", "Volume": 0.625, "Position": 5000,
+            &mpris(
+                json!({"PlaybackStatus": "Paused", "Volume": 0.625, "Position": 5000,
                                           "Metadata": {"mpris:length": 0}, "Shuffle": false}),
+            ),
             "Spotify (Flatpak)",
             3,
             0.0,
@@ -1174,8 +1164,9 @@ mod tests {
         let store = Rc::new(Store::new(&dir.path().join("settings")).unwrap());
         let player = FlatpakPlayer::new(store.clone());
         player.audio_running.set(true);
-        *player.props.borrow_mut() = json!({"PlaybackStatus": "Playing", "Position": 30_000_000,
-            "Metadata": {"xesam:url": "https://open.spotify.com/track/0123456789abcdefABCDEF"}});
+        *player.props.borrow_mut() =
+            mpris(json!({"PlaybackStatus": "Playing", "Position": 30_000_000,
+            "Metadata": {"xesam:url": "https://open.spotify.com/track/0123456789abcdefABCDEF"}}));
         let remote = |track: &str, progress: i64, kind: &str| {
             json!({"playing": true, "progress": progress, "track": {"uri": format!("spotify:track:{track}")},
                    "device": {"id": "desk", "name": "Desk", "type": kind, "active": true}})
@@ -1187,12 +1178,12 @@ mod tests {
             remote(ours, 30_000, "Smartphone"),
         ] {
             player.observe_remote(&other).unwrap();
-            assert_eq!(player.owned_device_id(), Value::Null, "{other}");
+            assert_eq!(player.owned_device_id(), None, "{other}");
         }
         player
             .observe_remote(&remote(ours, 31_000, "Computer"))
             .unwrap();
-        assert_eq!(player.owned_device_id(), json!("desk"));
+        assert_eq!(player.owned_device_id().as_deref(), Some("desk"));
         assert_eq!(store.get("flatpak_device_id"), json!("desk"));
     }
 
@@ -1258,13 +1249,13 @@ mod tests {
             any in any_json(),
         ) {
             for props in [props, any] {
-                let state = convert_state(&props, "D", 1, mono());
+                let state = convert_state(&mpris(props), "D", 1, mono());
                 prop_assert!((0..=100).contains(&state.volume.as_ref().unwrap().as_i64().unwrap()));
                 let shown = state.playback(LOCAL);
                 let position = shown.progress.as_i64().unwrap();
                 prop_assert!(position >= 0);
                 if let Some(item) = shown.track {
-                    prop_assert_eq!(track_uri(&json!(item.uri)), Some(item.uri));
+                    prop_assert_eq!(track_uri(&item.uri), Some(item.uri));
                     let duration = item.duration.as_f64().unwrap();
                     prop_assert!(duration == 0.0 || position as f64 <= duration);
                 }
@@ -1273,7 +1264,7 @@ mod tests {
 
         #[test]
         fn only_whole_track_addresses_are_taken(
-            any in any_json(),
+            any in any::<String>(),
             before in "spotify:|https://open\\.spotify\\.com/|http://open\\.spotify\\.com/",
             kind in "track|episode|album|",
             id in "[a-zA-Z0-9]{21,23}",
@@ -1281,8 +1272,8 @@ mod tests {
             prop_assert_eq!(track_uri(&any), None);
             let good = !before.starts_with("http:") && ["track", "episode"].contains(&kind.as_str()) && id.len() == 22;
             let expected = good.then(|| format!("spotify:{kind}:{id}"));
-            prop_assert_eq!(track_uri(&json!(format!("{before}{kind}/{id}"))), expected);
-            prop_assert_eq!(track_uri(&json!(format!("{before}{kind}/{id}?si=x"))), None);
+            prop_assert_eq!(track_uri(&format!("{before}{kind}/{id}")), expected);
+            prop_assert_eq!(track_uri(&format!("{before}{kind}/{id}?si=x")), None);
         }
     }
 

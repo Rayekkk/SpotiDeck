@@ -124,21 +124,18 @@ impl Player {
         }
     }
 
-    pub fn owned_device_id(&self) -> Value {
+    pub fn owned_device_id(&self) -> Option<String> {
         match self.kind.get() {
             Engine::Flatpak => self.flatpak.owned_device_id(),
-            Engine::Soloist => self
-                .soloist
-                .owned_device_id()
-                .map_or(Value::Null, Value::String),
+            Engine::Soloist => self.soloist.owned_device_id(),
         }
     }
 
-    /// The name shown for the Flatpak app's device (`getattr(player, "device_name", ...)`).
-    pub fn device_name(&self) -> Value {
+    /// The name the panel shows for this device.
+    pub fn device_name(&self) -> String {
         match self.kind.get() {
             Engine::Flatpak => self.flatpak.device_name.borrow().clone(),
-            Engine::Soloist => json!("Spotify (Flatpak)"),
+            Engine::Soloist => "SpotiDeck".into(),
         }
     }
 
