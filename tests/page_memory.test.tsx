@@ -65,7 +65,7 @@ describe('Returning from a subpage', () => {
     await userEvent.click(await screen.findByRole('button', { name: 'Options for Night Drive' }));
     await userEvent.click(screen.getByRole('button', { name: 'Unpin collection' }));
     await screen.findByRole('button', { name: 'Pin collection' });
-    await userEvent.keyboard('{Escape}');
+    await userEvent.click(screen.getByRole('button', { name: 'Go back' }));
     await screen.findByText("Open a collection's Options and choose Pin collection to keep it here.");
     expect(screen.queryByRole('button', { name: 'Open Night Drive' })).toBeNull();
   });
