@@ -9,7 +9,7 @@
 ### 🔧 Changed
 
 **Player**
-- The Soloist player starts at the volume it had last on this handheld instead of always 50%.
+- In **Separate** the Soloist player starts at the volume you last had in that mode on this handheld, not always 50%.
 - The main page says why the player on this handheld stopped and how to pair it, and stops waiting when it has ended.
 
 **Volume**
@@ -57,13 +57,15 @@
 - Installing or updating the player on a full disk says to check free space instead of your connection.
 - **Start** and **Stop** work on a full disk too, instead of showing an error after the player started or stopped.
 - On a full disk the panel shows what the Spotify app (Flatpak) plays also before the app is linked, not an error.
+- The message that the player is still connecting goes away once it has connected, and the one to check your key once
+  you save a new key.
 - After Decky crashed while the player was on, the player starts again without restarting the device.
 - A playback command Spotify cannot do right now says so, instead of blaming Premium, your app or the playlist.
 
 **Balance**
 - A game gets its own volume back also after a volume change that failed or was cut short, instead of staying quiet.
-- A game gets its own volume back also when the player stops by itself while Spotify cannot be reached, or after your
-  sign-in ended.
+- A game gets its own volume back also when the player stops by itself while Spotify cannot be reached, and when it
+  stops or the music moves to another device after your sign-in ended.
 
 **Search**
 - Search shows its results on a full disk too; the search history is saved once there is space again.

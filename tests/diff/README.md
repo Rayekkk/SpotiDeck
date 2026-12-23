@@ -121,11 +121,14 @@ the cases (`soloist`, `local`, `app`, `switch`):
   playback until it was saved.
 - A small number reads `0.000032` in the account file and in what `pw-cli` gets, not `3.2e-05`: the same value.
 - In Balance mode a player that is not running gives the other apps their volume back at the panel's next read; 2.1.0
-  waited for Spotify's answer first, which never came without a network or an account.
-- The last volume of Soloist on this handheld is kept (`music_volume` in the account file) and is its
+  waited for Spotify's answer first, which never came without a network or an account. Without an account Soloist itself
+  tells that the music moved to another device, which gives it back too.
+- The last volume of Soloist on this handheld that was set in Separate is kept (`music_volume` in the account file) and is its
   `--initial-volume` in Separate; 2.1.0 always started it at 50.
 - Choosing Balance while music plays here takes the balance from the current volumes, never louder for the music; 2.1.0
   applied the saved one.
+- `selectionError` that the player is still connecting ends when it has connected, and `error` when a new key is saved;
+  2.1.0 kept both until the next start.
 - A sign-out gives the other apps their volume back in Separate too; 2.1.0 left them lowered.
 - A start stops waiting for the player when it ended for good; 2.1.0 waited two minutes and then said that it was still
   connecting.

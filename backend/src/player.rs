@@ -289,6 +289,8 @@ pub struct Soloist {
     stderr_task: RefCell<Option<JoinHandle<()>>>,
     recovery: RefCell<Option<JoinHandle<()>>>,
     recovering: Cell<bool>,
+    /// Not saved yet.
+    chosen_volume: Cell<Option<i64>>,
     wanted: Cell<bool>,
     generation: Cell<u64>,
     attempts: Cell<usize>,
@@ -318,6 +320,7 @@ impl Soloist {
             stderr_task: RefCell::new(None),
             recovery: RefCell::new(None),
             recovering: Cell::new(false),
+            chosen_volume: Cell::new(None),
             wanted: Cell::new(false),
             generation: Cell::new(0),
             attempts: Cell::new(0),
@@ -433,27 +436,42 @@ impl Soloist {
             }
             if let Command::SetVolume { volume } = command {
                 local.volume.set(Some(volume));
-                self.keep_volume(&local);
+                self.choose_volume(volume);
+                self.keep_volume();
             }
         }
         Ok(())
     }
 
-    /// The volume this player starts with next time. In Balance mode the balance decides it.
-    fn keep_volume(&self, local: &SoloistClient) {
-        let volume = local.volume.get().map(|volume| json!(volume));
-        if let Some(volume) = volume.filter(|v| *v != self.store.get("music_volume"))
-            && self.store.get("audio_mode") != json!("balance")
+    /// A volume of Separate is the user's choice, wherever it was set; the one of Balance is not.
+    fn choose_volume(&self, volume: i64) {
+        if self.store.get("audio_mode") != json!("balance") {
+            self.chosen_volume.set(Some(volume));
+        }
+    }
+
+    /// Saves the last chosen volume, with which this player starts next time.
+    fn keep_volume(&self) {
+        if let Some(volume) = self.chosen_volume.take().map(|volume| json!(volume))
+            && volume != self.store.get("music_volume")
         {
             self.store.keep(&[("music_volume", volume)]);
         }
     }
 
-    /// Takes the client of a player that ends, and keeps the volume it had, also one set on another device.
+    fn follow_volume(self: &Rc<Self>, local: &SoloistClient) {
+        let this = Rc::downgrade(self);
+        *local.on_volume.borrow_mut() = Some(Box::new(move |volume| {
+            if let Some(player) = this.upgrade() {
+                player.choose_volume(volume);
+            }
+        }));
+    }
+
+    /// Takes the client of a player that ends.
     fn retire_local(&self) -> Option<Rc<SoloistClient>> {
-        let local = self.local.borrow_mut().take()?;
-        self.keep_volume(&local);
-        Some(local)
+        self.keep_volume();
+        self.local.borrow_mut().take()
     }
 
     /// Select this owned Soloist receiver without sending play.
@@ -664,7 +682,9 @@ impl Soloist {
             return Err(sp("Stop the player before changing its key.", "player"));
         }
         let key = [("soloist_key", json!(key))];
-        self.store.update(&key).map_err(crate::store::not_saved)
+        self.store.update(&key).map_err(crate::store::not_saved)?;
+        *self.error.borrow_mut() = None; // it asks to check the key that was replaced
+        Ok(())
     }
 
     pub async fn start(self: &Rc<Self>, persist: bool) -> Result<(), Error> {
@@ -874,6 +894,8 @@ impl Soloist {
             })
         });
         let local = SoloistClient::new(endpoint, alive);
+        local.volume.set(Some(initial_volume));
+        self.follow_volume(&local);
         *self.local.borrow_mut() = Some(local.clone());
         let (this, owned, client) = (Rc::downgrade(self), process.clone(), Rc::downgrade(&local));
         *local.on_login.borrow_mut() = Some(Box::new(move || {
@@ -1181,7 +1203,8 @@ pub(crate) mod tests {
     use proptest::sample::Index;
 
     /// `player` as it is while Soloist runs, over a client connected to a test server.
-    pub fn runs(player: &Soloist, local: Rc<SoloistClient>) {
+    pub fn runs(player: &Rc<Soloist>, local: Rc<SoloistClient>) {
+        player.follow_volume(&local);
         *player.local.borrow_mut() = Some(local);
         *player.process.borrow_mut() = Some(process());
     }
@@ -1251,8 +1274,36 @@ pub(crate) mod tests {
             runs(&player, client(&server).await);
             player.local_command(&volume(100.0)).await.unwrap();
             *player.process.borrow_mut() = None;
+            // it ended by itself, and only then Separate was chosen
+            let separate = [("audio_mode", json!("separate"))];
+            player.store.update(&separate).unwrap();
             player.stop(false).await.unwrap();
             assert_eq!(kept(), json!(35));
+
+            // the mode when it was set counts: chosen in Separate, ended in Balance
+            runs(&player, client(&server).await);
+            let local = player.local.borrow().clone().unwrap();
+            local.event(&changed(25));
+            player.store.update(&balance).unwrap();
+            local.event(&changed(90));
+            *player.process.borrow_mut() = None;
+            player.stop(false).await.unwrap();
+            assert_eq!(kept(), json!(25));
+        });
+    }
+
+    #[test]
+    fn a_new_key_ends_the_message_about_the_old_one() {
+        let dir = Scratch::new();
+        block_local(async {
+            let player = player(&dir);
+            *player.error.borrow_mut() = Some(Soloist::exit_message(1).into());
+            player.build_expired.set(true);
+            player.save_key("short").await.unwrap_err();
+            assert!(player.status().error.is_some());
+            player.save_key("another-key").await.unwrap();
+            assert_eq!(player.status().error, None);
+            assert!(player.status().build.unwrap().build_expired); // a key does not renew the build
         });
     }
 

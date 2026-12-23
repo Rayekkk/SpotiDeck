@@ -125,8 +125,8 @@ Choose the mode in **More → Settings → Volume sliders**.
 
 **Separate** (default): **Music volume** sets the volume of the Spotify device playing now;
 **Other audio** lowers everything else on the handheld (games, browser, system sounds)
-without changing their own volume or mute settings. Soloist starts at the volume it had last on
-this handheld, the first time at 50%. **Other audio** stays as you set it, also after a restart;
+without changing their own volume or mute settings. Soloist starts at the volume it had last in
+this mode on this handheld, the first time at 50%. **Other audio** stays as you set it, also after a restart;
 **Sign out** sets it back to 100%, and while no account is connected the main page shows its slider
 as long as it is below 100%.
 

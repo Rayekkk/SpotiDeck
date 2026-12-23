@@ -43,6 +43,8 @@ const UNLOAD_SECONDS: f64 = 3.5;
 /// The most of it that waits for a refresh of the sign-in.
 const REFRESH_SECONDS: f64 = 2.0;
 const BALANCE_HERE_ONLY: &str = "Balance works when Spotify plays on this handheld.";
+const STILL_CONNECTING: &str =
+    "The local player is still connecting. Start it again in Settings to retry.";
 const NO_DEVICE: &str = "Choose an available playback device first.";
 /// The key in a cache that keeps one answer.
 pub(crate) const ONLY: &str = "";
@@ -355,7 +357,7 @@ impl Service {
         let fail = |text: &str| *self.auto_select_error.borrow_mut() = Some(text.into());
         while !self.closed.get() && generation == self.auto_select_generation.get() {
             if mono() >= deadline {
-                fail("The local player is still connecting. Start it again in Settings to retry.");
+                fail(STILL_CONNECTING);
                 return Ok(());
             }
             let status = self.player.status();
@@ -1282,8 +1284,16 @@ impl Service {
             self.quick_epoch.set(self.spotify.epoch());
             self.quick_startup_until.set(None);
         }
-        let running = self.player.status().running;
-        if !running {
+        let status = self.player.status();
+        let running = status.running;
+        let connected =
+            status.ready && self.auto_select_error.borrow().as_deref() == Some(STILL_CONNECTING);
+        if status.active || connected {
+            *self.auto_select_error.borrow_mut() = None;
+        }
+        // Without an account only Soloist itself tells that the music went to another device.
+        let left = status.engine == Engine::Soloist && status.ready && !status.active;
+        if !running || !self.spotify.connected() && left {
             // Nothing plays here, also when Spotify does not answer or the account is signed out.
             self.schedule_balance(None, self.identity());
         }
@@ -2331,6 +2341,56 @@ mod tests {
                 assert_eq!(pipewire.gain(10), 1.0, "signed in: {signed_in}");
             });
         }
+    }
+
+    #[test]
+    fn the_game_is_loud_again_when_the_music_leaves_after_the_sign_in_ended() {
+        let dir = crate::testing::Scratch::new();
+        let (service, _, pipewire) = balancing(&dir);
+        crate::testing::block_local(async {
+            let server = Server::start(true).await;
+            play_here(&service, &server).await;
+            let mixer = service.mixer.clone().unwrap();
+            mixer.set_volume(40).await.unwrap();
+            let ended = [("refresh_token", Value::Null)];
+            service.spotify.store.update(&ended).unwrap();
+            let local = service.player.soloist.local.borrow().clone().unwrap();
+            let gain = async || {
+                for _ in 0..5 {
+                    service.quick_snapshot();
+                    tokio::time::sleep(secs(0.02)).await;
+                }
+                pipewire.gain(10)
+            };
+            assert_eq!(gain().await, 0.4, "it still plays");
+            local.connected.set(false);
+            assert_eq!(gain().await, 0.4, "not known while it reconnects");
+            local.connected.set(true);
+            local.event(&json!({"type": "device_changed", "is_active": false}));
+            assert_eq!(gain().await, 1.0);
+        });
+    }
+
+    #[test]
+    fn a_late_connection_ends_the_message_that_it_is_still_connecting() {
+        let dir = crate::testing::Scratch::new();
+        let (service, _) = service(&dir, &[]);
+        crate::testing::block_local(async {
+            let says = |text: &str| {
+                *service.auto_select_error.borrow_mut() = Some(text.into());
+                service.quick_snapshot().player.selection_error
+            };
+            assert_eq!(says(STILL_CONNECTING).as_deref(), Some(STILL_CONNECTING));
+            let server = Server::start(true).await;
+            play_here(&service, &server).await;
+            assert_eq!(says(STILL_CONNECTING), None);
+            assert_eq!(says("Choose it again."), None);
+            // connected, and the music is elsewhere: only the other reason still holds
+            let local = service.player.soloist.local.borrow().clone().unwrap();
+            local.event(&json!({"type": "device_changed", "is_active": false}));
+            assert_eq!(says(STILL_CONNECTING), None);
+            assert!(says("Choose it again.").is_some());
+        });
     }
 
     /// Spotify can say that nothing plays while the music moves to the handheld.

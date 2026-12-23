@@ -387,6 +387,8 @@ pub enum Command {
 
 type Reply = oneshot::Sender<Result<(), Error>>;
 
+type OnVolume = Box<dyn Fn(i64)>;
+
 pub struct SoloistClient {
     endpoint: Box<dyn Fn() -> Option<u16>>,
     alive: Box<dyn Fn() -> bool>,
@@ -395,7 +397,7 @@ pub struct SoloistClient {
     pub logged_in: Cell<bool>,
     pub active: Cell<bool>,
     pub device_name: RefCell<String>,
-    /// The last volume of this device while it was the active one; stays when the connection ends.
+    /// The last volume of this device while it was the active one; `on_volume` hears each change of it.
     pub volume: Cell<Option<i64>>,
     state: RefCell<Option<LocalState>>,
     pub queue: RefCell<Option<Vec<Item>>>,
@@ -410,6 +412,7 @@ pub struct SoloistClient {
     health: RefCell<Option<JoinHandle<()>>>,
     pub closed: Cell<bool>,
     pub on_login: RefCell<Option<Box<dyn Fn()>>>,
+    pub on_volume: RefCell<Option<OnVolume>>,
 }
 
 impl SoloistClient {
@@ -435,6 +438,7 @@ impl SoloistClient {
             health: RefCell::new(None),
             closed: Cell::new(false),
             on_login: RefCell::new(None),
+            on_volume: RefCell::new(None),
         })
     }
 
@@ -576,7 +580,12 @@ impl SoloistClient {
             && let Some(state) = self.state.borrow().as_ref()
             && let Some(volume) = state.volume.as_ref().and_then(|v| v.as_f64())
         {
-            self.volume.set(Some(volume as i64));
+            let volume = volume as i64;
+            if self.volume.replace(Some(volume)) != Some(volume)
+                && let Some(on_volume) = self.on_volume.borrow().as_ref()
+            {
+                on_volume(volume);
+            }
         }
         self.revision.set(self.revision.get() + 1);
         self.updated.set(now_ms());
