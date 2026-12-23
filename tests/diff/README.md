@@ -124,6 +124,8 @@ the cases (`soloist`, `local`, `app`, `switch`):
   waited for Spotify's answer first, which never came without a network or an account.
 - The last volume of Soloist on this handheld is kept (`music_volume` in the account file) and is its
   `--initial-volume` in Separate; 2.1.0 always started it at 50.
+- Choosing Balance while music plays here takes the balance from the current volumes, never louder for the music; 2.1.0
+  applied the saved one.
 - A sign-out gives the other apps their volume back in Separate too; 2.1.0 left them lowered.
 - A start stops waiting for the player when it ended for good; 2.1.0 waited two minutes and then said that it was still
   connecting.

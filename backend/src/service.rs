@@ -709,8 +709,11 @@ impl Service {
             return Err(sp("Select Balance mode first.", "audio"));
         }
         let mixer = self.usable_mixer()?;
-        let balance = moved.unwrap_or(settings.balance);
         let state = self.local_playback(None, false);
+        let balance = match (&state, settings.mode) {
+            (Some(state), Mode::Separate) => balance_of(state, settings.mixer.other_volume),
+            _ => moved.unwrap_or(settings.balance),
+        };
         match state {
             Some(state) => {
                 self.apply_balance(&mixer, &state, &settings, balance, true)
@@ -1823,6 +1826,16 @@ impl Service {
     }
 }
 
+/// The balance that sounds like the two volumes of Separate, never louder. It lowers one side only: with both lowered
+/// the music keeps its volume.
+fn balance_of(state: &Playback, other_volume: i64) -> i64 {
+    let music = state.device.as_ref().and_then(|d| d.volume.as_ref());
+    match music.and_then(|volume| volume.as_i64()) {
+        Some(music) if music < 100 => music / 2,
+        _ => 100 - other_volume / 2,
+    }
+}
+
 /// What `request_for` made of a command.
 struct Request {
     method: &'static str,
@@ -2128,6 +2141,54 @@ mod tests {
             assert_eq!(pipewire.gain(10), 1.0);
         });
         assert!(fake.sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn choosing_the_balance_does_not_make_the_music_louder() {
+        for (music, other, balance, sounds) in [
+            (55, 100, 27, (54, 1.0)),
+            (0, 100, 0, (0, 1.0)),
+            (100, 100, 50, (100, 1.0)),
+            (100, 40, 80, (100, 0.4)),
+            (99, 100, 49, (98, 1.0)),
+            (55, 40, 27, (54, 1.0)), // one slider cannot lower both
+        ] {
+            let dir = crate::testing::Scratch::new();
+            let (service, _, pipewire) = balancing(&dir);
+            let store = service.spotify.store.clone();
+            let settings = [
+                ("audio_mode", json!("separate")),
+                ("audio_balance", json!(90)),
+            ];
+            store.update(&settings).unwrap();
+            crate::testing::block_local(async {
+                let choose = async || service.audio(Audio::Mode(Mode::Balance)).await.unwrap();
+                let server = Server::start(true).await;
+                play_here(&service, &server).await;
+                let local = service.player.soloist.local.borrow().clone().unwrap();
+                let volume = |v: i64| json!({"type": "volume_changed", "volume": v});
+                local.event(&volume(music));
+                service
+                    .mixer
+                    .clone()
+                    .unwrap()
+                    .set_volume(other)
+                    .await
+                    .unwrap();
+                choose().await;
+                assert_eq!(
+                    store.get("audio_balance"),
+                    json!(balance),
+                    "{music} {other}"
+                );
+                let sent = server.commands.borrow().last().unwrap()["volume"].clone();
+                assert_eq!((sent, pipewire.gain(10)), (json!(sounds.0), sounds.1));
+                // chosen again, the slider stays where it is
+                local.event(&volume(10));
+                choose().await;
+                assert_eq!(store.get("audio_balance"), json!(balance));
+            });
+        }
     }
 
     #[test]

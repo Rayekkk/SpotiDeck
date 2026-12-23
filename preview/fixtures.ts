@@ -95,6 +95,10 @@ export function previewClient(connected = true): Client {
     async disconnect() { state.connected = false; state.playback = null; return copy(state); },
     async player(action, value) { if (action === 'update') state.player.buildExpiring = state.player.buildExpired = false; if (action === 'engine') state.player.engine = value === 'flatpak' ? 'flatpak' : 'soloist'; if (action === 'install') state.player.installed = true; if (action === 'key') state.player.hasKey = true; if (action === 'start' || action === 'open') state.player.running = true; if (action === 'stop') state.player.running = false; return copy(state); },
     async audio(action, value) {
+      if (action === 'mode' && value === 'balance' && state.audio.mode === 'separate' && state.playback?.source === 'soloist') {
+        const music = state.playback.device?.volume ?? 100;
+        state.audio.balance = music < 100 ? Math.floor(music / 2) : 100 - Math.floor(state.audio.otherVolume / 2);
+      }
       if (action === 'mode') state.audio.mode = value as 'separate' | 'balance';
       if (action === 'other') state.audio.otherVolume = Number(value);
       if (action === 'balance') state.audio.balance = Number(value);

@@ -324,7 +324,7 @@ describe('SpotiDeck interface', () => {
     expect(command).not.toHaveBeenCalled();
   });
 
-  it('switches to a persisted balance slider with both sources at full volume in the center', async () => {
+  it('switches to a persisted balance slider at the volume the music has now', async () => {
     const client = previewClient();
     const audio = vi.spyOn(client, 'audio');
     const view = render(<App client={client}/>);
@@ -335,9 +335,9 @@ describe('SpotiDeck interface', () => {
     await waitFor(() => expect(audio).toHaveBeenCalledWith('mode', 'balance'));
     await userEvent.keyboard('{Escape}{Escape}');
     const balance = screen.getByRole('slider', { name: 'Game / Spotify balance' }) as HTMLInputElement;
-    expect(balance.value).toBe('50');
+    expect(balance.value).toBe('27');  // the music was at 55%
     expect(screen.getByText('Game 100%')).toBeTruthy();
-    expect(screen.getByText('Spotify 100%')).toBeTruthy();
+    expect(screen.getByText('Spotify 54%')).toBeTruthy();
     expect(screen.queryByRole('slider', { name: 'Music volume' })).toBeNull();
     expect(screen.queryByRole('slider', { name: 'Other audio' })).toBeNull();
     fireEvent.change(balance, { target: { value: '100' } });
@@ -376,7 +376,7 @@ describe('SpotiDeck interface', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Go back' }));
     fireEvent.click(screen.getByRole('button', { name: 'Go back' }));
     expect(screen.getByText('Game 100%')).toBeTruthy();
-    expect(screen.getByText('Spotify 100%')).toBeTruthy();
+    expect(screen.getByText('Spotify 54%')).toBeTruthy();
     // The acknowledgement must update both volumes even if no status read completes.
     fireEvent.change(screen.getByRole('slider', { name: 'Game / Spotify balance' }), { target: { value: String(position) } });
     await act(async () => { await vi.advanceTimersByTimeAsync(350); });
@@ -394,7 +394,7 @@ describe('SpotiDeck interface', () => {
     // The interactive preview applies the same curve and preserves it on mode changes.
     const preview = previewClient();
     await preview.audio('mode', 'balance');
-    expect((await preview.snapshot()).playback!.device!.volume).toBe(100);
+    expect((await preview.snapshot()).playback!.device!.volume).toBe(54);
     await preview.audio('balance', position);
     await preview.audio('mode', 'separate');
     const state = await preview.snapshot();

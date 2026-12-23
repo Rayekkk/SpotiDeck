@@ -13,6 +13,7 @@
 - The main page says why the player on this handheld stopped and how to pair it, and stops waiting when it has ended.
 
 **Volume**
+- Choosing **Balance** while Spotify plays here sets the slider to the current volume; the music no longer jumps to 100%.
 - **Sign out** brings other apps back to full volume in **Separate** too. While no account is connected, **Other audio**
   stays on the main page as long as it is below 100%.
 

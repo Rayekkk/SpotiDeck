@@ -131,7 +131,9 @@ this handheld, the first time at 50%. **Other audio** stays as you set it, also 
 as long as it is below 100%.
 
 **Balance**: one **Game / Spotify balance** slider. In the centre both play at 100%; moving
-left lowers only Spotify, moving right lowers only other audio.
+left lowers only Spotify, moving right lowers only other audio. When you choose Balance while
+Spotify plays on the handheld, the slider starts at the current volume of the music; if both were
+lowered, other audio goes to 100%.
 
 | Slider position | Other audio | Spotify |
 |---|---|---|
