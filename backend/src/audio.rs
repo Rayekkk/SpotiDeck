@@ -137,10 +137,28 @@ struct Params {
 #[serde(default, rename_all = "camelCase")]
 struct Gains {
     channel_volumes: Maybe<Vec<f64>>,
-    soft_volumes: Maybe<Vec<f64>>,
+    /// Null when missing: unlike a damaged list, that means something (see `soft`).
+    soft_volumes: Value,
     channel_map: Maybe<Vec<String>>,
     mute: Maybe<bool>,
     soft_mute: Maybe<bool>,
+}
+
+impl Gains {
+    /// The gain and mute the stream is heard with, None when the soft volumes are damaged. Until someone sets a volume,
+    /// `softVolumes` is empty and `softMute` says nothing: the stream plays with its normal ones.
+    fn soft(&self, volumes: &[f64]) -> Option<(Vec<f64>, bool)> {
+        let unset = self
+            .soft_volumes
+            .as_array()
+            .map_or(self.soft_volumes.is_null(), Vec::is_empty);
+        if unset {
+            return Some((volumes.to_vec(), self.mute.unwrap_or(false)));
+        }
+        let soft = Vec::<f64>::deserialize(&self.soft_volumes).ok()?;
+        (valid(&soft) && soft.len() == volumes.len())
+            .then(|| (soft, self.soft_mute.unwrap_or(false)))
+    }
 }
 
 impl Object {
@@ -304,8 +322,7 @@ pub fn parse_snapshot(objects: &[Object], owned_pid: Option<u64>) -> Result<(u64
             continue;
         };
         let volumes = gains.channel_volumes.clone().0.unwrap_or_default();
-        let soft = gains.soft_volumes.clone().0.filter(|soft| valid(soft));
-        let Some(soft) = soft.filter(|soft| soft.len() == volumes.len()) else {
+        let Some((soft, soft_mute)) = gains.soft(&volumes) else {
             continue;
         };
         let identity = |field: fn(&Props) -> &Maybe<Property>| -> String {
@@ -334,7 +351,7 @@ pub fn parse_snapshot(objects: &[Object], owned_pid: Option<u64>) -> Result<(u64
             volumes,
             soft,
             mute: gains.mute.unwrap_or(false),
-            soft_mute: gains.soft_mute.unwrap_or(false),
+            soft_mute,
         };
         match nodes.iter_mut().find(|(k, _)| *k == node.key()) {
             Some(entry) => entry.1 = node,
@@ -1338,7 +1355,9 @@ pub(crate) mod tests {
         pub fn gain(&self, id: u64) -> f64 {
             let objects = self.objects.borrow();
             let node = objects.iter().find(|o| o["id"] == json!(id)).unwrap();
-            let gain = &node["info"]["params"]["Props"][0]["softVolumes"][0];
+            let props = &node["info"]["params"]["Props"][0];
+            let gain = props["softVolumes"].get(0);
+            let gain = gain.unwrap_or(&props["channelVolumes"][0]);
             (gain.as_f64().unwrap() * 100.0).round() / 100.0
         }
     }
@@ -1613,6 +1632,60 @@ pub(crate) mod tests {
             mixer.abandon().await;
             assert_eq!(gains(), [1.0, 0.8, 1.0]);
         });
+    }
+
+    #[test]
+    fn a_stream_whose_volume_was_never_set_is_lowered_and_restored() {
+        let cases = [json!([]), Value::Null].into_iter();
+        let cases = cases.flat_map(|unset| [false, true].map(|fails| (unset.clone(), fails)));
+        for (unset, fails, way) in cases.flat_map(|(u, f)| (0..4).map(move |w| (u.clone(), f, w))) {
+            let case = format!("softVolumes {unset}, first change fails {fails}, way {way}");
+            let dir = crate::testing::Scratch::new();
+            let (mixer, pipewire) = over(store(&dir), two_games());
+            pipewire.props(10, &[("softVolumes", unset.clone())]);
+            // muted: softMute does not show it until a soft volume is set
+            pipewire.props(11, &[("softVolumes", unset), ("mute", json!(true))]);
+            *pipewire.before.borrow_mut() = Some(Box::new(|args| {
+                let change: Value = serde_json::from_str(args[4]).unwrap();
+                let muted = change.get("softMute");
+                assert!(muted.is_none_or(|muted| *muted == json!(args[2] == "11")));
+            }));
+            let gains = || [pipewire.gain(10), pipewire.gain(11)];
+            crate::testing::block_local(async {
+                if fails {
+                    pipewire.fail.borrow_mut().push(1);
+                    mixer.set_volume(60).await.unwrap_err();
+                    assert_eq!(gains(), [1.0, 0.8], "{case}");
+                }
+                mixer.set_volume(60).await.unwrap();
+                assert_eq!(gains(), [0.6, 0.48], "{case}");
+                give_back(way, mixer, &dir).await;
+            });
+            assert_eq!(gains(), [1.0, 0.8], "{case}");
+            assert_eq!(
+                pipewire.objects.borrow()[2]["info"]["params"]["Props"][0]["softMute"],
+                json!(true),
+                "{case}"
+            );
+            assert!(saved(&dir).is_empty(), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_soft_volume_keeps_the_stream_out() {
+        let core = json!({"type": "PipeWire:Interface:Core", "id": 0, "info": {"cookie": 42}});
+        for damaged in [
+            json!([1.0]),
+            json!([1.0, "1"]),
+            json!([1.0, 11.0]),
+            json!("1"),
+            json!({}),
+        ] {
+            let mut game = stream(10, 100, "Game", 1.0);
+            game["info"]["params"]["Props"][0]["softVolumes"] = damaged.clone();
+            let (_, nodes) = snapshot_of(&json!([core, game]), None).unwrap();
+            assert!(nodes.is_empty(), "{damaged}");
+        }
     }
 
     #[test]

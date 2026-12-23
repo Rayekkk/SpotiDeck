@@ -164,6 +164,9 @@ the cases (`soloist`, `local`, `app`, `switch`):
 - Until a changed gain of another app is confirmed, its restore record also holds the gain before it (`previous`,
   `previousMute`; 2.1.0 skips them when it reads the file), so a failed or interrupted change is still restored. 2.1.0
   took such a stream for another mixer's and left it quiet. After a change that worked the file is the same.
+- A stream with an empty or missing `softVolumes` (nobody has set its volume yet) counts as playing with its
+  `channelVolumes` and `mute`, and is lowered and restored like any other; 2.1.0 skipped it. A damaged list or one of
+  another length still leaves the stream out.
 - `updates_check` and `updates_download` take the update channel as one more argument (`stable` without it), and a version
   that is not a text is an unexpected error.
 - Spotify's Flatpak app is started in its own process group; 2.1.0 started it in its own session (no terminal either
