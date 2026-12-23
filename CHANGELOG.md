@@ -63,6 +63,7 @@
   you save a new key.
 - Playing from a list works also when Spotify knows the current song under another release, instead of asking you to
   refresh playback until you chose this handheld in **Devices**.
+- The first song after the Soloist player starts no longer jumps back to an earlier volume, louder than the one you set.
 - After Decky crashed while the player was on, the player starts again without restarting the device.
 - A playback command Spotify cannot do right now says so, instead of blaming Premium, your app or the playlist.
 

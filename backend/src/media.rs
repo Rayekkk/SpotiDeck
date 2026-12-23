@@ -644,6 +644,7 @@ pub struct PlayOptions {
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     Playing,
+    Buffering,
     #[serde(other)]
     Stopped,
 }

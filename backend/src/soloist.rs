@@ -31,6 +31,8 @@ const RETRIES: [f64; 6] = [0.2, 0.5, 1.0, 2.0, 4.0, 8.0];
 const HEALTH_INTERVAL: f64 = 10.0;
 const HEALTH_TIMEOUT: f64 = 5.0;
 const COMMAND_TIMEOUT: f64 = 3.0;
+/// How long after its first playback starts Soloist may bring back the volume of its saved session.
+const FIRST_PLAY_WINDOW: f64 = 3.0;
 
 /// A flag that any number of tasks can wait for.
 #[derive(Default)]
@@ -385,6 +387,25 @@ pub enum Command {
     },
 }
 
+/// The first playback of a Soloist process: it brings back the volume of the saved session, whatever was set since the
+/// start. That one change is undone, and not shown.
+#[derive(Clone, Copy)]
+enum FirstPlay {
+    /// Nothing has played yet; the volume Soloist told while this was the active device.
+    Waiting(Option<i64>),
+    /// It has just begun, at this volume.
+    Begun {
+        volume: i64,
+        until: f64,
+    },
+    /// Soloist went from `volume` to `jumped`; `volume` is being set again.
+    Restoring {
+        volume: i64,
+        jumped: i64,
+    },
+    Done,
+}
+
 type Reply = oneshot::Sender<Result<(), Error>>;
 
 type OnVolume = Box<dyn Fn(i64)>;
@@ -404,8 +425,9 @@ pub struct SoloistClient {
     revision: Cell<i64>,
     updated: Cell<i64>,
     last_event: Cell<f64>,
-    /// The command that waits for its result, by Soloist's name for it.
-    pending: RefCell<Option<(Value, Reply)>>,
+    first_play: Cell<FirstPlay>,
+    /// The command that waits for its result.
+    pending: RefCell<Option<(Command, Reply)>>,
     state_changed: Event,
     command_lock: Mutex<()>,
     task: RefCell<Option<JoinHandle<()>>>,
@@ -431,6 +453,7 @@ impl SoloistClient {
             revision: Cell::new(0),
             updated: Cell::new(0),
             last_event: Cell::new(0.0),
+            first_play: Cell::new(FirstPlay::Waiting(None)),
             pending: RefCell::new(None),
             state_changed: Event::default(),
             command_lock: Mutex::new(()),
@@ -507,11 +530,20 @@ impl SoloistClient {
 
     pub fn event(&self, event: &Value) {
         let message = Message::deserialize(event).unwrap_or(Message::Other);
+        let tells_volume = matches!(
+            message,
+            Message::PlaybackState(_) | Message::VolumeChanged { .. }
+        );
         self.last_event.set(mono());
         match message {
             Message::CommandResult { command } => {
-                let pending = self.pending.borrow().as_ref().map(|(name, _)| name.clone());
-                if pending.is_some_and(|name| name.as_str() == command.as_deref()) {
+                let pending = self.pending.borrow().as_ref().map(|(sent, _)| sent.clone());
+                if let Some(sent) = pending
+                    && json!(sent)["command"].as_str() == command.as_deref()
+                {
+                    if let Command::SetVolume { volume } = sent {
+                        self.volume_was_set(volume);
+                    }
                     self.answer(Ok(()));
                 }
                 return;
@@ -576,6 +608,7 @@ impl SoloistClient {
             Message::PositionSync { position } => self.change(position, |s, p| s.position = p),
             Message::Other => {}
         }
+        self.follow_first_play(tells_volume);
         if self.active.get()
             && let Some(state) = self.state.borrow().as_ref()
             && let Some(volume) = state.volume.as_ref().and_then(|v| v.as_f64())
@@ -589,6 +622,85 @@ impl SoloistClient {
         self.revision.set(self.revision.get() + 1);
         self.updated.set(now_ms());
         self.state_changed.set();
+    }
+
+    /// Finds the volume jump of the first playback and keeps it out of the state.
+    fn follow_first_play(&self, tells_volume: bool) {
+        let mut state = self.state.borrow_mut();
+        let Some(state) = state.as_mut().filter(|_| self.active.get()) else {
+            if let FirstPlay::Waiting(_) = self.first_play.get() {
+                self.first_play.set(FirstPlay::Waiting(None)); // the volume of another device
+            }
+            return;
+        };
+        let now = state.volume.as_ref().and_then(|v| v.as_f64());
+        let now = now.map(|v| v as i64);
+        if let FirstPlay::Waiting(known) = self.first_play.get() {
+            let begun = matches!(*state.status, Some(Status::Playing | Status::Buffering));
+            self.first_play.set(match known {
+                _ if !begun => FirstPlay::Waiting(if tells_volume { now } else { known }),
+                Some(volume) => FirstPlay::Begun {
+                    volume,
+                    until: mono() + FIRST_PLAY_WINDOW,
+                },
+                None => FirstPlay::Done, // it played before this connection, or on another device
+            });
+        }
+        if let FirstPlay::Begun { volume, until } = self.first_play.get()
+            && let Some(jumped) = now.filter(|now| *now != volume)
+        {
+            let setting = matches!(*self.pending.borrow(), Some((Command::SetVolume { .. }, _)));
+            if mono() > until {
+                self.first_play.set(FirstPlay::Done);
+            } else if !setting {
+                self.first_play.set(FirstPlay::Restoring { volume, jumped });
+            }
+        }
+        if let FirstPlay::Restoring { volume, jumped } = self.first_play.get() {
+            if now == Some(jumped) {
+                state.volume = Maybe(Some(volume.into()));
+            } else {
+                self.first_play.set(FirstPlay::Done); // restored, or changed by someone else
+            }
+        }
+    }
+
+    /// Soloist confirmed a volume of ours: the one to keep when the first playback changes it.
+    fn volume_was_set(&self, volume: i64) {
+        self.first_play.set(match self.first_play.get() {
+            FirstPlay::Waiting(_) => FirstPlay::Waiting(Some(volume)),
+            FirstPlay::Begun { until, .. } => FirstPlay::Begun { volume, until },
+            FirstPlay::Restoring { .. } => {
+                self.show_volume(volume);
+                FirstPlay::Done
+            }
+            FirstPlay::Done => FirstPlay::Done,
+        });
+    }
+
+    fn show_volume(&self, volume: i64) {
+        self.change(Some(volume), |s, v| s.volume = Maybe(Some(v.into())));
+        self.revision.set(self.revision.get() + 1);
+    }
+
+    /// The volume to set again after the jump of the first playback, while it is due.
+    fn volume_to_restore(&self) -> Option<i64> {
+        match self.first_play.get() {
+            FirstPlay::Restoring { volume, .. } => Some(volume),
+            _ => None,
+        }
+    }
+
+    async fn restore_volume(self: Rc<Self>, volume: i64) {
+        let due = || self.volume_to_restore().is_some();
+        let _ = self
+            .request(Command::SetVolume { volume }, Some(&due))
+            .await;
+        if let FirstPlay::Restoring { jumped, .. } = self.first_play.get() {
+            // It failed: show the volume there is.
+            self.first_play.set(FirstPlay::Done);
+            self.show_volume(jumped);
+        }
     }
 
     /// One value of a known state replaced by what an event told, if it told it.
@@ -645,7 +757,7 @@ impl SoloistClient {
             return Err(Self::cancelled());
         }
         let (reply, answer) = oneshot::channel();
-        *self.pending.borrow_mut() = Some((json!(command)["command"].take(), reply));
+        *self.pending.borrow_mut() = Some((command.clone(), reply));
         // A caller that goes away (a cancelled task) closes the socket, so a late acknowledgement is never read as
         // the answer to another command.
         let guard = Uncertain {
@@ -802,7 +914,12 @@ impl SoloistClient {
                 () = socket.closed() => return Err(Broken),
             };
             let was_logged_in = self.logged_in.get();
+            let was_due = self.volume_to_restore().is_some();
             self.event(&event);
+            if let Some(volume) = self.volume_to_restore().filter(|_| !was_due) {
+                // on its own: its answer is read here
+                tokio::task::spawn_local(self.clone().restore_volume(volume));
+            }
             if self.logged_in.get() && !was_logged_in {
                 socket.send(&Command::GetQueue { limit: 50 }).await?;
             }
@@ -817,6 +934,10 @@ impl SoloistClient {
         self.active.set(false);
         *self.state.borrow_mut() = None;
         *self.queue.borrow_mut() = None;
+        self.first_play.set(match self.first_play.get() {
+            FirstPlay::Waiting(_) => FirstPlay::Waiting(None),
+            _ => FirstPlay::Done,
+        });
         self.state_changed.set();
         self.answer(Err(uncertain_interrupted()));
         if let Some(health) = self.health.borrow_mut().take() {
@@ -953,6 +1074,8 @@ pub(crate) mod tests {
     use crate::sp::tests::{any_json, few, generated, odd};
     use proptest::prelude::*;
     use proptest::sample::Index;
+    use tokio::io::AsyncBufReadExt;
+    use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
     /// Soloist's local API for a test: signed in, playing at volume 55.
     pub struct Server {
@@ -967,7 +1090,13 @@ pub(crate) mod tests {
         /// The command it rejects.
         pub refuse: Cell<&'static str>,
         pub connections: Cell<u32>,
+        /// Nothing plays when a client connects, and a new volume is told before its confirmation, as Soloist does.
+        idle: Cell<bool>,
+        /// Events it tells unasked.
+        tell: Tell,
     }
+
+    type Tell = (UnboundedSender<Value>, Mutex<UnboundedReceiver<Value>>);
 
     pub const TRACK: &str = "spotify:track:0123456789abcdefABCDEF";
 
@@ -979,6 +1108,21 @@ pub(crate) mod tests {
                             "decorations": {"playback": {"duration_ms": 90000}}},
                    "position": {"position_ms": 20000, "timestamp_ms": now_ms(), "speed": 1}}),
         ]
+    }
+
+    fn volume_changed(volume: impl Into<Value>) -> Value {
+        json!({"type": "volume_changed", "volume": volume.into()})
+    }
+
+    fn playback_changed(status: &str) -> Value {
+        json!({"type": "playback_changed", "status": status})
+    }
+
+    fn playback_state(status: &str, volume: i64) -> Value {
+        let mut state = hello(true).remove(1);
+        state["status"] = json!(status);
+        state["volume"] = json!(volume);
+        state
     }
 
     fn text_frame(value: &Value) -> Vec<u8> {
@@ -1019,6 +1163,7 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
     impl Server {
         pub async fn start(active: bool) -> Rc<Self> {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (tell, told) = unbounded_channel();
             let server = Rc::new(Self {
                 port: listener.local_addr().unwrap().port(),
                 commands: RefCell::new(vec![]),
@@ -1027,6 +1172,8 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
                 hang_up: Cell::new(false),
                 refuse: Cell::new(""),
                 connections: Cell::new(0),
+                idle: Cell::new(false),
+                tell: (tell, Mutex::new(told)),
             });
             let this = server.clone();
             tokio::task::spawn_local(async move {
@@ -1044,10 +1191,25 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
             mut stream: BufReader<tokio::net::TcpStream>,
             mut active: bool,
         ) -> std::io::Result<()> {
+            let hello = |active| {
+                let mut events = hello(active);
+                if self.idle.get() {
+                    events[1]["status"] = json!("paused");
+                }
+                events
+            };
             for event in hello(active) {
                 stream.write_all(&text_frame(&event)).await?;
             }
+            let mut told = self.tell.1.lock().await;
             loop {
+                tokio::select! {
+                    Some(event) = told.recv() => {
+                        stream.write_all(&text_frame(&event)).await?;
+                        continue;
+                    }
+                    _ = stream.fill_buf() => {}
+                }
                 let mut head = [0u8; 6]; // the client's messages are short here, and always masked
                 stream.read_exact(&mut head).await?;
                 assert!(head[0] == 0x81 && (129..254).contains(&head[1]));
@@ -1071,6 +1233,7 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
                     }
                     continue;
                 }
+                let volume = message["volume"].clone();
                 self.commands.borrow_mut().push(message);
                 if self.hang_up.get() {
                     return Ok(());
@@ -1080,6 +1243,11 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
                         .write_all(&text_frame(&json!({"type": "error"})))
                         .await?;
                     continue;
+                }
+                if command == "set_volume" && self.idle.get() {
+                    stream
+                        .write_all(&text_frame(&volume_changed(volume)))
+                        .await?;
                 }
                 let result = json!({"type": "command_result", "command": command});
                 stream.write_all(&text_frame(&result)).await?;
@@ -1220,6 +1388,169 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
             assert!(server.commands.borrow().is_empty());
             client.close().await;
         });
+    }
+
+    fn shown(client: &SoloistClient) -> Option<i64> {
+        client.snapshot()?.volume.as_ref()?.as_i64()
+    }
+
+    impl Server {
+        fn tells(&self, events: &[Value]) {
+            events
+                .iter()
+                .for_each(|event| self.tell.0.send(event.clone()).unwrap());
+        }
+
+        fn volumes(&self) -> Vec<i64> {
+            let commands = self.commands.borrow();
+            let volumes = commands.iter().map(|c| c["volume"].as_i64().unwrap());
+            volumes.collect()
+        }
+    }
+
+    /// Soloist's first playback of a process, as measured: the volume of its saved session (40) comes back.
+    fn first_playback(volume: i64) -> [Value; 7] {
+        [
+            playback_changed("buffering"),
+            playback_state("buffering", volume),
+            playback_state("buffering", volume),
+            playback_changed("playing"),
+            playback_state("playing", volume),
+            volume_changed(40),
+            playback_state("playing", 40),
+        ]
+    }
+
+    #[test]
+    fn the_first_playback_keeps_the_volume_set_before_it() {
+        crate::testing::block_local(async {
+            let server = Server::start(true).await;
+            server.idle.set(true);
+            let client = client(&server).await;
+            let set = |volume| client.request(Command::SetVolume { volume }, None);
+            set(10).await.unwrap();
+            let heard = Rc::new(RefCell::new(vec![]));
+            let (this, volumes) = (Rc::downgrade(&client), heard.clone());
+            *client.on_volume.borrow_mut() = Some(Box::new(move |volume| {
+                let state = this.upgrade().and_then(|client| shown(&client));
+                volumes.borrow_mut().extend([Some(volume), state]);
+            }));
+
+            server.tells(&first_playback(10));
+            until("volume set again", || server.volumes() == [10, 10]).await;
+            // the next changes are somebody's: on a phone, then by the next playback
+            server.tells(&[volume_changed(30)]);
+            until("volume of the phone", || shown(&client) == Some(30)).await;
+            assert!(
+                heard
+                    .borrow()
+                    .iter()
+                    .all(|v| [Some(10), Some(30)].contains(v))
+            );
+            server.tells(&[playback_changed("paused")]);
+            server.tells(&first_playback(30));
+            until("volume 40", || shown(&client) == Some(40)).await;
+            tokio::time::sleep(secs(0.05)).await;
+            assert_eq!(server.volumes(), [10, 10]);
+            client.close().await;
+        });
+    }
+
+    #[test]
+    fn a_volume_set_during_the_first_playback_stays() {
+        crate::testing::block_local(async {
+            let server = Server::start(true).await;
+            server.idle.set(true);
+            let client = client(&server).await;
+            let set = |volume| client.request(Command::SetVolume { volume }, None);
+            set(10).await.unwrap();
+            server.tells(&first_playback(10)[..5]);
+            until("playback", || client.snapshot().unwrap().playing()).await;
+            set(20).await.unwrap();
+            tokio::time::sleep(secs(0.05)).await;
+            assert_eq!((server.volumes(), shown(&client)), (vec![10, 20], Some(20)));
+            // also when Soloist changes it only now
+            server.tells(&first_playback(20)[5..]);
+            until("volume set again", || server.volumes() == [10, 20, 20]).await;
+            client.close().await;
+        });
+    }
+
+    #[test]
+    fn a_jump_that_cannot_be_undone_is_shown() {
+        crate::testing::block_local(async {
+            let server = Server::start(true).await;
+            server.idle.set(true);
+            let client = client(&server).await;
+            server.refuse.set("set_volume");
+            server.tells(&first_playback(55));
+            until("real volume", || shown(&client) == Some(40)).await;
+            tokio::time::sleep(secs(0.05)).await;
+            assert_eq!((server.volumes(), shown(&client)), (vec![55], Some(40)));
+            client.close().await;
+        });
+    }
+
+    #[test]
+    fn only_the_jump_of_the_first_playback_is_undone() {
+        let playing = || first_playback(10).to_vec();
+        let idle = || playback_state("paused", 10);
+        let device = |active: bool| json!({"type": "device_changed", "is_active": active});
+        let mut elsewhere = playback_state("paused", 90);
+        elsewhere["is_active"] = json!(false);
+        // what Soloist told before the playback -> the volume to set again
+        for (before, expected) in [
+            (vec![idle()], Some(10)),
+            (
+                vec![playback_state("paused", 55), volume_changed(10)],
+                Some(10),
+            ),
+            (vec![playback_state("paused", 40)], None), // set again only when it changes
+            (vec![], None),                             // it played before this connection
+            (vec![elsewhere, device(true)], None),      // 90 is the volume of another device
+            (vec![idle(), device(false), device(true)], None),
+        ] {
+            let client = SoloistClient::new(Box::new(|| None), Box::new(|| true));
+            client.connected.set(true);
+            client.event(&hello(true)[0]);
+            before.iter().for_each(|event| client.event(event));
+            let told = before.last().map_or(10, |_| shown(&client).unwrap());
+            first_playback(told)
+                .iter()
+                .for_each(|event| client.event(event));
+            assert_eq!(client.volume_to_restore(), expected, "{before:?}");
+            assert_eq!(shown(&client), expected.or(Some(40)), "{before:?}");
+        }
+
+        // later than the window, after a new connection, and while a volume of ours is on its way
+        for (case, expected) in [("late", None), ("new connection", None), ("ours", Some(20))] {
+            let client = SoloistClient::new(Box::new(|| None), Box::new(|| true));
+            let connect = || {
+                client.connected.set(true);
+                client.event(&hello(true)[0]);
+                client.event(&idle());
+            };
+            connect();
+            client.event(&playing()[0]);
+            let clock = crate::sp::tests::Clock;
+            match case {
+                "late" => clock.pass(FIRST_PLAY_WINDOW + 0.1, FIRST_PLAY_WINDOW + 0.1),
+                "new connection" => {
+                    client.disconnected();
+                    connect();
+                }
+                _ => {
+                    let ours = (Command::SetVolume { volume: 20 }, oneshot::channel().0);
+                    *client.pending.borrow_mut() = Some(ours);
+                    client.event(&volume_changed(40));
+                    assert_eq!(client.volume_to_restore(), None);
+                    client.event(&json!({"type": "command_result", "command": "set_volume"}));
+                }
+            }
+            playing()[5..].iter().for_each(|event| client.event(event));
+            assert_eq!(client.volume_to_restore(), expected, "{case}");
+            assert_eq!(shown(&client), expected.or(Some(40)), "{case}");
+        }
     }
 
     type Connected = Result<(Rc<LocalSocket>, BufReader<OwnedReadHalf>), Broken>;
