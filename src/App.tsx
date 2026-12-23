@@ -94,7 +94,7 @@ export function App({ client, updates, visible = true }: { client: Client; updat
       case 'browse': return <Library kind={params.kind ?? 'pinned'} client={client} open={openMedia} options={showOptions} current={current}/>;
       case 'search': return <Search client={client} open={openMedia} options={showOptions} command={command} busy={blocked} current={current}
         history={connected.searchHistory ?? noHistory} run={run}/>;
-      case 'collection': return params.collection ? <Collection client={client} item={params.collection} play={openMedia} options={showOptions}
+      case 'collection': return params.collection ? <Collection client={client} item={params.collection} play={openMedia} playQueued={playQueued} options={showOptions}
         command={command} run={run} busy={blocked} current={current} playing={!!playback?.contextUri && playback.contextUri === params.collection.uri}/> : null;
       case 'queue': return <Queue client={client} current={playback?.track} play={playQueued} busy={blocked}
         live={visible && !!connected.player.wsConnected && !!connected.player.active && !!playback?.playing} deviceId={playback?.device?.id}/>;

@@ -43,8 +43,8 @@ export const Library = memo(function Library({ client, kind, open, options, curr
   </>;
 });
 
-export const Collection = memo(function Collection({ client, item, play, options, command, run, busy, current, playing }: {
-  client: Client; item: Media; play(item: Media): void; options(item: Media, context?: ItemContext): void;
+export const Collection = memo(function Collection({ client, item, play, playQueued, options, command, run, busy, current, playing }: {
+  client: Client; item: Media; play(item: Media): void; playQueued(item: Media): void; options(item: Media, context?: ItemContext): void;
   command(name: string, value?: unknown): void; run: Run; busy: boolean; current?: string; playing?: boolean;
 }) {
   const data = usePage(`collection-${item.id}`, offset => item.id === 'liked' ? client.library('liked', offset) : client.tracks(item, offset));
@@ -92,7 +92,7 @@ export const Collection = memo(function Collection({ client, item, play, options
       </Action>
     </Group>}
     {hidden ? <p className="sp-message">{library.tracksHidden}</p> : <p className="sp-hint">{media.hint}</p>}
-    {hidden && playing && <UpNext client={client} play={play} busy={busy} current={current}/>}
+    {hidden && playing && <UpNext client={client} play={playQueued} busy={busy} current={current}/>}
     <div className="sp-list">
       {data.page?.items.map((track, i) => <MediaRow key={`${track.id}-${i}`} item={{ ...track, image: track.image ?? item.image }}
         current={current} onOpen={() => select(track)} onQueue={isPlayable(track) ? () => command('queue', track.uri) : undefined}

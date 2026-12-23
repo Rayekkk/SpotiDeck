@@ -87,6 +87,19 @@ describe('The player on this handheld, on the main page', () => {
   });
 });
 
+describe('Up next of a playlist Spotify does not list', () => {
+  it('plays a song inside the playlist, so the rest of it stays next', async () => {
+    const followed = { ...playlists[1], editable: false };
+    const client = await withState(state => { state.playback!.contextUri = followed.uri; });
+    client.queue = vi.fn().mockResolvedValue([tracks[3]]);
+    client.library = vi.fn().mockResolvedValue({ items: [followed], next: null, total: 1 });
+    const command = vi.spyOn(client, 'command');
+    render(<App client={client}/>);
+    await press('Playlists', `Open ${followed.title}`, `Play ${tracks[3].title}`);
+    expect(command).toHaveBeenCalledExactlyOnceWith('play', { uri: tracks[3].uri, contextUri: followed.uri });
+  });
+});
+
 describe('Music volume', () => {
   const said = 'This device does not allow volume control from here.';
 

@@ -18,6 +18,9 @@
   stays on the main page as long as it is below 100%.
 - **Music volume** says when a device does not allow volume control from here, and shows — instead of a made-up 50%.
 
+**Library**
+- A song chosen from **Up next** plays inside its playlist, so the rest of it stays next.
+
 **Panel**
 - **Sign out** says what else it removes before you confirm, and has a **Cancel** button.
 - On a full disk, pinning, changing the balance mode, clearing the search history, saving the player key, signing in

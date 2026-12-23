@@ -99,7 +99,7 @@ choose from a playlist or album plays inside it, so the rest of it plays next.
 
 Spotify shows the songs only of playlists you own or collaborate on. A playlist you only
 follow opens with **Play** and **Shuffle**, a short explanation and, while it plays, **Up next**
-from the queue.
+from the queue. A song you choose there plays inside the playlist, so the rest of it stays next.
 
 **Search** finds songs, albums, artists, playlists and podcasts, keeps your recent searches
 and loads more results on request.
