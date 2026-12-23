@@ -1403,6 +1403,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_property_has_the_text_the_saved_fingerprints_hold() {
+        for (value, text) in [
+            (json!("Game"), "Game"),
+            (json!(5), "5"),
+            (json!(1.5), "1.5"),
+            (json!(0), ""),
+            (json!(0.0), ""),
+            (json!(true), "True"),
+            (json!(false), ""),
+            (Value::Null, ""),
+        ] {
+            assert_eq!(
+                Maybe::<Property>::read(value.clone()).text(),
+                text,
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
     fn volumes_out_of_range_are_refused() {
         let gains = |list: Value| Maybe::<Vec<f64>>::read(list).0.filter(|gains| valid(gains));
         assert_eq!(gains(json!([0, 10])), Some(vec![0.0, 10.0]));
@@ -1546,6 +1566,13 @@ pub(crate) mod tests {
         let known = json!([{"id": 2, "type": "b"}, {"id": 3, "type": "c"}]);
         assert_eq!(graph.snapshot(), Some(read(&known)));
         assert!(graph.feed("{}").is_err());
+    }
+
+    #[test]
+    fn the_monitor_waits_for_the_rest_of_an_update_but_not_after_damage() {
+        for (text, fine) in [("[{\"id\": 1", true), ("[1 2]", false), ("[] x", false)] {
+            assert_eq!(unfed().feed(text).is_ok(), fine, "{text}");
+        }
     }
 
     #[test]
@@ -2027,6 +2054,67 @@ pub(crate) mod tests {
             mixer.set_volume(100).await.unwrap();
             assert_eq!([pipewire.gain(10), pipewire.gain(11)], [0.7, 0.8]);
         });
+    }
+
+    #[test]
+    fn a_stream_changed_just_before_it_is_lowered_is_known_at_the_next_look() {
+        for (stays, gain) in [(true, 0.7), (false, 0.5)] {
+            let dir = crate::testing::Scratch::new();
+            let (mut mixer, pipewire) = over(store(&dir), vec![stream(10, 100, "Game", 1.0)]);
+            pipewire.props(10, &[("mute", json!(true)), ("softMute", json!(true))]);
+            let first = Cell::new(true);
+            Rc::get_mut(&mut mixer).unwrap().owned_player_pid = Box::new({
+                let pipewire = pipewire.clone();
+                move || {
+                    if first.replace(false) {
+                        pipewire.props(10, &[("softVolumes", json!([0.7, 0.7]))]);
+                    }
+                    None
+                }
+            });
+            crate::testing::block_local(async {
+                tick(&mixer, 50).await;
+                assert_eq!((pipewire.gain(10), pipewire.writes.get()), (0.7, 0));
+                if !stays {
+                    pipewire.props(10, &[("softVolumes", json!([1.0, 1.0]))]);
+                }
+                tick(&mixer, 50).await;
+                assert_eq!(pipewire.gain(10), gain); // another mixer's gain is left alone
+            });
+        }
+    }
+
+    #[test]
+    fn a_stream_another_mixer_takes_after_the_user_changed_it_is_left_to_it() {
+        for (user, lowered) in [
+            (
+                vec![
+                    ("channelVolumes", json!([0.6, 0.6])),
+                    ("softVolumes", json!([0.6, 0.6])),
+                ],
+                0.3,
+            ),
+            (
+                vec![
+                    ("mute", json!(true)),
+                    ("softMute", json!(true)),
+                    ("softVolumes", json!([1.0, 1.0])),
+                ],
+                0.5,
+            ),
+        ] {
+            let dir = crate::testing::Scratch::new();
+            let (mixer, pipewire) = over(store(&dir), vec![stream(10, 100, "Game", 1.0)]);
+            crate::testing::block_local(async {
+                mixer.set_volume(50).await.unwrap();
+                pipewire.props(10, &user);
+                tick(&mixer, 50).await;
+                assert_eq!(pipewire.gain(10), lowered);
+                pipewire.props(10, &[("softVolumes", json!([0.7, 0.7]))]);
+                tick(&mixer, 50).await;
+                assert_eq!(pipewire.gain(10), 0.7);
+            });
+        }
     }
 
     #[test]
