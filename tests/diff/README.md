@@ -68,7 +68,7 @@ timing, not behaviour. Two runs at once need a `TMPDIR` each: the sandbox is mad
   searches, saving the player key, a sign-out and a sign-in, then the same changes with room again. 2.1.0 lost the new
   refresh token here: compare it with an earlier Rust build instead.
 - `later`: the same with nothing asked of the backend after the disk has room again: the token is saved within 30 s
-  (3.0.0 saved it only with the next request).
+  (an earlier Rust build saved it only with the next request).
 
 Left out of the comparison: the backend's log, the time an access token expires (`expires_at`), positions and times in
 the answers (`progress`, `updatedAt`, `sourceTimestamp`, `endsAt`, `remaining`, `retryAfter` and the like), the
