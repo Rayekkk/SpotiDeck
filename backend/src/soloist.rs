@@ -959,6 +959,9 @@ pub(crate) mod tests {
         pub port: u16,
         /// The commands it got (without the status queries).
         pub commands: RefCell<Vec<Value>>,
+        queries: RefCell<Vec<String>>,
+        /// Confirm commands, but tell nothing about the state any more.
+        mute: Cell<bool>,
         /// Hang up on a command instead of confirming it.
         pub hang_up: Cell<bool>,
         pub connections: Cell<u32>,
@@ -990,22 +993,23 @@ pub(crate) mod tests {
         String::from_utf8(request).unwrap()
     }
 
-    /// Accept one connection and upgrade it; a `salt` spoils the proof that the server knows the client's key.
+    /// Accept one connection and upgrade it, with one part of the answer replaced.
     async fn upgraded(
         listener: &tokio::net::TcpListener,
-        salt: &str,
+        (part, other): (&str, &str),
     ) -> BufReader<tokio::net::TcpStream> {
         use sha1::Digest;
         let mut stream = BufReader::new(listener.accept().await.unwrap().0);
         let request = read_request(&mut stream).await;
         let key = request.split("Sec-WebSocket-Key: ").nth(1).unwrap();
         let key = key.split("\r\n").next().unwrap();
-        let hash = sha1::Sha1::digest(format!("{key}{WS_GUID}{salt}").as_bytes());
+        let hash = sha1::Sha1::digest(format!("{key}{WS_GUID}").as_bytes());
         let answer = format!(
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
 Sec-WebSocket-Accept: {}\r\n\r\n",
             crate::sp::b64std(&hash)
         );
+        let answer = answer.replacen(part, other, 1);
         stream.write_all(answer.as_bytes()).await.unwrap();
         stream
     }
@@ -1016,13 +1020,15 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
             let server = Rc::new(Self {
                 port: listener.local_addr().unwrap().port(),
                 commands: RefCell::new(vec![]),
+                queries: RefCell::new(vec![]),
+                mute: Cell::new(false),
                 hang_up: Cell::new(false),
                 connections: Cell::new(0),
             });
             let this = server.clone();
             tokio::task::spawn_local(async move {
                 loop {
-                    let stream = upgraded(&listener, "").await;
+                    let stream = upgraded(&listener, ("", "")).await;
                     this.connections.set(this.connections.get() + 1);
                     let _ = this.talk(stream, active).await;
                 }
@@ -1033,7 +1039,7 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
         async fn talk(
             &self,
             mut stream: BufReader<tokio::net::TcpStream>,
-            active: bool,
+            mut active: bool,
         ) -> std::io::Result<()> {
             for event in hello(active) {
                 stream.write_all(&text_frame(&event)).await?;
@@ -1049,7 +1055,17 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
                 }
                 let message: Value = serde_json::from_slice(&body).unwrap();
                 let command = message["command"].clone();
-                if command.as_str().unwrap().starts_with("get_") {
+                if let Some(query) = command.as_str().unwrap().strip_prefix("get_") {
+                    self.queries.borrow_mut().push(query.into());
+                    let [auth, state] = hello(active).try_into().unwrap();
+                    let answer = match query {
+                        "auth_state" => auth,
+                        "state" => state,
+                        _ => continue,
+                    };
+                    if !self.mute.get() {
+                        stream.write_all(&text_frame(&answer)).await?;
+                    }
                     continue;
                 }
                 self.commands.borrow_mut().push(message);
@@ -1058,7 +1074,8 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
                 }
                 let result = json!({"type": "command_result", "command": command});
                 stream.write_all(&text_frame(&result)).await?;
-                if command == "activate" {
+                if command == "activate" && !self.mute.get() {
+                    active = true;
                     for event in hello(true) {
                         stream.write_all(&text_frame(&event)).await?;
                     }
@@ -1077,13 +1094,10 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
     }
 
     async fn ready(client: &SoloistClient) {
-        for _ in 0..500 {
-            if client.snapshot().is_some() {
-                return;
-            }
-            tokio::time::sleep(secs(0.01)).await;
-        }
-        panic!("no state from the local player");
+        until("state from the local player", || {
+            client.snapshot().is_some()
+        })
+        .await;
     }
 
     #[test]
@@ -1107,6 +1121,20 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
         let unread = || Err(String::new()); // no command at all
         assert_eq!(sent("volume", json!(true)), unread());
         assert_eq!(sent("volume", json!(101)), invalid());
+        assert_eq!(
+            sent("previous", json!(null)),
+            Ok(json!([{"command": "skip_prev"}]))
+        );
+        assert_eq!(
+            sent("shuffle", json!(true)),
+            Ok(json!([{"command": "set_shuffle", "enabled": true}]))
+        );
+        assert_eq!(
+            sent("seek", json!(i32::MAX)),
+            Ok(json!([{"command": "seek", "position_ms": i32::MAX}]))
+        );
+        assert_eq!(sent("seek", json!(-1)), invalid());
+        assert_eq!(sent("seek", json!(2147483648_i64)), invalid());
         assert_eq!(
             sent("repeat", json!("track")),
             Ok(json!([{"command": "set_repeat_context", "enabled": false},
@@ -1185,6 +1213,232 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
         });
     }
 
+    type Connected = Result<(Rc<LocalSocket>, BufReader<OwnedReadHalf>), Broken>;
+
+    /// The server's end of a connection and the client's, after an upgrade with this change.
+    async fn connected(change: (&str, &str)) -> (BufReader<tokio::net::TcpStream>, Connected) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::join!(upgraded(&listener, change), LocalSocket::connect(port))
+    }
+
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(secs(0.01)).await;
+        }
+        panic!("no {what}");
+    }
+
+    /// Moves the clock of the waits (not `mono` or `wall`), and lets what waited go on.
+    async fn skip(seconds: f64) {
+        tokio::time::pause();
+        tokio::time::advance(secs(seconds)).await;
+        tokio::time::resume();
+        tokio::time::sleep(secs(0.02)).await;
+    }
+
+    #[test]
+    fn the_position_moves_on_while_music_plays_and_stops_at_the_end() {
+        let client = SoloistClient::new(Box::new(|| None), Box::new(|| true));
+        client.connected.set(true);
+        client.event(&hello(true)[0]);
+        // status, speed, seconds since the position was told, length -> position
+        for (status, speed, ago, length, expected) in [
+            ("playing", 1, 5, 90000, 25000),
+            ("playing", 2, 5, 90000, 30000),
+            ("playing", 1, 100, 90000, 90000),
+            ("playing", 1, 100, 0, 120000), // the length is not known
+            ("paused", 1, 5, 90000, 20000),
+        ] {
+            let mut state = hello(true).remove(1);
+            state["status"] = json!(status);
+            state["item"]["decorations"]["playback"]["duration_ms"] = json!(length);
+            state["position"] = json!({"position_ms": 20000, "timestamp_ms": now_ms() - ago * 1000, "speed": speed});
+            client.event(&state);
+            let position = client.snapshot().unwrap().position.0.unwrap();
+            let late = position.position_ms.unwrap() - f64::from(expected);
+            assert!((0.0..1000.0).contains(&late), "{state}: {late}");
+        }
+    }
+
+    #[test]
+    fn a_state_is_shown_only_while_it_is_known_to_be_true() {
+        // connected, signed in, seconds since the last event
+        for (connected, logged_in, ago, shown) in [
+            (true, true, 0, true),
+            (false, true, 0, false),
+            (true, false, 0, false),
+            (true, true, 28, true),
+            (true, true, 31, false), // after a suspend
+        ] {
+            let client = SoloistClient::new(Box::new(|| None), Box::new(|| true));
+            hello(true).iter().for_each(|event| client.event(event));
+            client.connected.set(connected);
+            client.logged_in.set(logged_in);
+            client.updated.set(now_ms() - ago * 1000);
+            let case = (connected, logged_in, ago);
+            assert_eq!(client.snapshot().is_some(), shown, "{case:?}");
+            assert_eq!(client.connected.get(), connected && ago < 30, "{case:?}");
+        }
+    }
+
+    #[test]
+    fn a_confirmed_seek_is_shown_at_once_as_a_newer_state() {
+        let client = SoloistClient::new(Box::new(|| None), Box::new(|| true));
+        client.connected.set(true);
+        client.accept_seek(1); // nothing to change yet
+        let mut last = client.revision.get();
+        for event in hello(true) {
+            client.event(&event);
+            assert!(client.revision.get() > last);
+            last = client.revision.get();
+        }
+        client.accept_seek(70000);
+        let state = client.snapshot().unwrap();
+        assert!(state.revision > last);
+        let position = state.position.0.unwrap();
+        assert!((70000.0..71000.0).contains(&position.position_ms.unwrap()));
+        assert_eq!(*position.speed, Some(1.0));
+    }
+
+    #[test]
+    fn a_selection_that_is_never_confirmed_ends_after_three_seconds_or_a_sign_out() {
+        for sign_out in [false, true] {
+            crate::testing::block_local(async {
+                let server = Server::start(false).await;
+                let client = client(&server).await;
+                server.mute.set(true);
+                let this = client.clone();
+                let selection =
+                    tokio::task::spawn_local(async move { this.activate(&|| true).await });
+                until("question about the state", || {
+                    server.queries.borrow().iter().any(|q| q == "state")
+                })
+                .await;
+                if sign_out {
+                    client.event(&json!({"type": "auth_state", "logged_in": false}));
+                } else {
+                    skip(2.0).await;
+                    assert!(!selection.is_finished());
+                    skip(1.0).await;
+                }
+                let e = tokio::time::timeout(secs(2.0), selection).await;
+                let e = e.expect("still waits").unwrap().unwrap_err();
+                assert_eq!(crate::sp::code(&e), "local_uncertain");
+                client.close().await;
+            });
+        }
+    }
+
+    #[test]
+    fn a_connection_stays_only_while_the_player_answers() {
+        crate::testing::block_local(async {
+            let server = Server::start(true).await;
+            let client = client(&server).await;
+            for round in 1..=3 {
+                let before = client.revision.get();
+                skip(HEALTH_INTERVAL).await;
+                until("answer", || client.revision.get() == before + 2).await;
+                skip(HEALTH_TIMEOUT).await;
+                assert!(client.connected.get(), "round {round}");
+            }
+            assert_eq!(server.connections.get(), 1);
+            server.mute.set(true);
+            let asked = server.queries.borrow().len();
+            skip(HEALTH_INTERVAL).await;
+            until("question", || server.queries.borrow().len() == asked + 2).await;
+            assert!(client.connected.get());
+            skip(HEALTH_TIMEOUT).await;
+            until("new connection", || server.connections.get() == 2).await;
+            client.close().await;
+        });
+    }
+
+    #[test]
+    fn the_queue_is_asked_for_once_after_signing_in() {
+        crate::testing::block_local(async {
+            let server = Server::start(true).await;
+            let client = client(&server).await;
+            for _ in 0..2 {
+                client.request(Command::Pause, None).await.unwrap();
+            }
+            assert_eq!(*server.queries.borrow(), ["queue"]);
+            client.close().await;
+        });
+    }
+
+    #[test]
+    fn a_command_whose_caller_goes_away_closes_the_connection() {
+        crate::testing::block_local(async {
+            let (mut stream, connected) = connected(("", "")).await;
+            let (socket, _reader) = connected.ok().unwrap();
+            let client = SoloistClient::new(Box::new(|| None), Box::new(|| true));
+            client.connected.set(true);
+            hello(true).iter().for_each(|event| client.event(event));
+            *client.socket.borrow_mut() = Some(socket);
+            let request = client.request(Command::Pause, None);
+            assert!(tokio::time::timeout(secs(0.05), request).await.is_err());
+            assert!(client.snapshot().is_none());
+            let mut rest = vec![];
+            let end = tokio::time::timeout(secs(2.0), stream.read_to_end(&mut rest)).await;
+            assert!(end.is_ok());
+        });
+    }
+
+    #[test]
+    fn a_connection_is_tried_six_times_and_only_while_the_player_lives() {
+        // how many times the player is found alive before it ends -> tenths of a second of each try, and of the end
+        for (lives, tries, end) in [
+            (u32::MAX, vec![0, 2, 7, 17, 37, 77], 157),
+            (1, vec![0], 0),
+            (0, vec![], 0),
+        ] {
+            crate::testing::block_local(async {
+                tokio::time::pause();
+                let began = tokio::time::Instant::now();
+                let now = move || began.elapsed().as_millis() / 100;
+                let tried = Rc::new(RefCell::new(vec![]));
+                let (this, left) = (tried.clone(), Cell::new(lives));
+                let client = SoloistClient::new(
+                    Box::new(move || {
+                        this.borrow_mut().push(now());
+                        None
+                    }),
+                    Box::new(move || {
+                        let alive = left.get() > 0;
+                        left.set(left.get().saturating_sub(1));
+                        alive
+                    }),
+                );
+                client.start();
+                let task = client.task.borrow_mut().take().unwrap();
+                let ended = tokio::time::timeout(secs(60.0), task).await;
+                ended.expect("still tries").unwrap();
+                assert_eq!((&*tried.borrow(), now()), (&tries, end));
+            });
+        }
+    }
+
+    #[test]
+    fn the_connection_ends_with_the_player() {
+        crate::testing::block_local(async {
+            let server = Server::start(true).await;
+            let (port, alive) = (server.port, Rc::new(Cell::new(true)));
+            let this = alive.clone();
+            let client =
+                SoloistClient::new(Box::new(move || Some(port)), Box::new(move || this.get()));
+            client.start();
+            ready(&client).await;
+            alive.set(false);
+            client.request(Command::Pause, None).await.unwrap();
+            until("end", || client.task_running() == Some(false)).await;
+            assert!(client.snapshot().is_none());
+        });
+    }
+
     /// What the client reads from these bytes, sent after a good upgrade.
     fn received(bytes: &[u8]) -> Option<Value> {
         received_until(bytes, false)
@@ -1193,20 +1447,17 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
     /// The same, with the connection closed after them when `ended`.
     fn received_until(bytes: &[u8], ended: bool) -> Option<Value> {
         crate::testing::block_local(async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
+            let (mut stream, connected) = connected(("", "")).await;
+            let (socket, mut reader) = connected.ok().unwrap();
             let serve = async {
-                let mut stream = upgraded(&listener, "").await;
                 stream.write_all(bytes).await.unwrap();
                 if ended {
                     stream.shutdown().await.unwrap();
                 }
-                stream
             };
-            let (_stream, connected) = tokio::join!(serve, LocalSocket::connect(port));
-            let (socket, mut reader) = connected.ok().unwrap();
             let read = tokio::time::timeout(secs(2.0), socket.receive(&mut reader));
-            read.await.expect("still waits for more").ok()
+            let ((), read) = tokio::join!(serve, read);
+            read.expect("still waits for more").ok()
         })
     }
 
@@ -1221,23 +1472,89 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
             b"\x80\x02{}",                  // the end of a message that never began
             b"\x81\x7f\0\0\0\0\x7f\0\0\0",  // 2 GB: refused before its body
             b"\x81\x7f\xff\xff\xff\xff\xff\xff\xff\xff",
-            b"\x81\x02[]",       // not an object
-            b"\x81\x02\xff\xfe", // not UTF-8
-            b"\x88\x00",         // closed
+            b"\x81\x02[]",                // not an object
+            b"\x81\x02\xff\xfe",          // not UTF-8
+            b"\x88\x00",                  // closed
+            b"\x01\x05{\"a\":\x81\x021}", // a new message inside another
+            b"\x09\x00\x81\x02{}",        // a ping in parts
         ] {
             assert_eq!(received(bad), None, "{bad:x?}");
         }
+        for (size, answer) in [(125, Some(json!({}))), (126, None)] {
+            let ping = server_frame(0x89, &vec![0; size], false);
+            let bytes = [ping, b"\x81\x02{}".to_vec()].concat();
+            assert_eq!(received(&bytes), answer, "a ping of {size} bytes");
+        }
+        let largest = json!({"a": "x".repeat((1 << 20) - 8)}); // 1 MB with the 8 bytes around it
+        let bytes = server_frame(0x81, largest.to_string().as_bytes(), true);
+        assert!(received(&bytes) == Some(largest));
     }
 
     #[test]
-    fn a_server_that_does_not_know_the_key_is_refused() {
+    fn a_message_of_any_length_reaches_the_server_whole() {
         crate::testing::block_local(async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let (_stream, connected) =
-                tokio::join!(upgraded(&listener, "x"), LocalSocket::connect(port));
-            assert!(connected.is_err());
+            let (mut stream, connected) = connected(("", "")).await;
+            let (socket, _reader) = connected.ok().unwrap();
+            for size in [0, 125, 126, 65535, 65536, 1 << 20] {
+                let payload: Vec<u8> = (0..size).map(|i| i as u8).collect();
+                let read = async {
+                    let (first, second) = (stream.read_u8().await?, stream.read_u8().await?);
+                    let length = match second & 127 {
+                        126 => u64::from(stream.read_u16().await?),
+                        127 => stream.read_u64().await?,
+                        short => u64::from(short),
+                    };
+                    assert_eq!((first, second & 128, length), (0x81, 128, size as u64));
+                    let mut body = vec![0; 4 + size];
+                    stream.read_exact(&mut body).await?;
+                    let (mask, body) = body.split_at(4);
+                    let body = body.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]);
+                    std::io::Result::Ok(body.collect::<Vec<u8>>())
+                };
+                let read = tokio::time::timeout(secs(2.0), read);
+                let (sent, read) = tokio::join!(socket.frame(1, &payload), read);
+                assert!(sent.is_ok() && read.unwrap().unwrap() == payload, "{size}");
+            }
+            assert!(socket.frame(1, &vec![0; (1 << 20) + 1]).await.is_err());
         });
+    }
+
+    #[test]
+    fn closing_ends_a_read_while_the_server_stays() {
+        crate::testing::block_local(async {
+            let (_stream, connected) = connected(("", "")).await;
+            let (socket, _reader) = connected.ok().unwrap();
+            socket.close().await;
+            let closed = tokio::time::timeout(secs(2.0), socket.closed()).await;
+            assert!(closed.is_ok());
+            assert!(socket.send(&Command::Pause).await.is_err());
+        });
+    }
+
+    #[test]
+    fn an_upgrade_answer_with_one_fault_is_refused() {
+        let accepts = |part: &str, other: &str| {
+            crate::testing::block_local(async { connected((part, other)).await.1.is_ok() })
+        };
+        assert!(accepts(
+            "Connection: Upgrade",
+            "connection: keep-alive, upgrade"
+        ));
+        for (part, other) in [
+            ("101", "200"),
+            ("Upgrade: websocket", "Upgrade: h2c"),
+            ("Connection: Upgrade", "Connection: close"),
+            ("Accept: ", "Accept: x"), // it does not know the client's key
+            ("Connection", "Sec-WebSocket-Extensions: x\r\nConnection"),
+            ("Connection", "Upgrade: websocket\r\nConnection"), // twice
+        ] {
+            assert!(!accepts(part, other), "{other}");
+        }
+        // 129 bytes without the filling: the status, three headers and the blank line
+        for (size, accepted) in [(16389, true), (16390, false)] {
+            let filling = format!("X: {}\r\nConnection", "x".repeat(size - 129 - 5));
+            assert_eq!(accepts("Connection", &filling), accepted, "{size}");
+        }
     }
 
     /// One frame of the server; `wide` writes its length in more bytes than it needs.
