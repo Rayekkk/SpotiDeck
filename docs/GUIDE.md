@@ -143,9 +143,11 @@ lowered, other audio goes to 100%.
 | Halfway to the right | 50% | 100% |
 | Fully right | 0% | 100% |
 
-Balance works only while Spotify plays on the handheld. While music plays on another device
-or nothing plays, other audio returns to 100% and the slider waits; SpotiDeck never changes
-another device's volume in this mode.
+Balance works only while the handheld is Spotify's playback device; otherwise the slider waits, and
+SpotiDeck never changes another device's volume in this mode. Pausing the music keeps the balance.
+**Stop player** brings other audio back to 100% at once. When the music moves to another device or the
+player ends by itself, that happens while SpotiDeck is open in the Quick Access menu, so open it if a
+game stays quiet.
 
 ### Listen on this handheld
 
