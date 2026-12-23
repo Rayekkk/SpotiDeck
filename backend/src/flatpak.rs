@@ -650,6 +650,7 @@ impl FlatpakPlayer {
             *self.props.borrow_mut() = Mpris::default();
             self.active_hint.set(false);
             self.audio_running.set(false);
+            *self.error.borrow_mut() = None; // it was about the app that is gone
             self.close_graph();
             return Ok(());
         }
@@ -876,6 +877,7 @@ impl FlatpakPlayer {
         *self.owner.borrow_mut() = None;
         *self.props.borrow_mut() = Mpris::default();
         *self.instance.borrow_mut() = None;
+        *self.error.borrow_mut() = None;
         self.active_hint.set(false);
         self.audio_running.set(false);
         self.close_graph();
@@ -2015,6 +2017,27 @@ printf '%s\\n' \"$name $*\" >> calls
                 assert_eq!(player.error.borrow().as_deref(), expected, "{what}");
                 watch.abort();
             }
+        });
+    }
+
+    #[test]
+    fn an_error_of_the_app_goes_away_with_it() {
+        alone("an_error_of_the_app_goes_away_with_it", async |world| {
+            world.owns_session();
+            world.opens_app();
+            world.write("monitor", "exit 1");
+            world.remove("GetAll"); // the sign-in window
+            let player = world.known(0.0).clone();
+            soon(player.start(false, false)).await.unwrap();
+            until("the error", || player.error.borrow().is_some()).await;
+            soon(player.stop(true, false)).await.unwrap();
+            assert_eq!(*player.error.borrow(), None, "stopped");
+
+            soon(world.known(0.0).start(false, false)).await.unwrap();
+            until("the error", || player.error.borrow().is_some()).await;
+            world.closes_app();
+            until("the end", || player.instance.borrow().is_none()).await;
+            assert_eq!(*player.error.borrow(), None, "closed by the user");
         });
     }
 
