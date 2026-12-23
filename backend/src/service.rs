@@ -910,7 +910,7 @@ impl Service {
                 match read {
                     Ok(state) => {
                         if self.confirm_device_selection(&selection, state.as_ref()) {
-                            self.fresh_playback(state.as_ref())?;
+                            self.fresh_playback(state.as_ref());
                             return Ok(());
                         }
                     }
@@ -1017,9 +1017,9 @@ impl Service {
     }
 
     /// `local_playback` with `remote` just read from Spotify, from which the player also learns its Connect device.
-    fn fresh_playback(&self, remote: Option<&Playback>) -> Result<Option<Playback>, Error> {
-        self.player.observe_remote(remote)?;
-        Ok(self.local_playback(remote, true))
+    fn fresh_playback(&self, remote: Option<&Playback>) -> Option<Playback> {
+        self.player.observe_remote(remote);
+        self.local_playback(remote, true)
     }
 
     /// What the local player plays, while it is the active receiver. `remote` is what Spotify says, by default as last
@@ -1136,7 +1136,7 @@ impl Service {
             self.cloud_ready_at.set(Some(mono()));
         }
         let local = match identity == self.identity() {
-            true => self.fresh_playback(state.as_ref())?,
+            true => self.fresh_playback(state.as_ref()),
             false => self.local_playback(state.as_ref(), false),
         };
         Ok(local.or_else(|| self.reconcile_playback(state, identity.0)))

@@ -595,12 +595,12 @@ impl FlatpakPlayer {
     }
 
     /// Learns from `remote`, what the account itself plays, which Connect device this app is.
-    pub fn observe_remote(&self, remote: Option<&Playback>) -> Result<(), Error> {
+    pub fn observe_remote(&self, remote: Option<&Playback>) {
         let Some((remote, device)) = remote
             .and_then(|remote| Some((remote, remote.device.as_ref()?)))
             .filter(|(_, device)| device.active)
         else {
-            return Ok(());
+            return;
         };
         let props = self.props.borrow().clone();
         let linked = self.connect_id.borrow().is_some();
@@ -620,10 +620,11 @@ impl FlatpakPlayer {
                     "" => "Spotify (Flatpak)",
                     name => name,
                 };
-                self.store.update(&[
+                // A full disk must not cost what Spotify says plays: the link is saved later.
+                self.store.keep(&[
                     ("flatpak_device_id", json!(id)),
                     ("flatpak_device_name", json!(name)),
-                ])?;
+                ]);
                 *self.connect_id.borrow_mut() = Some(id.clone());
                 *self.device_name.borrow_mut() = name.to_owned();
             }
@@ -633,7 +634,6 @@ impl FlatpakPlayer {
         self.active_hint.set(ours);
         self.remote_observed.set(mono());
         self.remote_other.set(connect.is_some() && !ours);
-        Ok(())
     }
 
     async fn refresh(&self) -> Result<(), Error> {
@@ -1166,13 +1166,18 @@ pub mod tests {
             ("a place", remote(ours, 90_000, "Computer")),
             ("a device", remote(ours, 30_000, "Smartphone")),
         ] {
-            player.observe_remote(Some(&other)).unwrap();
+            player.observe_remote(Some(&other));
             assert_eq!(player.owned_device_id(), None, "another {what}");
         }
+        // a full disk does not stop it: the link is saved later
         let same = remote(ours, 31_000, "Computer");
-        player.observe_remote(Some(&same)).unwrap();
+        dk::fs::fault::fail_after_bytes(0, dk::fs::fault::ENOSPC);
+        crate::testing::block_local(async { player.observe_remote(Some(&same)) });
+        dk::fs::fault::clear();
         assert_eq!(player.owned_device_id().as_deref(), Some("desk"));
-        assert_eq!(store.get("flatpak_device_id"), json!("desk"));
+        store.save_kept();
+        let saved = Store::new(&dir.path().join("settings")).unwrap();
+        assert_eq!(saved.get("flatpak_device_id"), json!("desk"));
     }
 
     /// A value as busctl writes it.

@@ -39,6 +39,7 @@
 **Player**
 - Installing or updating the player on a full disk says to check free space instead of your connection.
 - **Start** and **Stop** work on a full disk too, instead of showing an error after the player started or stopped.
+- On a full disk the panel shows what the Spotify app (Flatpak) plays also before the app is linked, not an error.
 - After Decky crashed while the player was on, the player starts again without restarting the device.
 - A playback command Spotify cannot do right now says so, instead of blaming Premium, your app or the playlist.
 

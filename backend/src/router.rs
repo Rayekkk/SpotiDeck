@@ -123,10 +123,9 @@ impl Player {
         *self.flatpak.api.borrow_mut() = Some(spotify);
     }
 
-    pub fn observe_remote(&self, state: Option<&Playback>) -> Result<(), Error> {
-        match self.kind.get() {
-            Engine::Flatpak => self.flatpak.observe_remote(state),
-            Engine::Soloist => Ok(()),
+    pub fn observe_remote(&self, state: Option<&Playback>) {
+        if self.kind.get() == Engine::Flatpak {
+            self.flatpak.observe_remote(state);
         }
     }
 
