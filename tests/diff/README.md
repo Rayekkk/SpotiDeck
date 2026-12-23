@@ -80,7 +80,8 @@ child gets SIGTERM from the kernel). Not in a case (it needs the real app or dep
 recovery after a stuck login, a sleep timer that runs out, the 30 s reassertion of other apps' volume, the updater
 (shared `dk::update`, compared in DeckyLS's cases). These are tested on the device or covered by the unit tests.
 
-Known differences from 2.1.0, not in the cases:
+Known differences from 2.1.0; only those of the volume (`music_volume`, the balance chosen while music plays) show in
+the cases (`soloist`, `local`, `app`, `switch`):
 
 - JSON nested deeper than 128 levels, from Spotify, Soloist, PipeWire or the session bus, is refused as invalid data;
   2.1.0 read it. Integers beyond 64 bits in it are read as floats (every number SpotiDeck reads is range-checked far
@@ -121,6 +122,8 @@ Known differences from 2.1.0, not in the cases:
 - A small number reads `0.000032` in the account file and in what `pw-cli` gets, not `3.2e-05`: the same value.
 - In Balance mode a player that is not running gives the other apps their volume back at the panel's next read; 2.1.0
   waited for Spotify's answer first, which never came without a network or an account.
+- The last volume of Soloist on this handheld is kept (`music_volume` in the account file) and is its
+  `--initial-volume` in Separate; 2.1.0 always started it at 50.
 - The phone page also ends at the time the panel counts down to; 2.1.0 did not count a sleep of the handheld.
 - Playback accepted from a command is compared with the last snapshot by value; 2.1.0 compared the same object.
 - A new refresh token that cannot be saved is used anyway and written later (every 30 s until it is saved, and at the

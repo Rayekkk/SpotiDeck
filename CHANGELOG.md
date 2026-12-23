@@ -8,6 +8,9 @@
 
 ### 🔧 Changed
 
+**Player**
+- The Soloist player starts at the volume it had last on this handheld instead of always 50%.
+
 **Panel**
 - **Sign out** says what else it removes before you confirm, and has a **Cancel** button.
 - On a full disk, pinning, changing the balance mode, clearing the search history, saving the player key, signing in

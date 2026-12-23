@@ -431,8 +431,29 @@ impl Soloist {
             if let Command::Seek { position_ms } = command {
                 local.accept_seek(position_ms);
             }
+            if let Command::SetVolume { volume } = command {
+                local.volume.set(Some(volume));
+                self.keep_volume(&local);
+            }
         }
         Ok(())
+    }
+
+    /// The volume this player starts with next time. In Balance mode the balance decides it.
+    fn keep_volume(&self, local: &SoloistClient) {
+        let volume = local.volume.get().map(|volume| json!(volume));
+        if let Some(volume) = volume.filter(|v| *v != self.store.get("music_volume"))
+            && self.store.get("audio_mode") != json!("balance")
+        {
+            self.store.keep(&[("music_volume", volume)]);
+        }
+    }
+
+    /// Takes the client of a player that ends, and keeps the volume it had, also one set on another device.
+    fn retire_local(&self) -> Option<Rc<SoloistClient>> {
+        let local = self.local.borrow_mut().take()?;
+        self.keep_volume(&local);
+        Some(local)
     }
 
     /// Select this owned Soloist receiver without sending play.
@@ -747,8 +768,7 @@ impl Soloist {
 
     async fn launch(self: &Rc<Self>, generation: u64) -> Result<(), Error> {
         // A manual Start can win the race with the previous child's exit watcher: retire it first.
-        let local = self.local.borrow_mut().take();
-        if let Some(local) = local {
+        if let Some(local) = self.retire_local() {
             local.close().await;
         }
         let tasks: Vec<JoinHandle<()>> = [
@@ -783,13 +803,14 @@ impl Soloist {
             }
         }
         self.fatal.set(false);
-        let balance = self.store.get_or("audio_balance", json!(50));
-        let initial_volume = match balance.as_i64().filter(|b| (0..=100).contains(b)) {
-            Some(balance) if self.store.get("audio_mode") == json!("balance") => {
-                (2 * balance).min(100)
+        let percent = |value: Value| value.as_i64().filter(|v| (0..=100).contains(v));
+        let initial_volume = match self.store.get("audio_mode") == json!("balance") {
+            true => {
+                percent(self.store.get_or("audio_balance", json!(50))).map(|b| (2 * b).min(100))
             }
-            _ => 50,
-        };
+            false => percent(self.store.get("music_volume")),
+        }
+        .unwrap_or(50);
         // An older build without setup-api-key still gets the key as an argument.
         let key: Vec<String> = match self.save_key_to(&state).await {
             true => vec![],
@@ -1018,8 +1039,7 @@ impl Soloist {
         self.wanted.set(false);
         self.generation.set(self.generation.get() + 1);
         self.cancel_recovery().await;
-        let local = self.local.borrow_mut().take();
-        if let Some(local) = local {
+        if let Some(local) = self.retire_local() {
             local.close().await;
         }
         let process = self.process.borrow_mut().take();
@@ -1065,7 +1085,7 @@ impl Soloist {
         {
             task.abort();
         }
-        if let Some(local) = self.local.borrow_mut().take() {
+        if let Some(local) = self.retire_local() {
             local.abandon();
         }
         let deadline = mono() + STOP_SECONDS;
@@ -1192,6 +1212,48 @@ pub(crate) mod tests {
             assert!(std::time::Instant::now() < end, "never: {what}");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[test]
+    fn the_player_keeps_the_volume_it_had_when_it_ended() {
+        let dir = Scratch::new();
+        block_local(async {
+            let player = player(&dir);
+            let kept = || player.store.get("music_volume");
+            let server = Server::start(true).await;
+            let changed = |volume: i64| json!({"type": "volume_changed", "volume": volume});
+            let volume = |volume| Control::Volume(volume);
+
+            runs(&player, client(&server).await);
+            player.local_command(&volume(80.0)).await.unwrap();
+            assert_eq!(kept(), json!(80)); // at once: the handheld may lose its power
+            // turned down on a phone: the next start is not louder than that
+            let local = player.local.borrow().clone().unwrap();
+            local.event(&changed(20));
+            assert_eq!(kept(), json!(80));
+            *player.process.borrow_mut() = None;
+            player.stop(false).await.unwrap();
+            assert_eq!(kept(), json!(20));
+
+            // the unload keeps it too, and not what a device that is not active says
+            runs(&player, client(&server).await);
+            let local = player.local.borrow().clone().unwrap();
+            local.event(&changed(35));
+            local.event(&json!({"type": "device_changed", "is_active": false}));
+            local.event(&changed(90));
+            *player.process.borrow_mut() = None;
+            player.abandon(async {}).await;
+            assert_eq!(kept(), json!(35));
+
+            // the volume of the balance is no choice of a music volume
+            let balance = [("audio_mode", json!("balance"))];
+            player.store.update(&balance).unwrap();
+            runs(&player, client(&server).await);
+            player.local_command(&volume(100.0)).await.unwrap();
+            *player.process.borrow_mut() = None;
+            player.stop(false).await.unwrap();
+            assert_eq!(kept(), json!(35));
+        });
     }
 
     #[test]
@@ -2068,17 +2130,25 @@ mod program_tests {
     }
 
     #[test]
-    fn the_player_starts_at_the_volume_of_the_balance() {
+    fn the_player_starts_at_the_volume_of_the_balance_or_its_last_one() {
         plays(async |fake| {
-            for (mode, balance, volume) in [
-                ("balance", json!(0), "0"),
-                ("balance", json!(30), "60"),
-                ("balance", json!(80), "100"),
-                ("balance", json!(101), "50"),
-                ("balance", json!(-1), "50"),
-                ("volume", json!(30), "50"),
+            for (mode, balance, music, volume) in [
+                ("balance", json!(0), json!(70), "0"),
+                ("balance", json!(30), json!(70), "60"),
+                ("balance", json!(80), json!(70), "100"),
+                ("balance", json!(101), json!(70), "50"),
+                ("balance", json!(-1), json!(70), "50"),
+                ("separate", json!(30), Value::Null, "50"),
+                ("separate", json!(30), json!(70), "70"),
+                ("separate", json!(30), json!(0), "0"),
+                ("separate", json!(30), json!(101), "50"),
+                ("separate", json!(30), json!("70"), "50"),
             ] {
-                let settings = [("audio_mode", json!(mode)), ("audio_balance", balance)];
+                let settings = [
+                    ("audio_mode", json!(mode)),
+                    ("audio_balance", balance),
+                    ("music_volume", music),
+                ];
                 fake.player.store.update(&settings).unwrap();
                 fake.start().await;
                 let args = fake.args().await;

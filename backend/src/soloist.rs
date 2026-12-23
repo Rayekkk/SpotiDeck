@@ -395,6 +395,8 @@ pub struct SoloistClient {
     pub logged_in: Cell<bool>,
     pub active: Cell<bool>,
     pub device_name: RefCell<String>,
+    /// The last volume of this device while it was the active one; stays when the connection ends.
+    pub volume: Cell<Option<i64>>,
     state: RefCell<Option<LocalState>>,
     pub queue: RefCell<Option<Vec<Item>>>,
     revision: Cell<i64>,
@@ -420,6 +422,7 @@ impl SoloistClient {
             logged_in: Cell::new(false),
             active: Cell::new(false),
             device_name: RefCell::new("SpotiDeck".into()),
+            volume: Cell::new(None),
             state: RefCell::new(None),
             queue: RefCell::new(None),
             revision: Cell::new(0),
@@ -568,6 +571,12 @@ impl SoloistClient {
             Message::OptionsChanged { options } => self.change(options, |s, o| s.options = o),
             Message::PositionSync { position } => self.change(position, |s, p| s.position = p),
             Message::Other => {}
+        }
+        if self.active.get()
+            && let Some(state) = self.state.borrow().as_ref()
+            && let Some(volume) = state.volume.as_ref().and_then(|v| v.as_f64())
+        {
+            self.volume.set(Some(volume as i64));
         }
         self.revision.set(self.revision.get() + 1);
         self.updated.set(now_ms());
