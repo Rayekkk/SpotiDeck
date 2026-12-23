@@ -44,6 +44,15 @@ export function usePage(key: string, loader: (offset: PageOffset) => Promise<Pag
     if (enabled && !kept) void load();
     return () => { generation.current++; pending.current = false; };
   }, [key, enabled]);
+  const forgotten = useRef(memory.forgotten);
+  useEffect(() => {
+    if (forgotten.current === memory.forgotten) return;
+    forgotten.current = memory.forgotten;
+    if (!enabled || memory.kept()) return;
+    generation.current++;
+    pending.current = false;
+    void load();
+  }, [memory.forgotten]);
   return { page, error, loading, load };
 }
 export type PageData = ReturnType<typeof usePage>;

@@ -32,7 +32,7 @@ const refusals = new Set(['rate_limit', 'restricted', 'auth', 'pending', 'no_dev
 /** `updates`: the plugin instance's updater (About, and the first read's failure); without it About has no Updates. */
 export function App({ client, updates, visible = true }: { client: Client; updates?: UpdateController; visible?: boolean }) {
   const { snapshot, snapshotError, retryUntil, error, setError, busy, refresh, run, adjustMusic, adjustAudio, setAudioMode } = useSnapshot(client, visible);
-  const { entry, depth, navigate: go, back, reset, memory } = useNavigation();
+  const { entry, depth, navigate: go, back, reset, showing, memory } = useNavigation();
   const [notice, setNotice] = useState<string | null>(null);
   useEffect(() => {
     if (!notice) return;
@@ -42,7 +42,8 @@ export function App({ client, updates, visible = true }: { client: Client; updat
   const { route, params } = entry;
   const navigate = useStable((next: Route, from: string = '', nextParams: Params = {}) => { go(next, from, nextParams); setError(null); });
   const goBack = useStable(() => { back(); setError(null); });
-  const done = useStable((focus?: string) => { back(focus); setError(null); });
+  // Only from the page that asked: the user may have left it before the answer.
+  const done = (focus?: string) => { if (showing(entry)) { back(focus); setError(null); } };
   const openMedia = useStable((item: Media) => {
     if (isPlayable(item)) void run(() => client.command('play', {
       uri: item.uri,
@@ -105,9 +106,9 @@ export function App({ client, updates, visible = true }: { client: Client; updat
       case 'actions': return params.item ? <ItemActions {...pageProps} item={params.item} context={params.context ?? null} snapshot={connected}
         addPlaylist={() => navigate('add-playlist', titles['add-playlist'], { item: params.item })} done={done}/> : null;
       case 'add-playlist': return params.item ? <AddToPlaylist {...pageProps} item={params.item} create={createPlaylist}
-        done={() => { memory.forget(); setNotice(common.addedToPlaylist); goBack(); }}/> : null;
+        done={() => { memory.forget(); setNotice(common.addedToPlaylist); done(); }}/> : null;
       case 'create-playlist': return <CreatePlaylist {...pageProps}
-        done={() => { memory.forget(); setNotice(common.playlistCreated); goBack(); }}/>;
+        done={() => { memory.forget(); setNotice(common.playlistCreated); done(); }}/>;
       case 'timer': return <Timer {...pageProps} snapshot={connected} visible={visible}/>;
       default: return null;
     }

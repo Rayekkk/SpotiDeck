@@ -37,6 +37,62 @@ describe('Sign out', () => {
   });
 });
 
+describe('Leaving a page before its change is answered', () => {
+  /** The answer to `call` waits until the returned function is called. */
+  const held = <T,>(call: () => Promise<T>) => {
+    let answer = () => {};
+    const wait = new Promise<void>(resolve => { answer = resolve; });
+    return { call: vi.fn(async () => { await wait; return call(); }), answer: () => act(async () => { answer(); }) };
+  };
+
+  it('does not let a running sign-out look cancelled', async () => {
+    const client = previewClient();
+    client.disconnect = vi.fn(() => new Promise<Snapshot>(() => {}));
+    render(<App client={client}/>);
+    await press('More', 'Settings', 'Sign out', 'Confirm sign out');
+    expect((screen.getByRole('button', { name: 'Cancel' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('loads the shown list again after an unpin, and no other list', async () => {
+    const client = previewClient();
+    await client.pin('add', playlists[0]);
+    const unpin = held(() => previewClient().snapshot());
+    client.pin = unpin.call;
+    const library = client.library = vi.fn(client.library.bind(client));
+    render(<App client={client}/>);
+    await press('More', 'Your library', 'Pinned collections', 'Options for Night Drive', 'Unpin collection', 'Go back');
+    await screen.findByRole('button', { name: 'Open Night Drive' });
+    expect(library).toHaveBeenCalledTimes(1);
+    await unpin.answer();
+    await waitFor(() => expect(library).toHaveBeenCalledTimes(2));
+    cleanup();
+
+    const other = previewClient();
+    const pin = held(() => previewClient().snapshot());
+    other.pin = pin.call;
+    const playlistsRead = other.library = vi.fn(other.library.bind(other));
+    render(<App client={other}/>);
+    await press('Playlists', 'Options for Night Drive', 'Pin collection', 'Go back');
+    await pin.answer();
+    await screen.findByRole('button', { name: 'Open Night Drive' });
+    expect(playlistsRead).toHaveBeenCalledTimes(1);
+  });
+
+  it('loads a playlist again after a removal and stays on it', async () => {
+    const client = previewClient();
+    const removal = held(async () => (await previewClient().snapshot()) as never);
+    client.playlist = removal.call as never;
+    const read = client.tracks = vi.fn(client.tracks.bind(client));
+    render(<App client={client}/>);
+    await press('Playlists', 'Open Night Drive', 'Options for Silver Horizon', 'Remove from playlist', 'Confirm remove from playlist', 'Go back');
+    await screen.findByRole('button', { name: 'Play Silver Horizon' });
+    expect(read).toHaveBeenCalledTimes(1);
+    await removal.answer();
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    expect(await screen.findByRole('button', { name: 'Play Silver Horizon' })).toBeTruthy();
+  });
+});
+
 describe('Other audio without an account', () => {
   const signedOut = (change: Partial<Snapshot['audio']>) => withState(state => {
     state.connected = false;

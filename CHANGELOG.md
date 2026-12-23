@@ -52,6 +52,8 @@
 **Library**
 - One entry Spotify sends in an unexpected form no longer keeps the whole list from opening, and an artist without a
   name is no longer shown as `None`.
+- A list shows a change also when you go back to it before Spotify has answered, and that answer no longer takes you
+  one page further back.
 
 **Player**
 - Installing or updating the player on a full disk says to check free space instead of your connection.
