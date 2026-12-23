@@ -63,7 +63,7 @@ so you never type a long key on the handheld.
 
 | Requirement | Details |
 |---|---|
-| System | SteamOS in Gaming Mode with [Decky Loader](https://decky.xyz) (tested on SteamOS 3.9.5 with Decky Loader 3.3.1) |
+| System | SteamOS in Gaming Mode with the newest stable [Decky Loader](https://decky.xyz) (tested on SteamOS 3.9.10 with Decky Loader 4.0.0) |
 | Spotify | A **Premium** account and your own Spotify developer app (its **Client ID**); see [Connect Spotify](#connect-spotify) |
 | Player on the handheld | **Soloist:** your own Soloist key, Linux x86_64 or AArch64. **Spotify (Flatpak):** `com.spotify.Client` from Discover, signed in |
 | Audio | PipeWire with `pw-dump` and `pw-cli`, as in SteamOS |
@@ -309,7 +309,7 @@ SpotiDeck stops, updates or is turned off, every stream it lowered goes back.
 
 ## Development
 
-Requires Node.js 24, Python 3.14 (the version Decky Loader 3.3.1 and SteamOS use) and rustup
+Requires Node.js 24, Python 3.14 (the version Decky Loader 4.0.0 and SteamOS use) and rustup
 (on Windows also WSL with python3.14, which `npm run test:rust` uses for the Linux tests). The
 backend is written in Rust (`backend/`); version 2.1.0 was the last with a Python backend.
 
