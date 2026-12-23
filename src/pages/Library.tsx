@@ -23,15 +23,16 @@ export function LibraryMenu({ open }: { open(kind: LibraryKind): void }) {
   </div>;
 }
 
-export const Library = memo(function Library({ client, kind, open, options, current, create }: {
-  client: Client; kind: LibraryKind; open(item: Media): void; options(item: Media): void; current?: string; create?(): void;
+export const Library = memo(function Library({ client, kind, open, options, queue, current, create }: {
+  client: Client; kind: LibraryKind; open(item: Media): void; options(item: Media): void; queue?(item: Media): void; current?: string; create?(): void;
 }) {
   const data = usePage(`library-${kind}`, offset => client.library(kind, offset));
   return <>
     <div className="sp-list">
       {kind === 'playlists' && <MediaRow item={liked} onOpen={() => open(liked)} preferredFocus/>}
       {data.page?.items.map((item, i) => <MediaRow key={`${item.id}-${i}`} item={item} current={current}
-        onOpen={() => (kind === 'liked' ? open({ ...item, source: 'liked' }) : open(item))} onOptions={() => options(item)}
+        onOpen={() => (kind === 'liked' ? open({ ...item, source: 'liked' }) : open(item))}
+        onQueue={queue && isPlayable(item) ? () => queue(item) : undefined} onOptions={() => options(item)}
         preferredFocus={kind !== 'playlists' && i === 0}/>)}
     </div>
     {create && <Action label={library.createPlaylist} className="sp-secondary" onClick={create}>

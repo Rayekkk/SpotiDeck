@@ -76,7 +76,7 @@ so you never type a long key on the handheld.
 |---|---|
 | A | Select, open a collection or play a song |
 | B | Go back one page |
-| X | Add the focused song to the queue |
+| X | Add the focused song or episode to the queue |
 | D-pad | Move between controls; on the track position, 10 seconds per step |
 
 ### Player

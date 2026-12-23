@@ -19,6 +19,7 @@
 - **Music volume** says when a device does not allow volume control from here, and shows — instead of a made-up 50%.
 
 **Library**
+- **X** adds songs and episodes to the queue in **Your library** too.
 - A song chosen from **Up next** plays inside its playlist, so the rest of it stays next.
 
 **Panel**

@@ -68,6 +68,7 @@ export function App({ client, updates, visible = true }: { client: Client; updat
   const command = useStable((name: string, value?: unknown) => void run(() => client.command(name, value), () => {
     if (name === 'queue') setNotice(common.addedToQueue);
   }));
+  const addToQueue = useStable((item: Media) => command('queue', item.uri));
   const createPlaylist = useStable(() => navigate('create-playlist', titles['create-playlist']));
   const openLibrary = useStable((kind: LibraryKind) => navigate('browse', libraryLabels[kind], { kind }));
   const playback = snapshot?.playback ?? null;
@@ -91,7 +92,7 @@ export function App({ client, updates, visible = true }: { client: Client; updat
       case 'playlists': case 'albums': return <Library kind={route} client={client} open={openMedia} options={showOptions} current={current}
         create={route === 'playlists' ? createPlaylist : undefined}/>;
       case 'library': return <LibraryMenu open={openLibrary}/>;
-      case 'browse': return <Library kind={params.kind ?? 'pinned'} client={client} open={openMedia} options={showOptions} current={current}/>;
+      case 'browse': return <Library kind={params.kind ?? 'pinned'} client={client} open={openMedia} options={showOptions} queue={addToQueue} current={current}/>;
       case 'search': return <Search client={client} open={openMedia} options={showOptions} command={command} busy={blocked} current={current}
         history={connected.searchHistory ?? noHistory} run={run}/>;
       case 'collection': return params.collection ? <Collection client={client} item={params.collection} play={openMedia} playQueued={playQueued} options={showOptions}

@@ -100,6 +100,19 @@ describe('Up next of a playlist Spotify does not list', () => {
   });
 });
 
+describe('X in Your library', () => {
+  it.each([['Recently played', tracks[1]], ['Your top songs', tracks[1]], ['Liked Songs', tracks[1]], ['Saved episodes', episodes[1]]])(
+    'adds an item of %s to the queue', async (list, item) => {
+      const client = previewClient();
+      const command = vi.spyOn(client, 'command');
+      render(<App client={client}/>);
+      await press('More', 'Your library', list);
+      fireEvent.keyDown(await screen.findByRole('button', { name: `Play ${item.title}` }), { key: 'x' });
+      await waitFor(() => expect(command).toHaveBeenCalledExactlyOnceWith('queue', item.uri));
+      expect(await screen.findByText('Added to queue')).toBeTruthy();
+    });
+});
+
 describe('Music volume', () => {
   const said = 'This device does not allow volume control from here.';
 
