@@ -43,7 +43,7 @@ export interface Snapshot {
   playback: Playback | null; playbackError: string | null;
   refreshing?: boolean; playbackPending?: boolean; retryAfter?: number;
   deviceSelection?: DeviceSelection | null;
-  player: { engine?: 'soloist' | 'flatpak'; linked?: boolean; installed: boolean; running: boolean; hasKey: boolean; error: string | null; supported: boolean; wsConnected?: boolean; ready?: boolean; active?: boolean; recovering?: boolean; selecting?: boolean; selectionError?: string | null;
+  player: { engine?: 'soloist' | 'flatpak'; linked?: boolean; paired?: boolean; installed: boolean; running: boolean; hasKey: boolean; error: string | null; supported: boolean; wsConnected?: boolean; ready?: boolean; active?: boolean; recovering?: boolean; selecting?: boolean; selectionError?: string | null;
     buildValidUntil?: string | null; buildExpired?: boolean; buildExpiring?: boolean };
   audio: AudioState;
   pins?: string[]; searchHistory?: string[]; sleepTimer?: SleepTimer; needsReauthorization?: boolean;

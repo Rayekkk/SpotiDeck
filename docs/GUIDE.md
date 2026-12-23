@@ -35,7 +35,8 @@ To listen on the handheld:
    once to pair the player.
 
 From then on, **Start player on this handheld** on the main page starts the player and
-selects it; choose a song when you are ready.
+selects it, which pauses music playing on another device; choose a song when you are ready. If the
+player stops by itself, the main page says why.
 
 ## Using SpotiDeck
 

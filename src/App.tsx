@@ -17,7 +17,7 @@ import type { Client, LibraryKind, Media } from './types';
 import { Devices } from './pages/Devices';
 import { AddToPlaylist, CreatePlaylist, ItemActions } from './pages/ItemActions';
 import { Collection, Library, LibraryMenu, Queue } from './pages/Library';
-import { Home, More } from './pages/Home';
+import { Home, More, localPlayerNote } from './pages/Home';
 import { Search } from './pages/Search';
 import { Settings } from './pages/Settings';
 import { Timer } from './pages/Timer';
@@ -77,6 +77,7 @@ export function App({ client, updates, visible = true }: { client: Client; updat
   // Spotify's rate limit: Try again counts down instead of doing nothing.
   const now = useClock(visible && retryUntil > Date.now(), retryUntil);
   const wait = Math.ceil((retryUntil - now) / 1000);
+  const playerNote = snapshot && localPlayerNote(snapshot.player);
   const setup = route === 'settings' || route === 'about';
   const title = route === 'collection' ? params.collection?.title ?? titles.collection
     : route === 'browse' ? libraryLabels[params.kind ?? 'pinned']
@@ -146,8 +147,7 @@ export function App({ client, updates, visible = true }: { client: Client; updat
           <Action label={home.updatePermissionsLabel} className="sp-secondary"
             onClick={() => navigate('settings', home.updatePermissionsLabel)}>{home.updatePermissions}</Action>
         </div>}
-        {snapshot.player.recovering && route === 'main' && <p className="sp-audio-message" role="status">{home.reconnecting}</p>}
-        {snapshot.player.selectionError && route === 'main' && <p className="sp-audio-message" role="status">{snapshot.player.selectionError}</p>}
+        {route === 'main' && playerNote && <p className="sp-audio-message" role="status">{playerNote}</p>}
         {snapshot.deviceSelection?.error && route !== 'devices' && <p className="sp-message" role="status">{snapshot.deviceSelection.error}</p>}
         {snapshot.playbackError && !setup && <div className="sp-message" role="status">{snapshot.playbackError}</div>}
       </PageMemory.Provider>}

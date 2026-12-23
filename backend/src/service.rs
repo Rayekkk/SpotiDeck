@@ -359,6 +359,13 @@ impl Service {
                 return Ok(());
             }
             let status = self.player.status();
+            if status.engine == Engine::Soloist
+                && status.error.is_some()
+                && !status.running
+                && !status.recovering
+            {
+                return Ok(()); // it ended for good, and the panel shows why
+            }
             let now = mono();
             let active = status.active || self.player.local_active();
             let local = self.player.local_snapshot();
@@ -2108,6 +2115,35 @@ mod tests {
             assert_eq!(pipewire.gain(10), 1.0);
         });
         assert!(fake.sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_start_stops_waiting_when_the_player_ended_for_good() {
+        let dir = crate::testing::Scratch::new();
+        let (service, _) = service(&dir, &[]);
+        crate::testing::block_local(async {
+            let soloist = &service.player.soloist;
+            let waits = async || {
+                service.start_auto_select();
+                tokio::time::sleep(secs(0.1)).await;
+                let waits = service.state().player.selecting;
+                assert_eq!(service.state().player.selection_error, None);
+                service.cancel_auto_select().await;
+                waits
+            };
+            assert!(waits().await);
+            *soloist.error.borrow_mut() = Some("The local player stopped.".into());
+            assert!(!waits().await);
+            // while it runs, or is about to again, the wait goes on
+            *soloist.process.borrow_mut() = Some(crate::player::tests::process());
+            assert!(waits().await);
+            *soloist.process.borrow_mut() = None;
+            let again = crate::soloist::SoloistClient::new(Box::new(|| None), Box::new(|| true));
+            again.start();
+            *soloist.local.borrow_mut() = Some(again.clone());
+            assert!(waits().await);
+            again.close().await;
+        });
     }
 
     #[test]

@@ -4,9 +4,17 @@ import { Action } from '../platform';
 import { MenuRow } from '../components/media';
 import type { Params, Route } from '../state/navigation';
 import type { Run } from '../state/snapshot';
-import { common, formatDate, home, more } from '../texts';
+import { common, formatDate, home, more, settings } from '../texts';
 import type { Client, Playback, Snapshot } from '../types';
 import { PlaybackOptions, Player } from './Player';
+
+/** The one thing to say about the player on this handheld, the most useful first; an expired build has its own message. */
+export function localPlayerNote(player: Snapshot['player']) {
+  if (player.recovering) return home.reconnecting;
+  if (player.error && !player.buildExpired) return player.error;
+  if (player.running && player.paired === false) return player.engine === 'flatpak' ? settings.linkFlatpak : settings.pair;
+  return player.active ? null : player.selectionError;
+}
 
 type Navigate = (route: Route, from?: string, params?: Params) => void;
 

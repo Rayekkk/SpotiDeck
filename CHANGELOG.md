@@ -10,6 +10,7 @@
 
 **Player**
 - The Soloist player starts at the volume it had last on this handheld instead of always 50%.
+- The main page says why the player on this handheld stopped and how to pair it, and stops waiting when it has ended.
 
 **Panel**
 - **Sign out** says what else it removes before you confirm, and has a **Cancel** button.

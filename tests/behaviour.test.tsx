@@ -37,3 +37,23 @@ describe('Sign out', () => {
   });
 });
 
+describe('The player on this handheld, on the main page', () => {
+  const stopped = 'The local player stopped. Check your key and update the player in Settings.';
+  const late = 'The local player is still connecting. Start it again in Settings to retry.';
+  const notes = [stopped, late, 'Reconnecting the local player…', /Select “SpotiDeck” in the Spotify app once to pair/, /choose this computer in Spotify/];
+
+  it.each<[string, Partial<Snapshot['player']>, string | RegExp | null]>([
+    ['why it stopped', { running: false, error: stopped, selectionError: late }, stopped],
+    ['only that it reconnects', { running: false, error: stopped, recovering: true }, notes[2]],
+    ['how to pair it', { running: true, paired: false, selectionError: late }, notes[3]],
+    ['how to link the Spotify app', { engine: 'flatpak', running: true, paired: false }, notes[4]],
+    ['that it did not connect', { running: true, paired: true, selectionError: late }, late],
+    ['nothing once it is connected', { running: true, paired: true, active: true, selectionError: late }, null],
+    ['nothing more about an expired build', { running: false, error: stopped, buildExpiring: true, buildExpired: true }, null],
+  ])('says %s', async (_what, player, said) => {
+    render(<App client={await withState(state => Object.assign(state.player, player))}/>);
+    await screen.findByRole('button', { name: 'More' });
+    for (const note of notes) expect(!!screen.queryByText(note), String(note)).toBe(note === said);
+  });
+});
+

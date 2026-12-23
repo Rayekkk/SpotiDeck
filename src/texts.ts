@@ -79,7 +79,7 @@ export const home = {
   connect: 'Connect Spotify',
   connectIntro: 'Sign in to control playback and open your playlists.',
   startPlayer: 'Start player on this handheld',
-  startPlayerHint: 'The local player stays off until you start it. Starting it selects this handheld in Spotify.',
+  startPlayerHint: 'The local player stays off until you start it. Starting it selects this handheld in Spotify and pauses music playing on another device.',
   playlists: 'Playlists',
   search: 'Search',
   device: 'Playback device',
