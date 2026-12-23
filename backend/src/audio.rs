@@ -1379,7 +1379,7 @@ pub(crate) mod tests {
         super::objects(objects.clone()).unwrap()
     }
 
-    fn parsed(objects: &Value, owned_pid: Option<u64>) -> Result<(u64, Nodes), Error> {
+    fn snapshot_of(objects: &Value, owned_pid: Option<u64>) -> Result<(u64, Nodes), Error> {
         parse_snapshot(&read(objects), owned_pid)
     }
 
@@ -1467,7 +1467,7 @@ pub(crate) mod tests {
             {"type": "PipeWire:Interface:Node", "id": 32, "info": {"props": {"media.class": "Stream/Output/Audio", "object.serial": 302, "node.link-group": "eq"},
              "params": {"Props": [{"channelVolumes": [1], "softVolumes": [1]}]}}}
         ]);
-        let (cookie, nodes) = parsed(&graph, None).unwrap();
+        let (cookie, nodes) = snapshot_of(&graph, None).unwrap();
         assert_eq!(cookie, 42);
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].1.id, 30);
@@ -1544,7 +1544,7 @@ pub(crate) mod tests {
         let graph = Rc::new(unfed());
         graph.feed(&objects.to_string()).unwrap();
         *mixer.graph.borrow_mut() = Some(graph);
-        let (_, nodes) = parsed(&objects, None).unwrap();
+        let (_, nodes) = snapshot_of(&objects, None).unwrap();
         let node = &nodes[0].1;
         mixer.closed.set(true);
         // no pw-cli is reached (none exists here, so a call would fail)
@@ -2177,7 +2177,7 @@ pub(crate) mod tests {
         let dir = crate::testing::Scratch::new();
         let (mixer, pipewire) = over(store(&dir), two_games());
         let seen = pipewire.objects.borrow().clone();
-        let (_, nodes) = parsed(&json!(seen), None).unwrap();
+        let (_, nodes) = snapshot_of(&json!(seen), None).unwrap();
         let node = &nodes[0].1;
         crate::testing::block_local(async {
             for (i, change) in changes.iter().enumerate() {
@@ -2296,7 +2296,7 @@ pub(crate) mod tests {
         let read = |objects: &[Value], pid| {
             let core = json!({"type": "PipeWire:Interface:Core", "id": 0, "info": {"cookie": 42}});
             let graph = json!([&[core], objects].concat());
-            let (_, nodes) = parsed(&graph, pid).unwrap();
+            let (_, nodes) = snapshot_of(&graph, pid).unwrap();
             nodes.into_iter().map(|(_, n)| n.id).collect::<Vec<_>>()
         };
         let with = |id: u64, key: &str, value: Value| {
@@ -2803,9 +2803,9 @@ head -c "$1" /dev/zero; head -c "$2" /dev/zero >&2; printf "$3" >&2"#;
                 }
                 graph.push(object);
             }
-            prop_assert!(parsed(&json!(graph), pid).is_err()); // no session to tell the streams apart by
+            prop_assert!(snapshot_of(&json!(graph), pid).is_err()); // no session to tell the streams apart by
             graph.push(json!({"type": "PipeWire:Interface:Core", "id": 0, "info": {"cookie": 42}}));
-            let (cookie, nodes) = parsed(&json!(graph), pid).unwrap();
+            let (cookie, nodes) = snapshot_of(&json!(graph), pid).unwrap();
             let read: Vec<_> = nodes
                 .into_iter()
                 .filter(|(_, n)| expected.iter().any(|e| e.1 == n.key()))
@@ -2907,8 +2907,8 @@ head -c "$1" /dev/zero; head -c "$2" /dev/zero >&2; printf "$3" >&2"#;
     #[test]
     fn graphs_and_ledgers_over_their_limits_are_refused() {
         let core = json!({"type": "PipeWire:Interface:Core", "id": 0, "info": {"cookie": 42}});
-        assert!(parsed(&json!(vec![core.clone(); 8192]), None).is_ok());
-        assert!(parsed(&json!(vec![core; 8193]), None).is_err());
+        assert!(snapshot_of(&json!(vec![core.clone(); 8192]), None).is_ok());
+        assert!(snapshot_of(&json!(vec![core; 8193]), None).is_err());
         let eight_mib = " ".repeat(8 * 1024 * 1024);
         assert!(unfed().feed(&eight_mib).is_ok());
         assert!(unfed().feed(&format!("{eight_mib} ")).is_err());
