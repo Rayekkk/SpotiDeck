@@ -27,6 +27,8 @@ use crate::store::{DISK, not_saved};
 /// Playlist items: episodes are left out unless asked for.
 const ITEM_TYPES: (&str, &str) = ("additional_types", "track,episode");
 const REMOVAL_UNCONFIRMED: &str = "Spotify accepted the removal, but it could not be confirmed. Leave the playlist and open it again to check.";
+/// A sleep timer that ran out longer ago than this pauses nothing.
+const TIMER_LATE_MS: i64 = 60_000;
 const CHANGED: &str = "This playlist changed. Leave it and open it again before editing.";
 
 /// One page of a list of the Web API.
@@ -226,7 +228,9 @@ impl Service {
     pub(crate) fn catalog_identity(&self) -> u64 {
         if self.catalog_epoch.get() != self.spotify.epoch() {
             self.invalidate();
-            self.cancel_timer();
+            // deliberate: a running timer goes on, as only opening a sign-in changes the epoch too. A sign-out and
+            // another account end it in clear_personal_data.
+            *self.timer_error.borrow_mut() = None;
             self.catalog_epoch.set(self.spotify.epoch());
         }
         self.spotify.epoch()
@@ -1026,7 +1030,6 @@ impl Service {
 
     /// Pauses the music after `minutes`; 0 ends the running timer.
     pub async fn timer(self: &Rc<Self>, minutes: i64) -> Result<(), Error> {
-        self.catalog_identity();
         if !(0..=240).contains(&minutes) {
             return Err(spe(
                 "Choose a sleep timer from 1 to 240 minutes, or 0 to cancel.",
@@ -1039,20 +1042,21 @@ impl Service {
             self.timer_deadline
                 .set(Some(mono() + minutes as f64 * 60.0));
             self.timer_ends.set(Some(now_ms() + minutes * 60_000));
-            let run = self.clone().run_timer(self.spotify.epoch());
+            let run = self.clone().run_timer();
             *self.timer_task.borrow_mut() = Some(tokio::task::spawn_local(run));
         }
         Ok(())
     }
 
-    async fn run_timer(self: Rc<Self>, epoch: u64) {
+    async fn run_timer(self: Rc<Self>) {
         let this = &self;
         let result = dk::caught_async(async {
-            let current = || !this.closed.get() && epoch == this.spotify.epoch();
-            while current() && this.timer_status().remaining > 0 {
+            while !this.closed.get() && this.timer_status().remaining > 0 {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
-            if current() {
+            // It ran out while the handheld slept: what plays now was started since, perhaps on a phone.
+            let late = |ends| now_ms() - ends > TIMER_LATE_MS;
+            if !this.closed.get() && !this.timer_ends.get().is_some_and(late) {
                 // No automatic retries: after a timed-out pause the user may resume on another device on purpose.
                 this.answers.playback.forget(ONLY);
                 this.command(&Control::Pause).await?;
@@ -1474,6 +1478,55 @@ mod tests {
         }
     }
 
+    async fn timer_ends(service: &Service) {
+        let ended = async {
+            while service.timer_task.borrow().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(5), ended).await;
+        ended.expect("the timer did not end");
+    }
+
+    #[test]
+    fn a_sleep_timer_that_ran_out_long_ago_pauses_nothing() {
+        // seconds that pass while the handheld sleeps, with a timer of one minute
+        for (asleep, pauses) in [(90.0, true), (150.0, false), (36_000.0, false)] {
+            let dir = crate::testing::Scratch::new();
+            let playing = json!({"is_playing": true, "device": {"id": "phone", "is_active": true}});
+            let (service, fake) = signed_in(&dir, &[(200, playing), (204, Value::Null)]);
+            let clock = crate::sp::tests::Clock;
+            crate::testing::block_local(async {
+                service.timer(1).await.unwrap();
+                clock.pass(0.0, asleep);
+                timer_ends(&service).await;
+            });
+            assert_eq!(fake.writes().len(), usize::from(pauses), "{asleep}");
+            let timer = service.timer_status();
+            assert!(!timer.active && timer.error.is_none(), "{asleep}");
+        }
+    }
+
+    #[test]
+    fn a_sleep_timer_outlives_a_cancelled_sign_in_but_not_another_account() {
+        let dir = crate::testing::Scratch::new();
+        let (service, _) = signed_in(&dir, &[me()]);
+        let last = [("catalog_account_id", json!("someone else"))];
+        service.spotify.store.update(&last).unwrap();
+        let port = &crate::spotify::tests::SIGN_IN_PORT;
+        let _port = port.lock().unwrap_or_else(|e| e.into_inner());
+        crate::testing::block_local(async {
+            service.timer(5).await.unwrap();
+            service.connect(&"a".repeat(32)).await.unwrap();
+            service.cancel_connect().await;
+            assert!(service.state().sleep_timer.active);
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            assert!(service.state().sleep_timer.active);
+            service.clone().load_profile().await.unwrap();
+            assert!(!service.state().sleep_timer.active);
+        });
+    }
+
     #[test]
     fn the_sleep_timer_pauses_the_device_that_plays() {
         let dir = crate::testing::Scratch::new();
@@ -1482,13 +1535,7 @@ mod tests {
         crate::testing::block_local(async {
             service.timer(1).await.unwrap();
             service.timer_deadline.set(Some(crate::sp::mono()));
-            let pause = async {
-                while service.timer_task.borrow().is_some() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            };
-            let ended = tokio::time::timeout(Duration::from_secs(5), pause).await;
-            ended.expect("the timer did not end");
+            timer_ends(&service).await;
         });
         assert_eq!(fake.writes(), ["PUT /me/player/pause?device_id=phone"]);
         assert!(service.timer_error.borrow().is_none());
