@@ -459,6 +459,17 @@ impl Soloist {
         }
     }
 
+    /// Separate was chosen: the volume the music has here stays, and is a volume of Separate from now on.
+    pub fn adopt_volume(&self) {
+        let local = self.local.borrow().clone();
+        if let Some(local) = local.filter(|_| self.local_active())
+            && let Some(volume) = local.volume.get()
+        {
+            self.choose_volume(volume);
+            self.keep_volume();
+        }
+    }
+
     fn follow_volume(self: &Rc<Self>, local: &SoloistClient) {
         let this = Rc::downgrade(self);
         *local.on_volume.borrow_mut() = Some(Box::new(move |volume| {
@@ -894,7 +905,6 @@ impl Soloist {
             })
         });
         let local = SoloistClient::new(endpoint, alive);
-        local.volume.set(Some(initial_volume));
         self.follow_volume(&local);
         *self.local.borrow_mut() = Some(local.clone());
         let (this, owned, client) = (Rc::downgrade(self), process.clone(), Rc::downgrade(&local));

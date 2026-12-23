@@ -123,7 +123,7 @@ the cases (`soloist`, `local`, `app`, `switch`):
 - In Balance mode a player that is not running gives the other apps their volume back at the panel's next read; 2.1.0
   waited for Spotify's answer first, which never came without a network or an account. Without an account Soloist itself
   tells that the music moved to another device, which gives it back too.
-- The last volume of Soloist on this handheld that was set in Separate is kept (`music_volume` in the account file) and is its
+- The last volume Soloist had here in Separate is kept (`music_volume` in the account file) and is its
   `--initial-volume` in Separate; 2.1.0 always started it at 50.
 - Choosing Balance while music plays here takes the balance from the current volumes, never louder for the music; 2.1.0
   applied the saved one.

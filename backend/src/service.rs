@@ -700,6 +700,7 @@ impl Service {
             Audio::Mode(Mode::Separate) => {
                 let separate = [("audio_mode", json!(Mode::Separate))];
                 self.spotify.store.update(&separate).map_err(not_saved)?;
+                self.player.soloist.adopt_volume();
                 self.balance_target.set(None);
                 *self.balance_error.borrow_mut() = None;
                 return Ok(());
@@ -2391,6 +2392,37 @@ mod tests {
             assert_eq!(says(STILL_CONNECTING), None);
             assert!(says("Choose it again.").is_some());
         });
+    }
+
+    /// The music plays on in Separate at the volume of the balance: the next start is not louder than that.
+    #[test]
+    fn a_volume_that_stays_when_separate_is_chosen_is_kept() {
+        for (here, kept) in [(true, 20), (false, 80)] {
+            let dir = crate::testing::Scratch::new();
+            let (service, _, _) = balancing(&dir);
+            let store = &service.spotify.store;
+            store.update(&[("music_volume", json!(80))]).unwrap();
+            crate::testing::block_local(async {
+                let soloist = &service.player.soloist;
+                let server = Server::start(true).await;
+                play_here(&service, &server).await;
+                let local = soloist.local.borrow().clone().unwrap();
+                service.audio(Audio::Balance(10)).await.unwrap();
+                local.event(&json!({"type": "volume_changed", "volume": 20}));
+                let left = json!({"type": "device_changed", "is_active": false});
+                if !here {
+                    local.event(&left);
+                }
+                let separate = Audio::Mode(Mode::Separate);
+                service.audio(separate).await.unwrap();
+                assert_eq!(store.get("music_volume"), json!(kept));
+                // the music comes back at that volume, now in Separate
+                local.event(&json!({"type": "device_changed", "is_active": true}));
+                *soloist.process.borrow_mut() = None;
+                soloist.stop(false).await.unwrap();
+                assert_eq!(store.get("music_volume"), json!(20));
+            });
+        }
     }
 
     /// Spotify can say that nothing plays while the music moves to the handheld.

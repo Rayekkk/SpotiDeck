@@ -397,7 +397,7 @@ pub struct SoloistClient {
     pub logged_in: Cell<bool>,
     pub active: Cell<bool>,
     pub device_name: RefCell<String>,
-    /// The last volume of this device while it was the active one; `on_volume` hears each change of it.
+    /// The last volume of this device while it was the active one; `on_volume` hears it with every event.
     pub volume: Cell<Option<i64>>,
     state: RefCell<Option<LocalState>>,
     pub queue: RefCell<Option<Vec<Item>>>,
@@ -581,9 +581,8 @@ impl SoloistClient {
             && let Some(volume) = state.volume.as_ref().and_then(|v| v.as_f64())
         {
             let volume = volume as i64;
-            if self.volume.replace(Some(volume)) != Some(volume)
-                && let Some(on_volume) = self.on_volume.borrow().as_ref()
-            {
+            self.volume.set(Some(volume));
+            if let Some(on_volume) = self.on_volume.borrow().as_ref() {
                 on_volume(volume);
             }
         }
