@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [3.0.0] - Unreleased
 
 ### ✨ Added
 
@@ -8,48 +8,38 @@
 
 ### 🔧 Changed
 
-- **Search:** recent searches that differ only in special letters, such as `straße` and `STRASSE`, count as two.
-- **Panel:** on a full disk, pinning, changing the balance mode, clearing the search history, saving the player key,
-  signing out and opening or changing playlists after a new account say to check free space, not an unexpected error.
-- **Panel:** an unexpected error says `Unexpected error. Details are in the Decky log.`, without Python's name for it.
+**Panel**
+- On a full disk, pinning, changing the balance mode, clearing the search history, saving the player key, signing out
+  and opening or changing playlists after a new account say to check free space, not an unexpected error.
+- An unexpected error says `Unexpected error. Details are in the Decky log.`, without an internal error name.
 
-### 🐛 Fixed
-
-**Sign-in**
-- An incomplete answer from Spotify when it renews your sign-in no longer signs you out, and one damaged value in the
-  saved account no longer stops the library until you connect again.
-- SpotiDeck signs you out only when Spotify says your sign-in is no longer valid. After any other error the account
-  stays, the panel shows the error and SpotiDeck tries again.
-- A restart of Decky or an update of the plugin while Spotify renews your sign-in no longer signs you out.
-- A renewed sign-in that a full disk kept from being saved is saved as soon as there is space, also with the panel closed.
-
-**Library, search, queue and devices**
-- One entry Spotify sends in an unexpected form no longer keeps the whole list from opening, and an artist without a
-  name is no longer shown as `None`.
-
-## [3.0.0] - 2026-12-15
-
-### 🔧 Changed
-
-- **Plugin:** the license is GPL-3.0-or-later with additional terms instead of BSD 3-Clause; older versions keep theirs.
-- **Plugin:** the backend is a native program instead of Python. Your Spotify sign-in, the player key and every
-  setting carry over without signing in again, and every function in the panel stays as it was.
-
-### 🐛 Fixed
-
-**Sign-in**
-- A renewed Spotify sign-in is no longer lost when it cannot be saved (a full disk), or when you open a new
-  sign-in and cancel it while it is being renewed. Before, SpotiDeck could ask you to connect again later.
-- **Paste from phone** on a full disk says to check free space, and you can send again from the same page.
+**Search**
+- Recent searches that differ only in special letters, such as `straße` and `STRASSE`, count as two.
 
 **Plugin**
-- SpotiDeck starts on a full disk too, also when the player was on before.
-- After Decky crashed, SpotiDeck works again without restarting the device. If its backend stops, the panel
-  says at once to restart Decky.
+- The license is GPL-3.0-or-later with additional terms instead of BSD 3-Clause; older versions keep theirs.
+- The backend is a native program instead of Python. Your Spotify sign-in, the player key and every setting carry over
+  without signing in again, and every function in the panel stays as it was.
+
+### 🐛 Fixed
+
+**Sign-in**
+- A renewed sign-in is no longer lost on a full disk, when Decky restarts or the plugin updates during the renewal, or
+  when you open a new sign-in and cancel it. Before, SpotiDeck could ask you to connect again later.
+- SpotiDeck signs you out only when Spotify says your sign-in is no longer valid. After any other error the account
+  stays, the panel shows the error and SpotiDeck tries again.
+- An incomplete answer from Spotify when it renews your sign-in no longer signs you out, and one damaged value in the
+  saved account no longer stops the library until you connect again.
+- **Paste from phone** on a full disk says to check free space, and you can send again from the same page.
+
+**Library**
+- One entry Spotify sends in an unexpected form no longer keeps the whole list from opening, and an artist without a
+  name is no longer shown as `None`.
 
 **Player**
 - Installing or updating the player on a full disk says to check free space instead of your connection.
 - **Start** and **Stop** work on a full disk too, instead of showing an error after the player started or stopped.
+- After Decky crashed while the player was on, the player starts again without restarting the device.
 - A playback command Spotify cannot do right now says so, instead of blaming Premium, your app or the playlist.
 
 **Balance**
@@ -57,6 +47,9 @@
 
 **Search**
 - Search shows its results on a full disk too; the search history is saved once there is space again.
+
+**Plugin**
+- SpotiDeck starts on a full disk also when the player was on, or the balance lowered other apps, before the restart.
 
 ## [2.1.0] - 2026-12-08
 
