@@ -135,11 +135,11 @@ runs inside `side.py`), so the first answer after it differs too:
   shown. A quieter one stays, and is shown and saved. 2.1.0 left the jump.
 - Choosing Balance while music plays here takes the balance from the current volumes, never louder for the music; 2.1.0
   applied the saved one.
-- `selectionError` that the player is still connecting ends when it has connected, and `error` when a new key is saved;
-  2.1.0 kept both until the next start.
+- `selectionError` that the player is still connecting ends when it has connected, any about a player that is off ends at
+  the panel's next read, and `error` ends when a new key is saved; 2.1.0 kept them until the next start.
 - A sign-out gives the other apps their volume back in Separate too; 2.1.0 left them lowered.
-- A start stops waiting for the player when it ended for good; 2.1.0 waited two minutes and then said that it was still
-  connecting.
+- A start stops waiting for the player when it ended for good or its app was closed; 2.1.0 waited two minutes and then
+  said that it was still connecting. It says so now only of a player that is on, and that an app did not open otherwise.
 - The phone page also ends at the time the panel counts down to; 2.1.0 did not count a sleep of the handheld.
 - Playback accepted from a command is compared with the last snapshot by value; 2.1.0 compared the same object.
 - A new refresh token that cannot be saved is used anyway and written later (every 30 s until it is saved, and at the

@@ -1062,6 +1062,11 @@ pub mod tests {
         player.audio_running.set(true);
     }
 
+    /// `player` while the app shows its sign-in window.
+    pub fn opened(player: &FlatpakPlayer) {
+        *player.instance.borrow_mut() = Some("1".into());
+    }
+
     /// `player` after the app was closed.
     pub fn closed(player: &FlatpakPlayer) {
         *player.instance.borrow_mut() = None;

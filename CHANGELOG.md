@@ -53,9 +53,9 @@
 - A playlist or **Liked Songs** that changed elsewhere is up to date as soon as you open it again after the error.
 
 **Player**
-- The message that the player is still connecting goes away once it has connected, and the one to check your key once
-  you save a new key.
-- An error about the Spotify app (Flatpak) goes away when the app is closed.
+- The message that the player is still connecting goes away once it has connected or is off, and the one to check your
+  key once you save a new key.
+- An error about the Spotify app (Flatpak) goes away when the app is closed, and SpotiDeck stops waiting for it.
 - Playing from a list works also when Spotify knows the current song under another release, instead of asking you to
   refresh playback until you chose this handheld in **Playback device**.
 - The first song after the Soloist player starts no longer jumps back to an earlier volume, louder than the one you set.

@@ -44,6 +44,7 @@ const UNLOAD_SECONDS: f64 = 3.5;
 const REFRESH_SECONDS: f64 = 2.0;
 const BALANCE_HERE_ONLY: &str = "Balance works when Spotify plays on this handheld.";
 const STILL_CONNECTING: &str = "The local player is still connecting. Check your internet connection, or stop the player in Settings and start it again.";
+const NOT_OPENED: &str = "The local player did not open. Start it again in Settings.";
 const NO_DEVICE: &str = "Choose an available playback device first.";
 /// The key in a cache that keeps one answer.
 pub(crate) const ONLY: &str = "";
@@ -353,19 +354,22 @@ impl Service {
         let mut failures = 0;
         let (mut ready_since, mut active_since, mut activations): (Option<f64>, Option<f64>, u32) =
             (None, None, 0);
+        let mut opened = false;
         let fail = |text: &str| *self.auto_select_error.borrow_mut() = Some(text.into());
         while !self.closed.get() && generation == self.auto_select_generation.get() {
-            if mono() >= deadline {
-                fail(STILL_CONNECTING);
+            let status = self.player.status();
+            let on = status.running || status.recovering;
+            opened |= on;
+            let ended = match status.engine {
+                Engine::Soloist => status.error.is_some(), // the panel shows why
+                Engine::Flatpak => opened,                 // the app was closed
+            };
+            if ended && !on {
                 return Ok(());
             }
-            let status = self.player.status();
-            if status.engine == Engine::Soloist
-                && status.error.is_some()
-                && !status.running
-                && !status.recovering
-            {
-                return Ok(()); // it ended for good, and the panel shows why
+            if mono() >= deadline {
+                fail(if on { STILL_CONNECTING } else { NOT_OPENED });
+                return Ok(());
             }
             let now = mono();
             let active = status.active || self.player.local_active();
@@ -1285,9 +1289,13 @@ impl Service {
         }
         let status = self.player.status();
         let running = status.running;
-        let connected =
-            status.ready && self.auto_select_error.borrow().as_deref() == Some(STILL_CONNECTING);
-        if status.active || connected {
+        let on = running || status.recovering;
+        let outdated = match self.auto_select_error.borrow().as_deref() {
+            Some(NOT_OPENED) => on,
+            Some(STILL_CONNECTING) => status.ready || !on,
+            _ => !on,
+        };
+        if status.active || outdated {
             *self.auto_select_error.borrow_mut() = None;
         }
         // Without an account only Soloist itself tells that the music went to another device.
@@ -2375,11 +2383,20 @@ mod tests {
         let dir = crate::testing::Scratch::new();
         let (service, _) = service(&dir, &[]);
         crate::testing::block_local(async {
+            let soloist = &service.player.soloist;
             let says = |text: &str| {
                 *service.auto_select_error.borrow_mut() = Some(text.into());
                 service.quick_snapshot().player.selection_error
             };
+            *soloist.process.borrow_mut() = Some(crate::player::tests::process());
             assert_eq!(says(STILL_CONNECTING).as_deref(), Some(STILL_CONNECTING));
+            *soloist.process.borrow_mut() = None;
+            let again = crate::soloist::SoloistClient::new(Box::new(|| None), Box::new(|| true));
+            again.start();
+            *soloist.local.borrow_mut() = Some(again.clone());
+            assert!(says(STILL_CONNECTING).is_some(), "it reconnects");
+            again.close().await;
+            assert_eq!(says("Choose it again."), None, "it is off");
             let server = Server::start(true).await;
             play_here(&service, &server).await;
             assert_eq!(says(STILL_CONNECTING), None);
@@ -3766,6 +3783,18 @@ mod tests {
         })
     }
 
+    /// The desktop app is the local player, and linked.
+    fn linked(dir: &crate::testing::Scratch, spotify: Rc<Spotify>) -> Rc<Service> {
+        let store = spotify.store.clone();
+        let desk = [
+            ("player_engine", json!("flatpak")),
+            ("flatpak_device_id", json!("desk")),
+        ];
+        store.update(&desk).unwrap();
+        let player = Player::new(store, &dir.path().join("player"));
+        Service::new(spotify, player, None, String::new())
+    }
+
     /// `service` for `desktop`, on a clock that skips the waits.
     fn with_desktop(
         answers: &[(u16, Value)],
@@ -3777,14 +3806,7 @@ mod tests {
             true => online(dir.path(), answers),
             false => signed_in(dir.path(), 0, answers),
         };
-        let store = spotify.store.clone();
-        let desk = [
-            ("player_engine", json!("flatpak")),
-            ("flatpak_device_id", json!("desk")),
-        ];
-        store.update(&desk).unwrap();
-        let player = Player::new(store, &dir.path().join("player"));
-        let service = Service::new(spotify, player, None, String::new());
+        let service = linked(&dir, spotify);
         crate::testing::block_local(async {
             tokio::time::pause();
             let app = desktop(&service);
@@ -3882,6 +3904,53 @@ mod tests {
             clock.pass(6.0, 6.0);
             assert_eq!(start_ends(service).await.as_deref(), Some(STILL_CONNECTING));
             assert!(fake.sent.borrow().is_empty());
+        });
+    }
+
+    /// The app stays at its sign-in window until the user closes it, before or after the start gave up.
+    #[test]
+    fn a_closed_app_leaves_no_message_of_its_start() {
+        for gave_up in [false, true] {
+            let dir = crate::testing::Scratch::new();
+            let service = linked(&dir, online(dir.path(), &[]).0);
+            let flatpak = &service.player.flatpak;
+            crate::testing::block_local(async {
+                tokio::time::pause();
+                let clock = crate::sp::tests::Clock;
+                let shown = async || {
+                    tokio::time::sleep(secs(1.0)).await;
+                    let player = service.quick_snapshot().player;
+                    (player.selecting, player.selection_error)
+                };
+                service.start_auto_select();
+                assert_eq!(shown().await, (true, None), "it opens");
+                crate::flatpak::tests::opened(flatpak);
+                assert_eq!(shown().await, (true, None), "it is open");
+                if gave_up {
+                    clock.pass(120.0, 120.0);
+                    assert_eq!(shown().await, (false, Some(STILL_CONNECTING.into())));
+                }
+                crate::flatpak::tests::closed(flatpak);
+                assert_eq!(shown().await, (false, None), "closed, {gave_up}");
+            });
+        }
+    }
+
+    #[test]
+    fn an_app_that_never_opened_is_to_be_started_again() {
+        let dir = crate::testing::Scratch::new();
+        let service = linked(&dir, online(dir.path(), &[]).0);
+        crate::testing::block_local(async {
+            tokio::time::pause();
+            service.start_auto_select();
+            tokio::time::sleep(secs(1.0)).await;
+            let clock = crate::sp::tests::Clock;
+            clock.pass(120.0, 120.0);
+            assert_eq!(start_ends(&service).await.as_deref(), Some(NOT_OPENED));
+            let says = || service.quick_snapshot().player.selection_error;
+            assert_eq!(says().as_deref(), Some(NOT_OPENED));
+            crate::flatpak::tests::opened(&service.player.flatpak);
+            assert_eq!(says(), None);
         });
     }
 
