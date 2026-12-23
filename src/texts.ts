@@ -242,6 +242,7 @@ export const settings = {
   listener: 'Spotify listener',
   signOut: 'Sign out',
   confirmSignOut: 'Confirm sign out',
+  signOutRemoves: 'This also removes your player key, its pairing, pinned collections and recent searches from this handheld. The installed player and your Client ID stay.',
   reauthorize: 'Connect again to enable the new library and playlist permissions.',
   stepApp: '1. Create a Spotify app',
   stepAppText: "Open the Spotify developer dashboard and create an app with Web API selected. If you sign in with another Spotify account than the app's owner, add that account under User Management.",

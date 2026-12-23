@@ -251,10 +251,10 @@ half-written ZIP behind.
 ### Uninstalling
 
 Remove SpotiDeck in **Decky Settings → Plugins**. Soloist stops and the volume of other apps
-returns to normal. Your sign-in and keys stay in `~/homebrew/settings/SpotiDeck`, the
-downloaded Soloist and its pairing in `~/homebrew/data/SpotiDeck`; choose **Sign out** first
-to forget the sign-in, keys and pairing, then delete those folders to remove everything. The
-Spotify (Flatpak) app is yours and stays installed.
+returns to normal. Your sign-in and keys stay in `~/homebrew/settings/SpotiDeck`, the downloaded
+Soloist and its pairing in `~/homebrew/data/SpotiDeck`; choose **Sign out** first to forget the
+sign-in, player key, pairing, pinned collections and recent searches, then delete those folders
+to remove everything. The Spotify (Flatpak) app is yours and stays installed.
 
 ## What was tested
 

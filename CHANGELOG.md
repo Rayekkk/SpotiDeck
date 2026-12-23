@@ -9,6 +9,7 @@
 ### 🔧 Changed
 
 **Panel**
+- **Sign out** says what else it removes before you confirm, and has a **Cancel** button.
 - On a full disk, pinning, changing the balance mode, clearing the search history, saving the player key, signing in
   or out and opening or changing playlists after a new account say to check free space, not an unexpected error.
 - An unexpected error says `Unexpected error. Details are in the Decky log.`, without an internal error name.
@@ -19,7 +20,7 @@
 **Plugin**
 - The license is GPL-3.0-or-later with additional terms instead of BSD 3-Clause; older versions keep theirs.
 - The backend is a native program instead of Python. Your Spotify sign-in, the player key and every setting carry over
-  without signing in again, and every function in the panel stays as it was.
+  without signing in again, and no function of the panel is gone.
 
 ### 🐛 Fixed
 

@@ -93,6 +93,10 @@ export function Settings({ snapshot, client, run, busy, visible, onDisconnect, s
           onClick={() => (confirmSignOut ? void run(() => client.disconnect(), onDisconnect) : setConfirmSignOut(true))}>
           {confirmSignOut ? texts.confirmSignOut : texts.signOut}
         </Action>
+        {confirmSignOut && <>
+          <p role="status">{texts.signOutRemoves}</p>
+          <Action label={common.cancel} className="sp-secondary" onClick={() => setConfirmSignOut(false)}>{common.cancel}</Action>
+        </>}
       </>}
       {(!snapshot.connected || snapshot.needsReauthorization) && <>
         {snapshot.needsReauthorization && <p role="status">{texts.reauthorize}</p>}
