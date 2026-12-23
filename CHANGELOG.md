@@ -68,6 +68,7 @@
 - A game gets its own volume back also after a volume change that failed or was cut short, instead of staying quiet.
 - A game gets its own volume back also when the player stops by itself while Spotify cannot be reached, and when it
   stops or the music moves to another device after your sign-in ended.
+- A game that just started gets quieter also when the first try to change its volume fails, instead of staying loud.
 
 **Search**
 - Search shows its results on a full disk too; the search history is saved once there is space again.

@@ -539,7 +539,7 @@ impl Record {
             && crate::sp::full_match(&self.fingerprint, 64, 64, hex)
     }
 
-    /// Whether the stream has a gain that was set here.
+    /// Whether the stream has a gain that was set here, or the one it had before a change that is not confirmed.
     fn set(&self, node: &Node) -> bool {
         let has = |gains: &[f64], mute| same(gains, &node.soft) && mute == node.soft_mute;
         let previous = self.previous.as_ref().zip(self.previous_mute);
@@ -849,7 +849,7 @@ impl AudioMixer {
         }
         let mut confirmed = false;
         for (key, node) in &nodes {
-            let mut ours = false; // the gain the stream has now was set here
+            let mut ours = false; // see Record::set
             let mut record = matches.iter().find(|(k, _)| k == key).map(|(_, uid)| *uid);
             if let Some(uid) = record {
                 let saved = self.entry(uid);
@@ -904,7 +904,11 @@ impl AudioMixer {
             };
             let before = self.entry(uid);
             if !resetting {
-                let moved = ours && !(same(&node.soft, &target) && node.soft_mute == node.mute);
+                // Its own volume may be given back too: a first change that fails is then tried again. A gain
+                // another mixer set is not kept, or it would be restored over.
+                let own = same(&node.soft, &node.volumes) && node.soft_mute == node.mute;
+                let moved =
+                    (ours || own) && !(same(&node.soft, &target) && node.soft_mute == node.mute);
                 self.set_entry(
                     uid,
                     Record {
@@ -1842,6 +1846,39 @@ pub(crate) mod tests {
             assert_eq!(saved(&dir)[0]["lastMute"], json!(true));
             assert_eq!(forms(), [form; 2]);
         });
+    }
+
+    #[test]
+    fn a_stream_at_its_own_volume_is_lowered_after_a_failed_change() {
+        let cases = [(false, false), (true, false), (false, true)];
+        for (new, (late, restarted)) in [true, false].iter().flat_map(|n| cases.map(|c| (*n, c))) {
+            let dir = crate::testing::Scratch::new();
+            let (mut mixer, pipewire) = over(store(&dir), two_games());
+            crate::testing::block_local(async {
+                mixer.set_volume(50).await.unwrap();
+                if new {
+                    pipewire.objects.borrow_mut()[1] = stream(10, 102, "New", 0.6);
+                } else {
+                    let own = json!([0.6, 0.6]); // the user changes its volume
+                    pipewire.props(10, &[("channelVolumes", own.clone()), ("softVolumes", own)]);
+                }
+                pipewire.fail.borrow_mut().push(3);
+                pipewire.fail_late.set(late);
+                let failed = mixer.apply(50, false, false, false).await;
+                failed.unwrap_err();
+                if restarted {
+                    mixer = supported(store(&dir));
+                    mixer.start().await.unwrap();
+                } else {
+                    tick(&mixer, 50).await;
+                }
+                let case = format!("new {new}, late {late}, restarted {restarted}");
+                assert_eq!([pipewire.gain(10), pipewire.gain(11)], [0.3, 0.4], "{case}");
+                mixer.abandon().await;
+                assert_eq!([pipewire.gain(10), pipewire.gain(11)], [0.6, 0.8], "{case}");
+                assert!(saved(&dir).is_empty(), "{case}");
+            });
+        }
     }
 
     /// As the watch does when the graph changed.
