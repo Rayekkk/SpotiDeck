@@ -1487,8 +1487,8 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
             set(20).await.unwrap();
             tokio::time::sleep(secs(0.05)).await;
             assert_eq!((server.volumes(), shown(&client)), (vec![10, 20], Some(20)));
-            // also when Soloist changes it only now
-            server.tells(&first_playback(20)[5..]);
+            // also when Soloist changes it only now, and tells nothing after it
+            server.tells(&first_playback(20)[5..6]);
             until("volume set again", || server.volumes() == [10, 20, 20]).await;
             client.close().await;
         });
@@ -1660,6 +1660,23 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
                 assert_eq!(now, (again, Some(volume)), "{case}: {event}");
             }
         }
+    }
+
+    #[test]
+    fn a_connection_lost_before_the_first_playback_does_not_end_the_wait_for_it() {
+        let client = SoloistClient::new(Box::new(|| None), Box::new(|| true));
+        for _ in 0..2 {
+            client.disconnected();
+            client.connected.set(true);
+            client.event(&hello(true)[0]);
+            client.event(&playback_state("paused", 10));
+        }
+        first_playback(10).iter().for_each(|e| client.event(e));
+        assert_eq!(client.volume_to_restore(), Some(10));
+        // the volume shown after a refusal is news for the panel
+        let seen = client.revision.get();
+        client.show_volume(40);
+        assert!(client.revision.get() > seen);
     }
 
     #[test]
