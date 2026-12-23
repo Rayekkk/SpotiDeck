@@ -78,6 +78,30 @@ describe('Leaving a page before its change is answered', () => {
     expect(playlistsRead).toHaveBeenCalledTimes(1);
   });
 
+  it('starts a list again from its first page when loading it after the change failed', async () => {
+    const client = previewClient();
+    const removal = held(() => previewClient().snapshot());
+    client.command = removal.call;
+    client.libraryState = async uris => ({ states: Object.fromEntries(uris.map(uri => [uri, true])) });
+    let songs = tracks.slice(0, 4);
+    const read = vi.fn(async (_kind: unknown, offset: number | string = 0): Promise<Page> => {
+      const start = Number(offset);
+      return { items: structuredClone(songs.slice(start, start + 2)), total: songs.length, next: start + 2 < songs.length ? start + 2 : null };
+    });
+    client.library = read;
+    render(<App client={client}/>);
+    await press('More', 'Your library', 'Liked Songs', `Options for ${tracks[0].title}`, 'Remove from Liked Songs', 'Go back');
+    await screen.findByRole('button', { name: `Play ${tracks[0].title}` });
+    songs = tracks.slice(1, 4);
+    read.mockRejectedValueOnce(new Error('offline'));
+    await removal.answer();
+    await press('Try again');
+    await screen.findByRole('button', { name: `Play ${tracks[1].title}` });
+    expect(read.mock.calls.map(call => call[1] ?? 0)).toEqual([0, 0, 0]);
+    expect(screen.queryByRole('button', { name: `Play ${tracks[0].title}` })).toBeNull();
+    expect(screen.getByRole('button', { name: `Play ${tracks[2].title}` })).toBeTruthy();
+  });
+
   it('loads a playlist again after a removal and stays on it', async () => {
     const client = previewClient();
     const removal = held(async () => (await previewClient().snapshot()) as never);

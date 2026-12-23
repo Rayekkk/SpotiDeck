@@ -29,7 +29,9 @@ export function usePage(key: string, loader: (offset: PageOffset) => Promise<Pag
         return shown;
       });
     } catch (failure) {
-      if (generation.current === current) setError(failureText(failure));
+      if (generation.current !== current) return;
+      if (!offset && !memory.kept()) setPage(null);  // forgotten: the next page must not join these outdated rows
+      setError(failureText(failure));
     } finally {
       if (generation.current === current) { pending.current = false; setLoading(false); }
     }
