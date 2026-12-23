@@ -16,6 +16,7 @@
 - Choosing **Balance** while Spotify plays here sets the slider to the current volume; the music no longer jumps to 100%.
 - **Sign out** brings other apps back to full volume in **Separate** too. While no account is connected, **Other audio**
   stays on the main page as long as it is below 100%.
+- **Music volume** says when a device does not allow volume control from here, and shows — instead of a made-up 50%.
 
 **Panel**
 - **Sign out** says what else it removes before you confirm, and has a **Cancel** button.

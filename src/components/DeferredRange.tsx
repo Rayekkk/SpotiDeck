@@ -6,9 +6,10 @@ import { Range } from '../platform';
 import { player } from '../texts';
 import { formatTime } from './media';
 
-/** A slider that sends its last value 350 ms after movement stops, one change at a time, and then follows the state. */
-export function DeferredRange({ value, max, step, dpadStep, label, disabled, change, kind = 'percent' }: {
-  value: number; max: number; step?: number; dpadStep?: number; label: string; disabled?: boolean; change(value: number): Promise<void>;
+/** `unknown`: the value is not known, so none is shown until the user sets one.
+ * A slider that sends its last value 350 ms after movement stops, one change at a time, and then follows the state. */
+export function DeferredRange({ value, max, step, dpadStep, label, disabled, unknown, change, kind = 'percent' }: {
+  value: number; max: number; step?: number; dpadStep?: number; label: string; disabled?: boolean; unknown?: boolean; change(value: number): Promise<void>;
   kind?: 'percent' | 'time' | 'balance';
 }) {
   const [draft, setDraft] = useState(value);
@@ -54,7 +55,7 @@ export function DeferredRange({ value, max, step, dpadStep, label, disabled, cha
   }
   const volumes = balanceVolumes(draft);
   return <Range value={draft} max={Math.max(1, max)} step={step} dpadStep={dpadStep} label={label} disabled={disabled}
-    hideLabel={kind === 'time'} valueLabel={kind === 'percent' ? player.percent(Math.round(draft)) : undefined}
+    hideLabel={kind === 'time'} valueLabel={kind !== 'percent' ? undefined : unknown && draft === value ? player.unknown : player.percent(Math.round(draft))}
     edgeLabels={kind === 'time' ? [formatTime(draft), formatTime(max)]
       : kind === 'balance' ? [player.game(Math.round(volumes.other)), player.spotify(Math.round(volumes.spotify))] : undefined}
     onChange={next => {

@@ -87,3 +87,27 @@ describe('The player on this handheld, on the main page', () => {
   });
 });
 
+describe('Music volume', () => {
+  const said = 'This device does not allow volume control from here.';
+
+  it('says why it cannot be moved and shows no made-up value', async () => {
+    const client = await withState(state => { Object.assign(state.playback!.device!, { volume: null, supportsVolume: false }); });
+    render(<App client={client}/>);
+    expect(await screen.findByText(said)).toBeTruthy();
+    expect(screen.getByText('—')).toBeTruthy();
+    expect(screen.queryByText('50%')).toBeNull();
+  });
+
+  it('gives no reason while nothing is chosen or another action runs', async () => {
+    render(<App client={await withState(state => { state.playback = null; })}/>);
+    expect(await screen.findByText('—')).toBeTruthy();
+    expect(screen.queryByText(said)).toBeNull();
+    cleanup();
+    const client = previewClient();
+    client.command = vi.fn(() => new Promise<Snapshot>(() => {}));
+    render(<App client={client}/>);
+    await press('Pause');
+    expect((screen.getByRole('slider', { name: 'Music volume' }) as HTMLInputElement).disabled).toBe(true);
+    expect(screen.queryByText(said)).toBeNull();
+  });
+});

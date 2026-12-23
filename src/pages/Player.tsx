@@ -30,6 +30,8 @@ export function Player({ playback, playbackPending, visible, canControl, command
   // Balance changes only music playing on this handheld; elsewhere its slider waits and the device keeps its volume.
   const playsHere = playback?.source === 'soloist' || playback?.source === 'flatpak';
   const balance = audio.mode === 'balance';
+  const device = playback?.device;
+  const fixedVolume = !!device && (device.restricted || !device.supportsVolume);
   const seekDisabled = !canAdjustMusic || playback?.disallows.seeking;
   return <section className="sp-player" aria-label={player.section}>
     <div className="sp-track">
@@ -69,8 +71,9 @@ export function Player({ playback, playbackPending, visible, canControl, command
         ? <DeferredRange key={`balance-${playback?.device?.id ?? 'none'}`} value={audio.balance} max={100} step={5} label={player.balance}
           kind="balance" disabled={!audio.supported || !volumeSupported || !playsHere} change={value => adjustAudio('balance', value)}/>
         : <>
-          <DeferredRange key={`music-${playback?.device?.id ?? 'none'}`} value={playback?.device?.volume ?? 50} max={100} step={5}
+          <DeferredRange key={`music-${playback?.device?.id ?? 'none'}`} value={device?.volume ?? 0} unknown={device?.volume == null} max={100} step={5}
             label={player.music} disabled={!volumeSupported} change={value => adjustMusic('volume', value)}/>
+          {fixedVolume && <p className="sp-audio-message">{player.volumeFixed}</p>}
           <DeferredRange value={audio.otherVolume} max={100} step={5} label={player.other}
             disabled={!audio.supported} change={value => adjustAudio('other', value)}/>
         </>}
