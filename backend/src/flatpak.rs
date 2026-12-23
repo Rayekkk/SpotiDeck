@@ -2038,10 +2038,11 @@ printf '%s\\n' \"$name $*\" >> calls
         let name = "an_app_that_does_not_sign_in_is_given_up_after_eight_seconds";
         alone(name, async |world| {
             world.remove("GetNameOwner");
-            let began = std::time::Instant::now();
-            let done = soon(world.player.activate_local(&|| true)).await;
+            let (clock, began) = (crate::sp::tests::Clock, mono());
+            let second = || (clock.pass(1.0, 1.0), true).1; // each time it is asked
+            let done = soon(world.player.activate_local(&second)).await;
             assert_eq!(code(&done.unwrap_err()), "local_unavailable");
-            assert!(began.elapsed() > Duration::from_secs(7));
+            assert!((8.0..12.0).contains(&(mono() - began)));
         });
     }
 

@@ -3815,16 +3815,19 @@ mod tests {
     }
 
     #[test]
-    fn a_start_waits_for_the_sign_in() {
+    fn a_start_waits_two_minutes_for_the_sign_in() {
         with_desktop(&[], true, async |service, fake| {
             let ended = [("refresh_token", Value::Null)];
             service.spotify.store.update(&ended).unwrap();
-            let end = mono() + 1.3;
-            while mono() < end {
-                tokio::time::sleep(secs(0.5)).await;
+            let clock = crate::sp::tests::Clock;
+            for seconds in [0.0, 2.0, 113.0] {
+                clock.pass(seconds, seconds);
+                tokio::time::sleep(secs(1.0)).await;
+                let player = service.state().player;
+                assert_eq!((player.selecting, player.selection_error), (true, None));
             }
-            let player = service.state().player;
-            assert_eq!((player.selecting, player.selection_error), (true, None));
+            clock.pass(6.0, 6.0);
+            assert_eq!(start_ends(service).await.as_deref(), Some(STILL_CONNECTING));
             assert!(fake.sent.borrow().is_empty());
         });
     }

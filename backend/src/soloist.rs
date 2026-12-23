@@ -1366,6 +1366,54 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
         });
     }
 
+    /// `mono` stops during a suspend and `wall` does not; a stopped process loses both.
+    #[test]
+    fn a_connection_from_before_a_suspend_is_replaced() {
+        // seconds that passed for `mono` and for `wall` during one wait
+        for (mono, wall, stays) in [(25.0, 25.0, true), (35.0, 35.0, false), (5.0, 28.0, false)] {
+            crate::testing::block_local(async {
+                let server = Server::start(true).await;
+                let client = client(&server).await;
+                let before = client.revision.get();
+                let clock = crate::sp::tests::Clock;
+                clock.pass(mono, wall);
+                skip(HEALTH_INTERVAL).await;
+                if stays {
+                    until("answer", || client.revision.get() == before + 2).await;
+                    assert_eq!(server.connections.get(), 1, "{mono} {wall}");
+                } else {
+                    until("new connection", || server.connections.get() == 2).await;
+                }
+                client.close().await;
+            });
+        }
+    }
+
+    #[test]
+    fn a_connection_that_lasted_is_replaced_at_once_after_earlier_failures() {
+        crate::testing::block_local(async {
+            let server = Server::start(true).await;
+            let (port, failures) = (server.port, Cell::new(0));
+            let endpoint = move || {
+                failures.set(failures.get() + 1);
+                (failures.get() > 5).then_some(port)
+            };
+            let client = SoloistClient::new(Box::new(endpoint), Box::new(|| true));
+            client.start();
+            for pause in RETRIES.into_iter().take(5) {
+                skip(0.0).await; // the pause begins
+                skip(pause).await;
+            }
+            ready(&client).await;
+            let clock = crate::sp::tests::Clock;
+            clock.pass(31.0, 31.0);
+            client.socket.borrow().as_ref().unwrap().close_now();
+            // the next pause would be 8 s
+            until("new connection", || server.connections.get() == 2).await;
+            client.close().await;
+        });
+    }
+
     #[test]
     fn the_queue_is_asked_for_once_after_signing_in() {
         crate::testing::block_local(async {

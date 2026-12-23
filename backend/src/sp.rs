@@ -44,15 +44,21 @@ pub fn retry_after(e: &Error) -> i64 {
 pub fn mono() -> f64 {
     static START: OnceLock<Instant> = OnceLock::new();
     // never near 0, which stands for "already over"
-    1000.0 + START.get_or_init(Instant::now).elapsed().as_secs_f64()
+    let now = 1000.0 + START.get_or_init(Instant::now).elapsed().as_secs_f64();
+    #[cfg(test)]
+    let now = now + tests::PASSED.get().0;
+    now
 }
 
 /// Seconds since 1970.
 pub fn wall() -> f64 {
-    SystemTime::now()
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    #[cfg(test)]
+    let now = now + tests::PASSED.get().1;
+    now
 }
 
 /// Milliseconds since 1970.
@@ -296,6 +302,38 @@ pub(crate) mod tests {
     use proptest::sample::Index;
     use proptest::test_runner::RngSeed;
     use serde_json::json;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Seconds that `Clock` added to `mono` and to `wall`.
+        pub static PASSED: Cell<(f64, f64)> = const { Cell::new((0.0, 0.0)) };
+    }
+
+    /// Moves `mono` and `wall` for the test's own thread, until it is dropped.
+    pub struct Clock;
+
+    impl Clock {
+        pub fn pass(&self, mono: f64, wall: f64) {
+            let passed = PASSED.get();
+            PASSED.set((passed.0 + mono, passed.1 + wall));
+        }
+    }
+
+    impl Drop for Clock {
+        fn drop(&mut self) {
+            PASSED.set((0.0, 0.0));
+        }
+    }
+
+    #[test]
+    fn a_moved_clock_is_right_again_after_the_test() {
+        let before = (mono(), wall());
+        let clock = Clock;
+        clock.pass(1000.0, 2000.0);
+        assert!(mono() - before.0 >= 1000.0 && wall() - before.1 >= 1999.0);
+        drop(clock);
+        assert!(mono() - before.0 < 900.0 && wall() - before.1 < 900.0);
+    }
 
     #[test]
     fn addresses_are_built_and_read() {

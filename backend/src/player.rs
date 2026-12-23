@@ -1943,7 +1943,9 @@ pub(crate) mod tests {
             let ready = tokio::time::timeout(Duration::from_secs(7), ready).await;
             ready.unwrap().unwrap();
             local.logged_in.set(false);
-            let error = soon(player.activate_local(&|| true)).await.unwrap_err();
+            let clock = crate::sp::tests::Clock;
+            let second = || (clock.pass(1.0, 1.0), true).1; // each time it is asked
+            let error = soon(player.activate_local(&second)).await.unwrap_err();
             assert_eq!(
                 error.message(),
                 "The local player is not ready for device selection."
