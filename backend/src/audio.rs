@@ -262,6 +262,8 @@ pub struct Node {
     pub cookie: u64,
     pub serial: u64,
     pub fingerprint: String,
+    /// The fingerprint it had without its channel map, which PipeWire can fill in with the first soft volume.
+    unmapped: String,
     pub volumes: Vec<f64>,
     pub soft: Vec<f64>,
     pub mute: bool,
@@ -271,6 +273,11 @@ pub struct Node {
 impl Node {
     fn key(&self) -> (u64, u64) {
         (self.cookie, self.serial)
+    }
+
+    /// Whether this is the stream that had this fingerprint, also when its channel map was still empty then.
+    fn was(&self, fingerprint: &str) -> bool {
+        self.fingerprint == fingerprint || self.unmapped == fingerprint
     }
 }
 
@@ -334,20 +341,24 @@ pub fn parse_snapshot(objects: &[Object], owned_pid: Option<u64>) -> Result<(u64
             };
             text.chars().take(256).collect()
         };
-        let identity = json!([
-            identity(|p| &p.app_id),
-            identity(|p| &p.app_name),
-            identity(|p| &p.binary),
-            identity(|p| &p.media_role),
-            identity(|p| &p.node_name),
-            volumes.len(),
-            gains.channel_map.clone().0.unwrap_or_default(),
-        ]);
+        let fingerprint = |map: Vec<String>| {
+            let identity = json!([
+                identity(|p| &p.app_id),
+                identity(|p| &p.app_name),
+                identity(|p| &p.binary),
+                identity(|p| &p.media_role),
+                identity(|p| &p.node_name),
+                volumes.len(),
+                map,
+            ]);
+            dk::fs::sha256(crate::sp::dumps_ascii(&identity).as_bytes())
+        };
         let node = Node {
             id,
             cookie,
             serial,
-            fingerprint: dk::fs::sha256(crate::sp::dumps_ascii(&identity).as_bytes()),
+            fingerprint: fingerprint(gains.channel_map.clone().0.unwrap_or_default()),
+            unmapped: fingerprint(vec![]),
             volumes,
             soft,
             mute: gains.mute.unwrap_or(false),
@@ -755,8 +766,8 @@ impl AudioMixer {
     ) -> Result<Option<bool>, Error> {
         // pw-cli takes a transient id: check the stream again just before addressing it.
         let (cookie, nodes) = self.snapshot(false).await?;
-        let Some(current) = find(&nodes, node.key())
-            .filter(|c| cookie == node.cookie && c.fingerprint == node.fingerprint)
+        let Some(current) =
+            find(&nodes, node.key()).filter(|c| cookie == node.cookie && c.was(&node.fingerprint))
         else {
             return Ok(Some(false));
         };
@@ -782,7 +793,7 @@ impl AudioMixer {
         self.run(&["pw-cli", "set-param", &id, "Props", &payload.to_string()])
             .await?;
         let accepted = |actual: &Node| {
-            actual.fingerprint == node.fingerprint
+            actual.was(&node.fingerprint)
                 && same(&actual.volumes, &current.volumes)
                 && actual.mute == current.mute
                 && (restore || (same(&actual.soft, target) && actual.soft_mute == current.mute))
@@ -851,8 +862,11 @@ impl AudioMixer {
             .borrow_mut()
             .retain(|k| find(&nodes, *k).is_some());
         let before_count = self.records.borrow().len();
-        self.records.borrow_mut().retain(|e| {
-            find(&nodes, e.record.key()).is_some_and(|n| n.fingerprint == e.record.fingerprint)
+        self.records.borrow_mut().retain_mut(|e| {
+            let node = find(&nodes, e.record.key()).filter(|n| n.was(&e.record.fingerprint));
+            // Its map may have come since; the next save writes this, and until then the saved one still matches.
+            node.map(|n| e.record.fingerprint.clone_from(&n.fingerprint))
+                .is_some()
         });
         if self.records.borrow().len() != before_count {
             save(&mut restore_errors)?;
@@ -1317,6 +1331,11 @@ pub(crate) mod tests {
             let node = objects.iter_mut().find(|o| o["id"] == json!(id));
             let props = &mut node.expect("a stream with this id")["info"]["params"]["Props"][0];
             let change: Value = serde_json::from_str(args[4]).unwrap();
+            // the first soft volume of a stream gives it its channel map too
+            let unset = props["softVolumes"].get(0).is_none();
+            if unset && change.get("softVolumes").is_some() && props["channelMap"] == json!([]) {
+                props["channelMap"] = json!(["FL", "FR"]);
+            }
             for (key, value) in change.as_object().unwrap() {
                 props[key] = value.clone();
                 if key == "channelVolumes" {
@@ -1642,7 +1661,8 @@ pub(crate) mod tests {
             let case = format!("softVolumes {unset}, first change fails {fails}, way {way}");
             let dir = crate::testing::Scratch::new();
             let (mixer, pipewire) = over(store(&dir), two_games());
-            pipewire.props(10, &[("softVolumes", unset.clone())]);
+            let unmapped = ("channelMap", json!([]));
+            pipewire.props(10, &[("softVolumes", unset.clone()), unmapped]);
             // muted: softMute does not show it until a soft volume is set
             pipewire.props(11, &[("softVolumes", unset), ("mute", json!(true))]);
             *pipewire.before.borrow_mut() = Some(Box::new(|args| {
@@ -1659,6 +1679,9 @@ pub(crate) mod tests {
                 }
                 mixer.set_volume(60).await.unwrap();
                 assert_eq!(gains(), [0.6, 0.48], "{case}");
+                assert_eq!(saved(&dir).len(), 2, "{case}");
+                tick(&mixer, 60).await;
+                assert_eq!(gains(), [0.6, 0.48], "{case}");
                 give_back(way, mixer, &dir).await;
             });
             assert_eq!(gains(), [1.0, 0.8], "{case}");
@@ -1669,6 +1692,43 @@ pub(crate) mod tests {
             );
             assert!(saved(&dir).is_empty(), "{case}");
         }
+    }
+
+    #[test]
+    fn a_stream_that_gets_its_channel_map_with_the_first_change_stays_the_same_one() {
+        let dir = crate::testing::Scratch::new();
+        let (mixer, pipewire) = over(store(&dir), two_games());
+        let unset = [("softVolumes", json!([])), ("channelMap", json!([]))];
+        pipewire.props(10, &unset);
+        let ledger = Rc::new(RefCell::new(None));
+        *pipewire.before.borrow_mut() = Some(Box::new({
+            let (ledger, settings) = (ledger.clone(), dir.path().join("settings"));
+            move |_| {
+                let saved = || Store::new(&settings).unwrap().get("audio_restore");
+                ledger.borrow_mut().get_or_insert_with(saved);
+            }
+        }));
+        crate::testing::block_local(async {
+            mixer.set_volume(50).await.unwrap();
+            assert_eq!(pipewire.gain(10), 0.5);
+            // killed before the first change was confirmed
+            let next = store(&dir);
+            let ledger = ledger.borrow_mut().take().unwrap();
+            next.update(&[("audio_restore", ledger)]).unwrap();
+            let next = supported(next);
+            next.volume.set(100);
+            next.start().await.unwrap();
+            assert_eq!(pipewire.gain(10), 1.0);
+
+            // once it has a map, another one is another stream
+            pipewire.props(10, &unset);
+            let mixer = supported(store(&dir));
+            mixer.set_volume(50).await.unwrap();
+            tick(&mixer, 50).await;
+            pipewire.props(10, &[("channelMap", json!(["FR", "FL"]))]);
+            mixer.close().await;
+            assert_eq!([pipewire.gain(10), pipewire.gain(11)], [0.5, 0.8]);
+        });
     }
 
     #[test]
@@ -2246,6 +2306,8 @@ pub(crate) mod tests {
             props("softMute", json!(true)),
             props("mute", json!(true)),
             props("channelVolumes", json!([0.9, 0.9])),
+            props("channelMap", json!(["FR", "FL"])),
+            props("channelMap", json!([])),
         ];
         let dir = crate::testing::Scratch::new();
         let (mixer, pipewire) = over(store(&dir), two_games());
