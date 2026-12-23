@@ -1207,6 +1207,16 @@ pub(crate) mod tests {
         })
     }
 
+    /// `player`, which runs and was paired before, has lost its sign-in. Gives the lock of its starts and stops.
+    pub fn signed_out(player: &Soloist) -> Rc<Mutex<()>> {
+        player.wanted.set(true);
+        let paired = [("soloist_paired", json!(true))];
+        player.store.update(&paired).unwrap();
+        let local = player.local.borrow().clone().unwrap();
+        local.event(&json!({"type": "auth_state", "logged_in": false}));
+        player.lock.clone()
+    }
+
     /// Not installed, not running.
     pub fn player(dir: &Scratch) -> Rc<Soloist> {
         let store = Store::new(&dir.path().join("settings")).unwrap();

@@ -964,6 +964,8 @@ pub(crate) mod tests {
         mute: Cell<bool>,
         /// Hang up on a command instead of confirming it.
         pub hang_up: Cell<bool>,
+        /// The command it rejects.
+        pub refuse: Cell<&'static str>,
         pub connections: Cell<u32>,
     }
 
@@ -1023,6 +1025,7 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
                 queries: RefCell::new(vec![]),
                 mute: Cell::new(false),
                 hang_up: Cell::new(false),
+                refuse: Cell::new(""),
                 connections: Cell::new(0),
             });
             let this = server.clone();
@@ -1071,6 +1074,12 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
                 self.commands.borrow_mut().push(message);
                 if self.hang_up.get() {
                     return Ok(());
+                }
+                if command == self.refuse.get() {
+                    stream
+                        .write_all(&text_frame(&json!({"type": "error"})))
+                        .await?;
+                    continue;
                 }
                 let result = json!({"type": "command_result", "command": command});
                 stream.write_all(&text_frame(&result)).await?;

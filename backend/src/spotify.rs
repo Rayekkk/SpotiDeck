@@ -1032,6 +1032,11 @@ pub(crate) mod tests {
         )
     }
 
+    /// Spotify asked for a pause that ends in `seconds`.
+    pub fn limited(spotify: &Spotify, seconds: f64) {
+        spotify.backoff_until.set(mono() + seconds);
+    }
+
     /// What a restart would read.
     pub fn on_disk(dir: &std::path::Path) -> Value {
         Store::new(&dir.join("settings"))

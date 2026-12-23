@@ -1862,7 +1862,7 @@ mod tests {
     use crate::audio::tests::{PipeWire, over, stream};
     use crate::calls::tests::control;
     use crate::soloist::tests::{Server, TRACK};
-    use crate::spotify::tests::{Fake, on_disk, online, rotated, signed_in};
+    use crate::spotify::tests::{Fake, PANIC, limited, on_disk, online, rotated, signed_in};
     use crate::store::{NOT_SAVED, Store};
 
     fn service(dir: &crate::testing::Scratch, answers: &[(u16, Value)]) -> (Rc<Service>, Rc<Fake>) {
@@ -2521,15 +2521,15 @@ mod tests {
             // the restore takes nearly all of its two seconds
             let slow = |_: &[&str]| std::thread::sleep(secs(1.9));
             *pipewire.before.borrow_mut() = Some(Box::new(slow));
-            let start = mono();
+            tokio::time::pause(); // the waits take no time: they are counted apart from the work
+            let (start, waits) = (mono(), tokio::time::Instant::now());
+            let took = || mono() - start + waits.elapsed().as_secs_f64();
             service.abandon().await;
-            let took = mono() - start;
-            assert!((3.0..4.0).contains(&took), "{took}");
+            assert!((3.4..3.6).contains(&took()), "{}", took());
             assert_eq!(pipewire.gain(10), 1.0);
             // an update and an uninstall do it once more
             service.abandon().await;
-            let took = mono() - start;
-            assert!(took < 4.0, "{took}");
+            assert!(took() < 3.7, "{}", took());
         });
     }
 
@@ -2545,6 +2545,1409 @@ mod tests {
             service.abandon().await;
             assert_eq!(pipewire.gain(10), 1.0);
         });
+    }
+
+    // ---- time, polls and devices for the tests below ---------------------------------------------------------
+
+    /// `seconds` go by for everything that is kept until a time.
+    fn pass(service: &Service, seconds: f64) {
+        fn older<T: Clone + 'static>(cache: &Cache<T>, seconds: f64) {
+            if let Some(kept) = cache.get(ONLY) {
+                cache.keep(ONLY, kept.value, kept.until - seconds);
+            }
+        }
+        older(&service.answers.profile, seconds);
+        older(&service.answers.playback, seconds);
+        older(&service.answers.devices, seconds);
+        older(&service.answers.queue, seconds);
+        for failure in service.quick_errors.borrow_mut().values_mut() {
+            failure.until -= seconds;
+        }
+        if let Some(accepted) = service.accepted_playback.borrow_mut().as_mut() {
+            accepted.until -= seconds;
+        }
+        if let Some(selection) = service.device_selection.borrow().as_ref() {
+            selection.until.set(selection.until.get() - seconds);
+        }
+        if let Some(transfer) = service.balance_transfer.borrow_mut().as_mut() {
+            transfer.2 -= seconds;
+        }
+        let earlier = |time: &Cell<Option<f64>>| time.set(time.get().map(|t| t - seconds));
+        earlier(&service.quick_startup_until);
+        earlier(&service.cloud_ready_at);
+        let retry_at = service.balance_retry_at.get();
+        service.balance_retry_at.set(retry_at - seconds);
+    }
+
+    /// The account is known for good: a poll asks only what plays.
+    fn know_account(service: &Service) {
+        let me = Profile {
+            id: None,
+            name: "Me".into(),
+            image: None,
+        };
+        service.answers.profile.keep(ONLY, me, f64::INFINITY);
+    }
+
+    /// An open panel, until the reads it started are over.
+    async fn poll(service: &Rc<Service>) -> State {
+        for _ in 0..50 {
+            service.quick_snapshot();
+            tokio::task::yield_now().await;
+        }
+        service.quick_snapshot()
+    }
+
+    /// How often Spotify was asked what plays.
+    fn reads(fake: &Fake) -> usize {
+        let sent = fake.sent.borrow();
+        let reads = sent.iter().filter(|s| s.starts_with("GET /me/player?"));
+        reads.count()
+    }
+
+    /// `state` with these values, each at its JSON pointer.
+    fn with(mut state: Value, changes: &[(&str, Value)]) -> Value {
+        for (at, value) in changes {
+            *state.pointer_mut(at).expect(at) = value.clone();
+        }
+        state
+    }
+
+    /// `on_phone`, but on the TV.
+    fn on_tv() -> Value {
+        with(on_phone(), &[("/device/id", json!("tv"))])
+    }
+
+    /// `GET /me/player` with the music of `play_here`: Spotify calls this handheld "abc".
+    fn on_handheld() -> Value {
+        let device = [
+            ("/device/id", json!("abc")),
+            ("/device/name", json!("SpotiDeck")),
+        ];
+        with(on_phone(), &device)
+    }
+
+    /// `GET /me/player/devices`.
+    fn found() -> (u16, Value) {
+        let device =
+            |id: &str, name: &str| json!({"id": id, "name": name, "is_active": id == "phone"});
+        let all = [
+            device("phone", "Phone"),
+            device("tv", "TV"),
+            device("abc", "SpotiDeck"),
+        ];
+        (200, json!({ "devices": all }))
+    }
+
+    fn accepted() -> (u16, Value) {
+        (204, Value::Null)
+    }
+
+    const OTHER_TRACK: &str = "spotify:track:ABCDEF0123456789abcdef";
+    const ALBUM: &str = "spotify:album:0123456789abcdefABCDEF";
+
+    async fn transfer(service: &Rc<Service>, id: &str) -> Result<(), Error> {
+        service.command(&Control::Transfer(id.into())).await
+    }
+
+    /// The TV was chosen; Spotify has not confirmed it, or it waits for something to play.
+    fn choose_tv(service: &Service, waiting: bool) {
+        let device = remote(&on_tv()).device.unwrap();
+        *service.device_selection.borrow_mut() = Some(Rc::new(Selection {
+            device,
+            pending: Cell::new(!waiting),
+            error: RefCell::default(),
+            epoch: service.spotify.epoch(),
+            until: Cell::new(mono() + 20.0),
+            waiting: Cell::new(waiting),
+        }));
+    }
+
+    /// The wait for the chosen device ends.
+    async fn selection_ends(service: &Service) {
+        let task = service.device_selection_task.borrow_mut().take().unwrap();
+        crate::player::tests::soon(task).await.unwrap();
+    }
+
+    fn shown_device(service: &Service) -> Option<String> {
+        service.state().playback?.device.map(|device| device.id)
+    }
+
+    /// The names of the commands the local player got.
+    fn commands(server: &Server) -> Vec<String> {
+        let commands = server.commands.borrow();
+        let names = commands
+            .iter()
+            .map(|c| c["command"].as_str().unwrap().into());
+        names.collect()
+    }
+
+    fn local_event(service: &Service, event: &Value) {
+        let local = service.player.soloist.local.borrow().clone().unwrap();
+        local.event(event);
+    }
+
+    fn active(is_active: bool) -> Value {
+        json!({"type": "device_changed", "is_active": is_active})
+    }
+
+    // ---- reads -----------------------------------------------------------------------------------------------
+
+    #[test]
+    fn spotify_is_asked_again_when_its_answer_is_old() {
+        for (status, answer, seconds) in [
+            (200, on_phone(), 10.0),
+            (204, Value::Null, 10.0),
+            (500, json!({}), 3.0),
+            (403, json!({}), 15.0),
+            (404, json!({}), 15.0),
+        ] {
+            let dir = crate::testing::Scratch::new();
+            let (service, fake) = service(&dir, &[(status, answer), (200, on_tv())]);
+            know_account(&service);
+            crate::testing::block_local(async {
+                let state = poll(&service).await;
+                assert_eq!(state.playback_error.is_some(), status >= 400, "{status}");
+                pass(&service, seconds - 1.0);
+                poll(&service).await;
+                assert_eq!(reads(&fake), 1, "{status}");
+                pass(&service, 1.0);
+                let state = poll(&service).await;
+                assert_eq!(reads(&fake), 2, "{status}");
+                assert_eq!(state.playback_error, None);
+                assert_eq!(shown_device(&service).as_deref(), Some("tv"));
+            });
+        }
+    }
+
+    #[test]
+    fn a_pause_that_spotify_asked_for_is_kept() {
+        let dir = crate::testing::Scratch::new();
+        let (service, fake) = service(&dir, &[(200, on_phone())]);
+        know_account(&service);
+        crate::testing::block_local(async {
+            // a command was refused with it: the panel says when it goes on, not that a read failed
+            limited(&service.spotify, 5.0);
+            let state = poll(&service).await;
+            assert!(state.playback_pending && !state.refreshing);
+            assert_eq!((state.playback_error, state.retry_after), (None, 5));
+            // a read that was on its way waits only as long as it was told
+            limited(&service.spotify, 0.9);
+            let read = (Quick::Playback, service.identity());
+            service.clone().quick_read(read.0, read.1).await;
+            assert!(fake.sent.borrow().is_empty());
+            limited(&service.spotify, 0.0);
+            pass(&service, 1.0);
+            assert!(poll(&service).await.playback.is_some());
+        });
+    }
+
+    #[test]
+    fn the_panel_knows_when_something_is_being_read() {
+        let dir = crate::testing::Scratch::new();
+        let (service, fake, _) = balancing(&dir);
+        know_account(&service);
+        fake.gate.forget_permits(99);
+        fake.answers.borrow_mut().push_back((200, on_phone()));
+        *service.player.soloist.process.borrow_mut() = Some(crate::player::tests::process());
+        crate::testing::block_local(async {
+            let state = poll(&service).await;
+            assert!(state.playback_pending && state.refreshing);
+            fake.gate.add_permits(1);
+            let state = poll(&service).await;
+            assert!(!state.playback_pending && !state.refreshing);
+            // signed out: nothing of the account is shown
+            let ended = [("refresh_token", Value::Null)];
+            service.spotify.store.update(&ended).unwrap();
+            let state = service.state();
+            assert!(state.playback.is_none() && state.profile.is_none());
+        });
+    }
+
+    #[test]
+    fn a_read_from_before_a_change_does_not_hide_a_later_error() {
+        let dir = crate::testing::Scratch::new();
+        let (service, fake) = service(&dir, &[(200, on_phone())]);
+        know_account(&service);
+        fake.gate.forget_permits(99);
+        crate::testing::block_local(async {
+            poll(&service).await;
+            service.invalidate_after(None);
+            let failure = Failure {
+                identity: service.identity(),
+                error: spe("Failed."),
+                until: mono() + 30.0,
+            };
+            let errors = &service.quick_errors;
+            errors.borrow_mut().insert(Quick::Playback, failure);
+            fake.gate.add_permits(1);
+            let state = poll(&service).await;
+            assert_eq!(state.playback_error.as_deref(), Some("Failed."));
+            assert_eq!(reads(&fake), 1);
+        });
+    }
+
+    /// Spotify learns of a player only some time after its start.
+    #[test]
+    fn nothing_playing_is_doubted_while_the_player_starts() {
+        let dir = crate::testing::Scratch::new();
+        let (service, fake) = service(&dir, &[]);
+        let process = || Some(crate::player::tests::process());
+        know_account(&service);
+        fake.answers.borrow_mut().extend(vec![accepted(); 9]);
+        crate::testing::block_local(async {
+            let asked_after = async |seconds| {
+                pass(&service, seconds);
+                poll(&service).await;
+                reads(&fake)
+            };
+            *service.player.soloist.process.borrow_mut() = process();
+            assert_eq!(asked_after(0.0).await, 1);
+            assert_eq!(service.state().retry_after, 2);
+            assert_eq!(asked_after(1.0).await, 1);
+            assert_eq!(asked_after(1.0).await, 2);
+            // it ended: no need to hurry
+            *service.player.soloist.process.borrow_mut() = None;
+            assert_eq!(asked_after(2.0).await, 3);
+            assert_eq!(asked_after(5.0).await, 3);
+            *service.player.soloist.process.borrow_mut() = process();
+            assert_eq!(asked_after(5.0).await, 4);
+            // 20 seconds after the start the answer is believed like any other
+            assert_eq!(asked_after(6.0).await, 5);
+            assert_eq!(asked_after(9.0).await, 5);
+            assert_eq!(asked_after(1.0).await, 6);
+        });
+    }
+
+    #[test]
+    fn spotify_is_asked_for_the_handhelds_id_until_it_is_known() {
+        let dir = crate::testing::Scratch::new();
+        let answers = [accepted(), (200, on_handheld())];
+        let (service, fake) = service(&dir, &answers);
+        know_account(&service);
+        crate::testing::block_local(async {
+            let server = Server::start(true).await;
+            play_here(&service, &server).await;
+            for (seconds, asked, id) in [
+                (0.0, 0, crate::media::LOCAL_DEVICE),
+                (1.0, 0, crate::media::LOCAL_DEVICE),
+                (1.0, 1, crate::media::LOCAL_DEVICE),
+                (2.0, 2, "abc"),
+                (0.0, 2, "abc"),
+                (9.0, 2, "abc"),
+            ] {
+                pass(&service, seconds);
+                poll(&service).await;
+                let shown = shown_device(&service);
+                assert_eq!((reads(&fake), shown.as_deref()), (asked, Some(id)));
+            }
+        });
+    }
+
+    #[test]
+    fn the_queue_is_read_from_spotify_and_kept_for_a_moment() {
+        let dir = crate::testing::Scratch::new();
+        let queue = |uri: &str| (200, json!({"queue": [{"type": "track", "uri": uri}]}));
+        let (service, _) = service(&dir, &[queue(TRACK), queue(OTHER_TRACK)]);
+        crate::testing::block_local(async {
+            for (seconds, uri) in [(0.0, TRACK), (7.0, TRACK), (1.0, OTHER_TRACK)] {
+                pass(&service, seconds);
+                let queue = service.queue().await.unwrap();
+                let uris: Vec<_> = queue.iter().map(|item| &*item.uri).collect();
+                assert_eq!(uris, [uri]);
+            }
+        });
+    }
+
+    // ---- commands --------------------------------------------------------------------------------------------
+
+    #[test]
+    fn a_command_is_sent_and_shown_before_spotify_is_asked_again() {
+        for (command, value, request, at, shown) in [
+            (
+                "volume",
+                json!(40),
+                "volume?device_id=phone&volume_percent=40",
+                "/device/volume",
+                json!(40),
+            ),
+            (
+                "seek",
+                json!(5000),
+                "seek?device_id=phone&position_ms=5000",
+                "/progress",
+                json!(5000),
+            ),
+            (
+                "pause",
+                Value::Null,
+                "pause?device_id=phone",
+                "/playing",
+                json!(false),
+            ),
+        ] {
+            let dir = crate::testing::Scratch::new();
+            let (service, fake) = service(&dir, &[accepted(), (200, on_phone())]);
+            know_account(&service);
+            crate::testing::block_local(async {
+                show(&service, &on_phone());
+                let control = control(command, value).unwrap();
+                service.command(&control).await.unwrap();
+                assert_eq!(fake.writes(), [format!("PUT /me/player/{request}")]);
+                pass(&service, 9.0);
+                let state = json!(poll(&service).await.playback);
+                assert_eq!(state.pointer(at), Some(&shown), "{command}");
+                assert_eq!(reads(&fake), 0, "{command}");
+                pass(&service, 1.0);
+                poll(&service).await;
+                assert_eq!(reads(&fake), 1, "{command}");
+            });
+        }
+    }
+
+    #[test]
+    fn an_item_is_kept_in_the_library_and_removed_from_it() {
+        let dir = crate::testing::Scratch::new();
+        let (service, fake) = service(&dir, &[accepted(), accepted()]);
+        crate::testing::block_local(async {
+            for command in ["save", "unsave"] {
+                let control = control(command, json!(TRACK)).unwrap();
+                service.command(&control).await.unwrap();
+            }
+        });
+        let request =
+            |method| format!("{method} /me/library?uris={}", crate::sp::quote_plus(TRACK));
+        assert_eq!(fake.writes(), [request("PUT"), request("DELETE")]);
+    }
+
+    #[test]
+    fn only_the_volume_belongs_to_the_balance() {
+        for (mode, command, allowed) in [
+            ("separate", "volume", true),
+            ("separate", "next", true),
+            ("balance", "volume", false),
+            ("balance", "next", true),
+        ] {
+            let dir = crate::testing::Scratch::new();
+            let (service, fake) = service(&dir, &[accepted()]);
+            let store = &service.spotify.store;
+            store.update(&[("audio_mode", json!(mode))]).unwrap();
+            // the mode without a mixer: its own reason is shown
+            assert!(service.state().audio.mixer.error.is_some());
+            crate::testing::block_local(async {
+                show(&service, &on_phone());
+                let value = if command == "volume" {
+                    json!(40)
+                } else {
+                    Value::Null
+                };
+                let done = service.command(&control(command, value).unwrap()).await;
+                assert_eq!(done.is_ok(), allowed, "{mode} {command}");
+                assert_eq!(fake.writes().len(), usize::from(allowed));
+            });
+        }
+    }
+
+    #[test]
+    fn a_pause_is_believed_for_half_a_minute_also_after_another_command() {
+        let dir = crate::testing::Scratch::new();
+        let late = (200, on_phone()); // Spotify goes on telling of the time before the pause
+        let answers = [accepted(), accepted(), late.clone(), late.clone(), late];
+        let (service, fake) = service(&dir, &answers);
+        know_account(&service);
+        crate::testing::block_local(async {
+            show(&service, &on_phone());
+            pause(&service).await.unwrap();
+            service.command(&Control::Volume(40.0)).await.unwrap();
+            for (seconds, asked, playing, volume) in [
+                (9.0, 0, false, 40),
+                (1.0, 1, false, 40),
+                (15.0, 2, false, 40),
+                (4.0, 2, false, 40),
+                (1.0, 3, true, 80),
+            ] {
+                pass(&service, seconds);
+                let state = poll(&service).await.playback.unwrap();
+                assert_eq!((reads(&fake), state.playing), (asked, playing));
+                assert_eq!(state.device.unwrap().volume, Some(volume.into()));
+            }
+        });
+    }
+
+    #[test]
+    fn an_old_pause_does_not_come_back_with_another_command() {
+        let dir = crate::testing::Scratch::new();
+        let (service, _) = service(&dir, &[accepted(), accepted()]);
+        crate::testing::block_local(async {
+            show(&service, &on_phone());
+            pause(&service).await.unwrap();
+            pass(&service, 30.0);
+            show(&service, &on_tv());
+            service.command(&Control::Volume(40.0)).await.unwrap();
+            assert_eq!(shown_device(&service).as_deref(), Some("tv"));
+        });
+    }
+
+    #[test]
+    fn after_a_pause_spotify_is_believed_when_it_knows_more() {
+        let now = ("/timestamp", json!(now_ms() + 60_000));
+        let paused = ("/is_playing", json!(false));
+        for (what, changes, believed) in [
+            ("before the pause", vec![], false),
+            ("an earlier pause", vec![paused.clone()], false),
+            ("this pause", vec![paused, now.clone()], true),
+            ("still playing", vec![now], false),
+            ("another device", vec![("/device/id", json!("tv"))], true),
+            (
+                "another track",
+                vec![("/item/uri", json!(OTHER_TRACK))],
+                true,
+            ),
+            (
+                "no control",
+                vec![("/device/is_restricted", json!(true))],
+                true,
+            ),
+        ] {
+            let mut answer = with(on_phone(), &[("/progress_ms", json!(77000))]);
+            answer["device"]["is_restricted"] = json!(false);
+            let answer = with(answer, &changes);
+            let dir = crate::testing::Scratch::new();
+            let (service, _) = service(&dir, &[accepted(), (200, answer.clone())]);
+            crate::testing::block_local(async {
+                show(&service, &on_phone());
+                let before = service.generation.get();
+                pause(&service).await.unwrap();
+                // whatever it says, an answer from before the pause knows nothing of it
+                let old = service.reconcile_playback(Some(remote(&answer)), before);
+                assert_ne!(old.unwrap().progress, 77000.into(), "{what}");
+                let read = service.clone().load_playback().await.unwrap().unwrap();
+                assert_eq!(read.progress == 77000.into(), believed, "{what}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_pause_here_is_shown_until_the_player_tells_more() {
+        let dir = crate::testing::Scratch::new();
+        let (service, _) = service(&dir, &[]);
+        crate::testing::block_local(async {
+            let server = Server::start(true).await;
+            play_here(&service, &server).await;
+            pause(&service).await.unwrap();
+            assert!(!shown_playing(&service));
+            // resumed on a phone
+            let playing = json!({"type": "playback_changed", "status": "playing"});
+            local_event(&service, &playing);
+            assert!(shown_playing(&service));
+        });
+    }
+
+    /// Soloist cannot play from a place in an album: Spotify does it, on this handheld and no other device.
+    #[test]
+    fn what_the_player_cannot_do_is_asked_of_spotify_for_this_handheld() {
+        let play = control("play", json!({"uri": TRACK, "contextUri": ALBUM})).unwrap();
+        let sent = format!(
+            r#"PUT /me/player/play?device_id=abc {{"context_uri":"{ALBUM}","offset":{{"uri":"{TRACK}"}}}}"#
+        );
+        for (known, answers, played) in [
+            (true, vec![accepted()], true),
+            (false, vec![(200, on_handheld()), accepted()], true),
+            (false, vec![(200, on_phone())], false),
+        ] {
+            let dir = crate::testing::Scratch::new();
+            let (service, fake) = service(&dir, &answers);
+            crate::testing::block_local(async {
+                let server = Server::start(true).await;
+                play_here(&service, &server).await;
+                if known {
+                    show(&service, &on_handheld());
+                }
+                let done = service.command(&play).await;
+                let refused = done.as_ref().map_err(code).err();
+                assert_eq!(refused, (!played).then_some("no_device"));
+                assert_eq!(fake.writes(), vec![sent.clone(); usize::from(played)]);
+                assert_eq!(fake.sent.borrow().len(), answers.len());
+                assert!(server.commands.borrow().is_empty());
+
+                // what the player may have done is not repeated, although Spotify could
+                show(&service, &on_handheld());
+                assert_eq!(shown_device(&service).as_deref(), Some("abc"));
+                server.hang_up.set(true);
+                let next = service.command(&Control::Next).await;
+                assert_eq!(code(&next.unwrap_err()), "local_uncertain");
+                assert_eq!(fake.sent.borrow().len(), answers.len());
+            });
+        }
+    }
+
+    // ---- choosing a device -----------------------------------------------------------------------------------
+
+    #[test]
+    fn the_devices_show_this_handheld_and_where_the_music_is() {
+        let listed = |devices: &[Device]| -> Vec<(String, bool)> {
+            devices.iter().map(|d| (d.id.clone(), d.active)).collect()
+        };
+        let of = |list: &[(&str, bool)]| -> Vec<(String, bool)> {
+            list.iter()
+                .map(|(id, active)| ((*id).into(), *active))
+                .collect()
+        };
+        const HERE: &str = crate::media::LOCAL_DEVICE;
+        let own = "0123456789abcdef0123456789abcdef01234567";
+        let phone = |id: &str| json!({"id": id, "name": "A device", "is_active": false});
+        let list = |ids: &[&str]| {
+            let devices: Vec<_> = ids.iter().map(|id| phone(id)).collect();
+            (200, json!({ "devices": devices }))
+        };
+        let dir = crate::testing::Scratch::new();
+        let (service, fake) = service(&dir, &[(500, json!({})), (500, json!({}))]);
+        crate::testing::block_local(async {
+            service.devices().await.unwrap_err();
+            let server = Server::start(true).await;
+            play_here(&service, &server).await;
+            // it can be chosen also while Spotify does not answer
+            let devices = service.devices().await.unwrap();
+            assert_eq!(listed(&devices), of(&[(HERE, true)]));
+
+            let again = async |answer| {
+                fake.answers.borrow_mut().push_back(answer);
+                pass(&service, 3.0);
+                listed(&service.devices().await.unwrap())
+            };
+            let both = of(&[(HERE, true), ("phone", false)]);
+            assert_eq!(again(list(&["phone"])).await, both);
+            local_event(&service, &active(false));
+            let both = of(&[(HERE, false), ("phone", false)]);
+            assert_eq!(again(list(&["phone"])).await, both);
+            // Spotify lists it itself, under the ID that the player saved
+            local_event(&service, &active(true));
+            let session = dir.path().join("player/session");
+            std::fs::create_dir_all(&session).unwrap();
+            std::fs::write(session.join(".device_id"), own).unwrap();
+            let both = of(&[("phone", false), (own, true)]);
+            assert_eq!(again(list(&["phone", own])).await, both);
+            // the device just chosen, which Spotify's list does not show as active yet
+            choose_tv(&service, false);
+            let selection = service.device_selection.borrow().clone().unwrap();
+            selection.pending.set(false);
+            let all = of(&[("phone", false), ("tv", true), (own, false)]);
+            assert_eq!(again(list(&["phone", "tv", own])).await, all);
+        });
+    }
+
+    #[test]
+    fn an_address_that_is_no_device_is_not_even_looked_for() {
+        let dir = crate::testing::Scratch::new();
+        let (service, fake) = service(&dir, &[]);
+        crate::testing::block_local(async {
+            for id in ["", "../phone", "a b"] {
+                transfer(&service, id).await.unwrap_err();
+            }
+        });
+        assert!(fake.sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_device_waits_for_music_only_when_there_is_none() {
+        for (track, playing, waits) in [
+            (false, false, true),
+            (true, false, false),
+            (false, true, false),
+        ] {
+            let mut before = with(on_phone(), &[("/is_playing", json!(playing))]);
+            if !track {
+                before["item"] = Value::Null;
+            }
+            let dir = crate::testing::Scratch::new();
+            let (service, fake) = service(&dir, &[found(), accepted()]);
+            fake.gate.forget_permits(97);
+            crate::testing::block_local(async {
+                show(&service, &before);
+                transfer(&service, "tv").await.unwrap();
+                let chosen = service.state().device_selection.unwrap();
+                let what = format!("track {track}, playing {playing}");
+                assert_eq!(chosen.waiting_for_track, waits, "{what}");
+                assert_eq!(chosen.pending, !waits, "{what}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_device_chosen_in_silence_gets_what_is_played_next() {
+        let dir = crate::testing::Scratch::new();
+        let answers = [found(), accepted(), accepted(), accepted(), (200, on_tv())];
+        let (service, fake) = service(&dir, &answers);
+        know_account(&service);
+        crate::testing::block_local(async {
+            let mut silence = with(on_phone(), &[("/is_playing", json!(false))]);
+            silence["item"] = Value::Null;
+            show(&service, &silence);
+            transfer(&service, "tv").await.unwrap();
+            // for as long as nothing plays, also when Spotify says so
+            for (seconds, asked) in [(0.0, 0), (30.0, 1)] {
+                pass(&service, seconds);
+                let state = poll(&service).await;
+                assert_eq!(reads(&fake), asked);
+                assert!(state.device_selection.unwrap().waiting_for_track);
+                assert_eq!(shown_device(&service).as_deref(), Some("tv"));
+            }
+            service.command(&Control::Resume).await.unwrap();
+            let play = "PUT /me/player/play?device_id=tv";
+            assert_eq!(fake.writes().last().map(String::as_str), Some(play));
+            assert!(service.selection_pending());
+            selection_ends(&service).await;
+            assert!(shown_playing(&service) && !service.selection_pending());
+            // confirmed once: the next command does not start it again
+            fake.answers.borrow_mut().push_back(accepted());
+            service.command(&Control::Resume).await.unwrap();
+            assert!(!service.selection_pending());
+        });
+    }
+
+    #[test]
+    fn music_that_starts_elsewhere_ends_the_wait_of_a_chosen_device() {
+        let dir = crate::testing::Scratch::new();
+        let (service, _) = service(&dir, &[(200, on_phone())]);
+        know_account(&service);
+        crate::testing::block_local(async {
+            choose_tv(&service, true);
+            let state = poll(&service).await;
+            assert!(state.device_selection.is_none());
+            assert_eq!(shown_device(&service).as_deref(), Some("phone"));
+        });
+    }
+
+    #[test]
+    fn a_chosen_device_is_pending_until_confirmed_and_then_shown_for_a_moment() {
+        let dir = crate::testing::Scratch::new();
+        let (service, fake) = service(&dir, &[(200, on_phone()), (200, on_tv())]);
+        know_account(&service);
+        crate::testing::block_local(async {
+            choose_tv(&service, false);
+            pass(&service, 30.0);
+            assert!(poll(&service).await.device_selection.unwrap().pending);
+            assert!(fake.sent.borrow().is_empty()); // the choice does its own reads
+            let read = async || service.clone().load_playback().await.unwrap();
+            assert!(read().await.is_none() && service.selection_pending());
+            assert_eq!(read().await.unwrap().device_id(), Some("tv"));
+            let shown = || service.state().device_selection.map(|s| s.pending);
+            pass(&service, 14.0);
+            assert_eq!(shown(), Some(false));
+            pass(&service, 1.0);
+            assert_eq!(shown(), None);
+        });
+    }
+
+    #[test]
+    fn an_answer_from_before_the_choice_does_not_confirm_it() {
+        let dir = crate::testing::Scratch::new();
+        let (service, fake) = service(&dir, &[(200, on_tv())]);
+        fake.gate.forget_permits(99);
+        crate::testing::block_local(async {
+            let read = tokio::task::spawn_local(service.clone().load_playback());
+            fake.asked.notified().await;
+            choose_tv(&service, false);
+            service.invalidate();
+            fake.gate.add_permits(1);
+            assert!(read.await.unwrap().unwrap().is_none());
+            assert!(service.selection_pending());
+        });
+    }
+
+    #[test]
+    fn a_device_that_spotify_never_confirms_is_given_up_after_20_seconds() {
+        let dir = crate::testing::Scratch::new();
+        let (service, fake) = service(&dir, &[found(), accepted()]);
+        fake.gate.forget_permits(97);
+        crate::testing::block_local(async {
+            tokio::time::pause();
+            transfer(&service, "tv").await.unwrap();
+            let start = tokio::time::Instant::now();
+            selection_ends(&service).await;
+            let waited = start.elapsed().as_secs_f64();
+            assert!((19.0..20.1).contains(&waited), "{waited}");
+            let shown = || service.state().device_selection.map(|s| s.error.is_some());
+            assert_eq!(shown(), Some(true));
+            pass(&service, 29.0);
+            assert_eq!(shown(), Some(true));
+            pass(&service, 1.0);
+            assert_eq!(shown(), None);
+        });
+    }
+
+    #[test]
+    fn a_failed_read_ends_the_wait_for_a_device_only_when_more_reads_do_not_help() {
+        for (failure, confirmed) in [
+            (vec![(500, json!({}))], true),
+            (vec![(404, json!({}))], true),
+            (vec![(403, json!({}))], false),
+            (vec![(PANIC, Value::Null), rotated()], false),
+        ] {
+            let dir = crate::testing::Scratch::new();
+            let (service, fake) = service(&dir, &[found(), accepted()]);
+            crate::testing::block_local(async {
+                tokio::time::pause();
+                limited(&service.spotify, -1.0); // a pause that Spotify asked for is over
+                transfer(&service, "tv").await.unwrap();
+                let status = failure[0].0;
+                if status == PANIC {
+                    // in the refresh of the sign-in
+                    let old = [("expires_at", json!(0))];
+                    service.spotify.store.update(&old).unwrap();
+                }
+                fake.answers.borrow_mut().extend(failure);
+                fake.answers.borrow_mut().push_back((200, on_tv()));
+                selection_ends(&service).await;
+                let chosen = service.state().device_selection.unwrap();
+                assert!(!chosen.pending);
+                assert_eq!(chosen.error.is_none(), confirmed, "{status}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_choice_of_the_account_before_changes_nothing_in_the_new_one() {
+        for during_read in [true, false] {
+            let dir = crate::testing::Scratch::new();
+            let answers = [found(), accepted(), (200, on_phone())];
+            let (service, fake) = service(&dir, &answers);
+            fake.gate.forget_permits(if during_read { 97 } else { 96 });
+            crate::testing::block_local(async {
+                tokio::time::pause();
+                transfer(&service, "tv").await.unwrap();
+                tokio::time::sleep(secs(0.1)).await;
+                assert_eq!(reads(&fake), 1);
+                service.spotify.close().await; // the account changes
+                service.catalog_identity();
+                show(&service, &on_phone());
+                fake.gate.add_permits(9);
+                selection_ends(&service).await;
+                assert_eq!(reads(&fake), 1);
+                assert_eq!(shown_device(&service).as_deref(), Some("phone"));
+            });
+        }
+    }
+
+    #[test]
+    fn choosing_this_handheld_starts_no_music_and_applies_the_balance() {
+        let own = "0123456789abcdef0123456789abcdef01234567";
+        for id in [crate::media::LOCAL_DEVICE, own] {
+            let dir = crate::testing::Scratch::new();
+            let (service, fake, pipewire) = balancing(&dir);
+            let balance = [("audio_balance", json!(80))];
+            service.spotify.store.update(&balance).unwrap();
+            if id == own {
+                let session = dir.path().join("player/session");
+                std::fs::create_dir_all(&session).unwrap();
+                std::fs::write(session.join(".device_id"), own).unwrap();
+            }
+            fake.answers.borrow_mut().push_back(found());
+            crate::testing::block_local(async {
+                let server = Server::start(false).await;
+                play_here(&service, &server).await;
+                // not any more when the plugin is unloaded while it looks for the device
+                fake.gate.forget_permits(99);
+                let unload = async {
+                    fake.asked.notified().await;
+                    service.closed.set(true);
+                    fake.gate.add_permits(1);
+                };
+                let (refused, ()) = tokio::join!(transfer(&service, id), unload);
+                refused.unwrap_err();
+                assert!(server.commands.borrow().is_empty());
+                service.closed.set(false);
+
+                transfer(&service, id).await.unwrap();
+                assert_eq!(shown_device(&service).as_deref(), Some(id));
+                assert!(!service.selection_pending());
+                crate::player::tests::until("the balance", || pipewire.gain(10) == 0.4).await;
+                assert_eq!(commands(&server), ["activate", "set_volume"]);
+            });
+            assert!(fake.writes().is_empty());
+        }
+    }
+
+    /// The handheld was chosen by the ID that only Spotify knew: from then on its own state is shown again.
+    #[test]
+    fn the_player_is_shown_again_when_spotify_names_it_as_the_chosen_device() {
+        let is = |at: &'static str, value: Value| vec![(at, value)];
+        for (what, changes, here) in [
+            ("it", vec![], true),
+            ("another track", is("/item/uri", json!(OTHER_TRACK)), false),
+            ("another ID", is("/device/id", json!("tv")), false),
+            ("not active", is("/device/is_active", json!(false)), false),
+            ("another name", is("/device/name", json!("TV")), false),
+            ("another account", vec![], false),
+        ] {
+            let dir = crate::testing::Scratch::new();
+            let (service, fake) = service(&dir, &[found(), accepted()]);
+            fake.gate.forget_permits(97);
+            crate::testing::block_local(async {
+                let server = Server::start(true).await;
+                play_here(&service, &server).await;
+                transfer(&service, "abc").await.unwrap();
+                service.cancel_device_selection().await;
+                assert_eq!(shown_device(&service), None, "{what}");
+                let devices = service.devices();
+                fake.answers.borrow_mut().push_back(found());
+                fake.gate.add_permits(1);
+                let devices = devices.await.unwrap();
+                assert!(!devices.iter().any(|d| d.id != "phone" && d.active));
+                if what == "another account" {
+                    service.spotify.close().await;
+                }
+                let answer = with(on_handheld(), &changes);
+                // not by what was known before
+                let known = service.local_playback(Some(&remote(&answer)), false);
+                assert!(known.is_none(), "{what}");
+                fake.answers.borrow_mut().push_back((200, answer));
+                fake.gate.add_permits(1);
+                let read = service.clone().load_playback().await.unwrap();
+                assert_eq!(read.unwrap().plays_here(), here, "{what}");
+            });
+        }
+    }
+
+    #[test]
+    fn music_that_comes_back_from_another_device_is_shown() {
+        let dir = crate::testing::Scratch::new();
+        let (service, fake) = service(&dir, &[found(), accepted()]);
+        fake.gate.forget_permits(97);
+        crate::testing::block_local(async {
+            let server = Server::start(true).await;
+            play_here(&service, &server).await;
+            transfer(&service, "tv").await.unwrap();
+            service.cancel_device_selection().await;
+            assert_eq!(shown_device(&service), None);
+            local_event(&service, &active(false));
+            assert_eq!(shown_device(&service), None);
+            local_event(&service, &active(true)); // chosen on a phone
+            assert!(service.state().playback.unwrap().plays_here());
+        });
+    }
+
+    #[test]
+    fn a_stop_ends_the_choice_of_a_device() {
+        let dir = crate::testing::Scratch::new();
+        let (service, _) = service(&dir, &[]);
+        crate::testing::block_local(async {
+            choose_tv(&service, false);
+            service.player_action(PlayerAction::Stop).await.unwrap();
+            assert!(service.state().device_selection.is_none());
+        });
+    }
+
+    // ---- the balance -----------------------------------------------------------------------------------------
+
+    #[test]
+    fn a_change_of_device_leaves_the_game_quiet_for_half_a_minute_at_most() {
+        let dir = crate::testing::Scratch::new();
+        let (service, fake, pipewire) = balancing(&dir);
+        fake.answers.borrow_mut().extend([found(), accepted()]);
+        fake.gate.forget_permits(97);
+        crate::testing::block_local(async {
+            service.mixer.clone().unwrap().set_volume(40).await.unwrap();
+            transfer(&service, "abc").await.unwrap();
+            // Spotify names the old device for a while
+            for (seconds, gain) in [(0.0, 0.4), (29.0, 0.4), (1.0, 1.0)] {
+                pass(&service, seconds);
+                let (phone, identity) = (remote(&on_phone()), service.identity());
+                service.sync_balance(Some(&phone), identity).await.unwrap();
+                assert_eq!(pipewire.gain(10), gain, "{seconds}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_device_that_waits_for_music_does_not_change_the_game() {
+        let dir = crate::testing::Scratch::new();
+        let (service, _, pipewire) = balancing(&dir);
+        know_account(&service);
+        crate::testing::block_local(async {
+            let server = Server::start(true).await;
+            play_here(&service, &server).await;
+            local_event(&service, &active(false));
+            service.mixer.clone().unwrap().set_volume(40).await.unwrap();
+            choose_tv(&service, true);
+            service.keep_playback(service.waiting_playback(), 10.0);
+            poll(&service).await;
+            assert_eq!(pipewire.gain(10), 0.4);
+        });
+    }
+
+    #[test]
+    fn the_game_waits_for_the_start_that_moves_the_music_here() {
+        let dir = crate::testing::Scratch::new();
+        let (service, _, pipewire) = balancing(&dir);
+        know_account(&service);
+        crate::testing::block_local(async {
+            service.mixer.clone().unwrap().set_volume(40).await.unwrap();
+            show(&service, &on_phone());
+            service.start_auto_select();
+            poll(&service).await;
+            assert_eq!(pipewire.gain(10), 0.4);
+            service.cancel_auto_select().await;
+            poll(&service).await;
+            assert_eq!(pipewire.gain(10), 1.0);
+        });
+    }
+
+    #[test]
+    fn a_read_that_finds_the_music_elsewhere_releases_the_game() {
+        let dir = crate::testing::Scratch::new();
+        let (service, fake, pipewire) = balancing(&dir);
+        fake.answers.borrow_mut().push_back((200, on_phone()));
+        crate::testing::block_local(async {
+            service.mixer.clone().unwrap().set_volume(40).await.unwrap();
+            service.clone().read_playback().await.unwrap();
+            crate::player::tests::until("a release", || pipewire.gain(10) == 1.0).await;
+        });
+    }
+
+    #[test]
+    fn a_balance_that_waited_too_long_changes_nothing() {
+        for what in ["another state", "Separate", "already applied"] {
+            let dir = crate::testing::Scratch::new();
+            let (service, _, pipewire) = balancing(&dir);
+            crate::testing::block_local(async {
+                let mixer = service.mixer.clone().unwrap();
+                mixer.set_volume(40).await.unwrap();
+                let (phone, identity) = (remote(&on_phone()), service.identity());
+                let held = service.audio_lock.lock().await;
+                let change = async {
+                    tokio::task::yield_now().await;
+                    match what {
+                        "another state" => service.invalidate(),
+                        "Separate" => {
+                            let separate = [("audio_mode", json!("separate"))];
+                            service.spotify.store.update(&separate).unwrap();
+                        }
+                        _ => {
+                            let key = service.balance_key(Some(&phone));
+                            service.balance_target.set(Some(key));
+                        }
+                    }
+                    drop(held);
+                };
+                let sync = service.sync_balance(Some(&phone), identity);
+                tokio::join!(sync, change).0.unwrap();
+                assert_eq!(pipewire.gain(10), 0.4, "{what}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_balance_that_failed_says_so_and_is_tried_again_after_ten_seconds() {
+        let dir = crate::testing::Scratch::new();
+        let (service, fake, pipewire) = balancing(&dir);
+        know_account(&service);
+        fake.gate.forget_permits(99);
+        let balance = [("audio_balance", json!(80))];
+        service.spotify.store.update(&balance).unwrap();
+        crate::testing::block_local(async {
+            let server = Server::start(true).await;
+            play_here(&service, &server).await;
+            server.refuse.set("set_volume");
+            let polls = async |seconds| {
+                pass(&service, seconds);
+                for _ in 0..10 {
+                    service.quick_snapshot();
+                    tokio::time::sleep(secs(0.02)).await;
+                }
+                service.state().audio.mixer.error
+            };
+            assert!(polls(0.0).await.unwrap().contains("rejected"));
+            assert!(polls(9.0).await.is_some());
+            assert_eq!(commands(&server), ["set_volume"]);
+            server.refuse.set("");
+            polls(1.0).await;
+            crate::player::tests::until("the balance", || pipewire.gain(10) == 0.4).await;
+            assert_eq!(polls(0.0).await, None);
+        });
+    }
+
+    #[test]
+    fn a_balance_that_cannot_be_undone_says_so() {
+        let dir = crate::testing::Scratch::new();
+        let (service, _, pipewire) = balancing(&dir);
+        crate::testing::block_local(async {
+            let server = Server::start(true).await;
+            play_here(&service, &server).await;
+            service.audio(Audio::Balance(80)).await.unwrap();
+            *pipewire.fail.borrow_mut() = (0..100).collect();
+            let refused = service.audio(Audio::Balance(20)).await.unwrap_err();
+            assert!(refused.message().contains("could not be restored"));
+        });
+    }
+
+    #[test]
+    fn a_volume_that_cannot_be_given_back_is_not_changed() {
+        let dir = crate::testing::Scratch::new();
+        let (service, _, pipewire) = balancing(&dir);
+        crate::testing::block_local(async {
+            let server = Server::start(true).await;
+            play_here(&service, &server).await;
+            local_event(&service, &json!({"type": "volume_changed", "volume": 150}));
+            let refused = service.audio(Audio::Balance(80)).await;
+            assert_eq!(code(&refused.unwrap_err()), "audio");
+            assert!(server.commands.borrow().is_empty());
+            assert_eq!(pipewire.writes.get(), 0);
+        });
+    }
+
+    #[test]
+    fn the_balance_does_not_hide_where_the_music_went() {
+        let dir = crate::testing::Scratch::new();
+        let (service, _, _) = balancing(&dir);
+        crate::testing::block_local(async {
+            let server = Server::start(true).await;
+            play_here(&service, &server).await;
+            show(&service, &on_phone());
+            service.audio(Audio::Balance(80)).await.unwrap();
+            local_event(&service, &active(false));
+            assert_eq!(shown_device(&service).as_deref(), Some("phone"));
+        });
+    }
+
+    // ---- after the start of the player -----------------------------------------------------------------------
+
+    #[test]
+    fn a_started_player_becomes_the_device_without_music_and_then_gets_the_balance() {
+        for refused in [false, true] {
+            let dir = crate::testing::Scratch::new();
+            let (service, fake, pipewire) = balancing(&dir);
+            let balance = [("audio_balance", json!(80))];
+            service.spotify.store.update(&balance).unwrap();
+            crate::testing::block_local(async {
+                let server = Server::start(false).await;
+                play_here(&service, &server).await;
+                server.refuse.set(if refused { "pause" } else { "" });
+                let start = mono();
+                service.start_auto_select();
+                let asked = || !server.commands.borrow().is_empty();
+                crate::player::tests::until("the activation", asked).await;
+                let waited = mono() - start;
+                assert!(waited >= AUTO_SELECT_SETTLE, "{waited}");
+                let ended = || !service.state().player.selecting;
+                crate::player::tests::until("the end", ended).await;
+                if refused {
+                    // the music plays on: the reason is shown, and nothing else is changed
+                    tokio::time::sleep(secs(0.1)).await;
+                    assert!(service.state().player.selection_error.is_some());
+                    assert_eq!(pipewire.gain(10), 1.0);
+                    assert_eq!(commands(&server), ["activate", "pause"]);
+                } else {
+                    let balanced = || pipewire.gain(10) == 0.4;
+                    crate::player::tests::until("the balance", balanced).await;
+                    assert_eq!(service.state().player.selection_error, None);
+                    assert_eq!(commands(&server), ["activate", "pause", "set_volume"]);
+                }
+            });
+            assert!(fake.sent.borrow().is_empty());
+        }
+    }
+
+    /// Soloist can be active for a moment while it loads its saved session.
+    #[test]
+    fn a_start_does_not_trust_a_device_that_is_active_for_a_moment() {
+        let dir = crate::testing::Scratch::new();
+        let (service, _) = service(&dir, &[]);
+        crate::testing::block_local(async {
+            let server = Server::start(true).await;
+            play_here(&service, &server).await;
+            let paused = json!({"type": "playback_changed", "status": "paused"});
+            local_event(&service, &paused);
+            service.start_auto_select();
+            tokio::time::sleep(secs(0.1)).await;
+            assert!(service.state().player.selecting);
+            local_event(&service, &active(false));
+            let asked = || commands(&server) == ["activate", "pause"];
+            crate::player::tests::until("the activation", asked).await;
+        });
+    }
+
+    #[test]
+    fn a_start_leaves_music_that_plays_here_alone() {
+        let dir = crate::testing::Scratch::new();
+        let (service, _) = service(&dir, &[]);
+        crate::testing::block_local(async {
+            let server = Server::start(true).await;
+            play_here(&service, &server).await;
+            service.start_auto_select();
+            tokio::time::sleep(secs(0.1)).await;
+            assert!(!service.state().player.selecting);
+            assert!(server.commands.borrow().is_empty());
+        });
+    }
+
+    #[test]
+    fn a_device_that_became_active_meanwhile_is_not_paused_again() {
+        let dir = crate::testing::Scratch::new();
+        let (service, _) = service(&dir, &[]);
+        crate::testing::block_local(async {
+            let server = Server::start(false).await;
+            play_here(&service, &server).await;
+            let held = service.command_lock.lock().await;
+            service.start_auto_select();
+            tokio::time::sleep(secs(1.4)).await; // it waits for the command before it
+            let paused = json!({"type": "playback_changed", "status": "paused"});
+            local_event(&service, &paused);
+            local_event(&service, &active(true));
+            drop(held);
+            let ended = || !service.state().player.selecting;
+            crate::player::tests::until("the end", ended).await;
+            assert!(server.commands.borrow().is_empty());
+        });
+    }
+
+    /// The desktop app runs, known to Spotify as "desk", while the music is on a phone.
+    fn desktop(service: &Service) -> JoinHandle<()> {
+        let flatpak = service.player.flatpak.clone();
+        tokio::task::spawn_local(async move {
+            loop {
+                crate::flatpak::tests::plays(&flatpak);
+                flatpak.observe_remote(Some(&remote(&on_phone())));
+                tokio::time::sleep(secs(0.2)).await;
+            }
+        })
+    }
+
+    /// `service` for `desktop`, on a clock that skips the waits.
+    fn with_desktop(
+        answers: &[(u16, Value)],
+        token: bool,
+        test: impl AsyncFnOnce(&Rc<Service>, &Fake),
+    ) {
+        let dir = crate::testing::Scratch::new();
+        let (spotify, fake) = match token {
+            true => online(dir.path(), answers),
+            false => signed_in(dir.path(), 0, answers),
+        };
+        let store = spotify.store.clone();
+        let desk = [
+            ("player_engine", json!("flatpak")),
+            ("flatpak_device_id", json!("desk")),
+        ];
+        store.update(&desk).unwrap();
+        let player = Player::new(store, &dir.path().join("player"));
+        let service = Service::new(spotify, player, None, String::new());
+        crate::testing::block_local(async {
+            tokio::time::pause();
+            let app = desktop(&service);
+            tokio::task::yield_now().await;
+            service.start_auto_select();
+            test(&service, &fake).await;
+            app.abort();
+        });
+    }
+
+    const TO_DESK: &str = r#"PUT /me/player {"device_ids":["desk"],"play":false}"#;
+
+    /// The start is over; its reason when it failed.
+    async fn start_ends(service: &Service) -> Option<String> {
+        let ended = || !service.state().player.selecting;
+        crate::player::tests::until("the end", ended).await;
+        service.state().player.selection_error
+    }
+
+    #[test]
+    fn a_player_that_spotify_does_not_know_yet_is_chosen_again_with_growing_pauses() {
+        let unknown = vec![(404, json!({})); 9];
+        with_desktop(&unknown, true, async |service, fake| {
+            let times = RefCell::new(vec![]);
+            let asked = async {
+                loop {
+                    fake.asked.notified().await;
+                    times.borrow_mut().push(tokio::time::Instant::now());
+                }
+            };
+            let error = tokio::select! {
+                error = start_ends(service) => error,
+                () = asked => None,
+            };
+            let pause = |pair: &[tokio::time::Instant]| (pair[1] - pair[0]).as_secs_f64();
+            let pauses: Vec<f64> = times.borrow().windows(2).map(pause).collect();
+            for (pause, wanted) in pauses.iter().zip(AUTO_SELECT_RETRIES) {
+                assert!((pause - wanted).abs() < 0.1, "{pauses:?}");
+            }
+            assert!(error.unwrap().contains("still registering"));
+            assert_eq!(fake.writes(), [TO_DESK; 6]);
+        });
+    }
+
+    #[test]
+    fn a_player_that_does_not_stay_active_is_chosen_twice_at_most() {
+        let taken = vec![accepted(); 9];
+        with_desktop(&taken, true, async |service, fake| {
+            let error = start_ends(service).await;
+            assert!(error.unwrap().contains("did not stay active"));
+            assert_eq!(fake.writes(), [TO_DESK; 2]);
+        });
+    }
+
+    #[test]
+    fn a_bug_during_the_start_is_not_shown_as_it_is() {
+        with_desktop(&[(PANIC, Value::Null)], false, async |service, fake| {
+            fake.gate.add_permits(1);
+            let error = start_ends(service).await;
+            assert!(error.unwrap().contains("Start it again in Settings"));
+        });
+    }
+
+    #[test]
+    fn a_stop_during_the_start_takes_no_music_afterwards() {
+        with_desktop(&[rotated(), accepted()], false, async |service, fake| {
+            fake.asked.notified().await; // for a new access token
+            service.player_action(PlayerAction::Stop).await.unwrap();
+            fake.gate.add_permits(9);
+            tokio::time::sleep(secs(5.0)).await;
+            assert_eq!(on_token(service), json!("a1"));
+        });
+        fn on_token(service: &Service) -> Value {
+            assert_eq!(service.spotify.store.get("refresh_token"), json!("new"));
+            let fake = crate::spotify::tests::FAKE
+                .with_borrow(Clone::clone)
+                .unwrap();
+            assert!(fake.writes().is_empty());
+            service.spotify.store.get("access_token")
+        }
+    }
+
+    #[test]
+    fn a_start_waits_for_the_sign_in() {
+        with_desktop(&[], true, async |service, fake| {
+            let ended = [("refresh_token", Value::Null)];
+            service.spotify.store.update(&ended).unwrap();
+            let end = mono() + 1.3;
+            while mono() < end {
+                tokio::time::sleep(secs(0.5)).await;
+            }
+            let player = service.state().player;
+            assert_eq!((player.selecting, player.selection_error), (true, None));
+            assert!(fake.sent.borrow().is_empty());
+        });
+    }
+
+    #[test]
+    fn a_start_asks_spotify_nothing_before_the_player_is_connected() {
+        let dir = crate::testing::Scratch::new();
+        let (service, fake) = service(&dir, &[]);
+        crate::testing::block_local(async {
+            service.start_auto_select();
+            tokio::time::sleep(secs(0.1)).await;
+            assert!(service.state().player.selecting);
+        });
+        assert!(fake.sent.borrow().is_empty());
+    }
+
+    /// Only an answer of Spotify just now proves that the network works and the player itself is stuck.
+    #[test]
+    fn a_player_stuck_at_its_sign_in_is_restarted_when_spotify_answers() {
+        for cancelled in [false, true] {
+            let dir = crate::testing::Scratch::new();
+            let (service, _) = service(&dir, &[accepted()]);
+            know_account(&service);
+            crate::testing::block_local(async {
+                let server = Server::start(true).await;
+                play_here(&service, &server).await;
+                let soloist = &service.player.soloist;
+                let lock = crate::player::tests::signed_out(soloist);
+                tokio::time::pause();
+                service.cloud_ready_at.set(Some(mono() - 31.0));
+                service.start_auto_select();
+                tokio::time::sleep(secs(2.0)).await;
+                assert!(soloist.running());
+
+                let held = lock.lock().await;
+                service.clone().load_playback().await.unwrap();
+                tokio::time::sleep(secs(1.0)).await;
+                if cancelled {
+                    service.cancel_auto_select().await;
+                }
+                drop(held);
+                tokio::time::sleep(secs(1.0)).await;
+                assert_eq!(soloist.local.borrow().is_some(), cancelled);
+            });
+        }
+    }
+
+    // ---- account, updates and the end ------------------------------------------------------------------------
+
+    #[test]
+    fn a_cancelled_sign_in_and_phone_page_are_closed() {
+        let dir = crate::testing::Scratch::new();
+        let (service, _) = service(&dir, &[]);
+        let port = &crate::spotify::tests::SIGN_IN_PORT;
+        let _port = port.lock().unwrap_or_else(|e| e.into_inner());
+        crate::testing::block_local(async {
+            let id = "0123456789abcdef0123456789abcdef";
+            assert!(service.connect(id).await.is_ok());
+            assert!(service.state().connecting);
+            service.cancel_connect().await;
+            assert!(!service.state().connecting);
+            if service.paste_start().await.is_ok() {
+                // on a private network
+                assert!(service.state().pasting.is_some());
+                service.paste_cancel();
+                assert!(service.state().pasting.is_none());
+            }
+        });
+    }
+
+    /// The download itself cannot start here: the player's folder is a file.
+    #[test]
+    fn an_update_stops_a_running_player_first() {
+        for (engine, runs) in [
+            (Engine::Soloist, true),
+            (Engine::Soloist, false),
+            (Engine::Flatpak, false),
+        ] {
+            let dir = crate::testing::Scratch::new();
+            std::fs::write(dir.path().join("player"), "").unwrap();
+            let (service, _, pipewire) = balancing(&dir);
+            crate::testing::block_local(async {
+                service.player.set_engine(engine).await.unwrap();
+                service.mixer.clone().unwrap().set_volume(40).await.unwrap();
+                tokio::time::pause();
+                if runs {
+                    let process = Some(crate::player::tests::process());
+                    *service.player.soloist.process.borrow_mut() = process;
+                }
+                let refused = service.player_action(PlayerAction::Update).await;
+                let refused = refused.unwrap_err();
+                let discover = refused.message().contains("Discover in Desktop mode");
+                assert_eq!(discover, engine == Engine::Flatpak);
+                // the stop gives the game its volume back
+                assert_eq!(pipewire.gain(10), if runs { 1.0 } else { 0.4 });
+                assert!(!service.player.soloist.running());
+            });
+        }
+    }
+
+    #[test]
+    fn the_end_leaves_no_read_no_start_and_no_quiet_game() {
+        for unload in [true, false] {
+            let dir = crate::testing::Scratch::new();
+            let (service, fake, pipewire) = balancing(&dir);
+            fake.gate.forget_permits(99);
+            crate::testing::block_local(async {
+                service.mixer.clone().unwrap().set_volume(40).await.unwrap();
+                let this = service.clone();
+                let read = tokio::task::spawn_local(async move { this.devices().await });
+                fake.asked.notified().await;
+                match unload {
+                    true => service.abandon().await,
+                    false => service.close().await,
+                }
+                assert_eq!(pipewire.gain(10), 1.0);
+                // Spotify never answers, and nobody waits for it
+                let read = tokio::time::timeout(secs(5.0), read).await;
+                assert!(read.expect("it still waits").unwrap().is_err());
+                service.start_auto_select();
+                assert!(!service.state().player.selecting);
+            });
+        }
     }
 
     /// Start and Stop of both players, with programs of the test's own in place of Soloist and Flatpak.
