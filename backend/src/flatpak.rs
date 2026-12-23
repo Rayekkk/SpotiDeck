@@ -607,14 +607,11 @@ impl FlatpakPlayer {
         if !linked && self.audio_running.get() && props.playing() && device.id != LOCAL {
             // Bind the desktop's Connect ID only when its real output and its current Connect track agree; never by a
             // display name, nor by Soloist's audio.
-            let uri = remote.track.as_ref().map(|track| track.uri.clone());
+            let item = convert_state(&props, "", 0, 0.0).item;
+            let same_track =
+                (item.as_ref().zip(remote.track.as_ref())).is_some_and(|(a, b)| a.same_music(b));
             let apart = props.position_ms() - remote.progress.as_f64().unwrap_or(0.0);
-            if remote.playing
-                && uri.is_some()
-                && uri == props.uri()
-                && apart.abs() < 5000.0
-                && device.kind == "Computer"
-            {
+            if remote.playing && same_track && apart.abs() < 5000.0 && device.kind == "Computer" {
                 let id = &device.id;
                 let name = match device.name.as_str() {
                     "" => "Spotify (Flatpak)",
@@ -1179,6 +1176,27 @@ pub mod tests {
         store.save_kept();
         let saved = Store::new(&dir.path().join("settings")).unwrap();
         assert_eq!(saved.get("flatpak_device_id"), json!("desk"));
+    }
+
+    /// Spotify may name another release of the recording that the app plays, with an address of its own.
+    #[test]
+    fn the_desktop_app_is_linked_also_by_another_address_of_its_track() {
+        for (title, linked) in [("Song", true), ("Other", false)] {
+            let dir = crate::testing::Scratch::new();
+            let player = new_player(&dir);
+            player.audio_running.set(true);
+            *player.props.borrow_mut() = mpris(json!({"PlaybackStatus": "Playing",
+                "Position": 30_000_000,
+                "Metadata": {"xesam:url": "spotify:track:ABCDEF0123456789abcdef",
+                             "xesam:title": "Song", "xesam:artist": ["One", "Two"]}}));
+            let state = json!({"is_playing": true, "progress_ms": 30_000,
+                "item": {"type": "track", "uri": "spotify:track:0123456789abcdefABCDEF",
+                         "name": title, "artists": [{"name": "One"}, {"name": "Two"}]},
+                "device": {"id": "desk", "name": "Desk", "type": "Computer", "is_active": true}});
+            let remote = Maybe::<PlayerState>::read(state).0.unwrap().playback();
+            crate::testing::block_local(async { player.observe_remote(Some(&remote)) });
+            assert_eq!(player.owned_device_id().is_some(), linked, "{title}");
+        }
     }
 
     fn new_player(dir: &crate::testing::Scratch) -> Rc<FlatpakPlayer> {

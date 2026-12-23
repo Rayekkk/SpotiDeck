@@ -183,7 +183,18 @@ pub enum Details {
     },
 }
 
+/// The title of an item that has none.
+const UNTITLED: &str = "Unavailable item";
+
 impl Item {
+    /// Whether both are the same music. Spotify may give one recording two addresses (another release of it), with
+    /// other albums and lengths: then the kind, the title and the artists tell.
+    pub fn same_music(&self, other: &Self) -> bool {
+        let same_address = !self.uri.is_empty() && self.uri == other.uri;
+        let names = |item: &Self| (item.kind, item.title.clone(), item.subtitle.clone());
+        same_address || self.title != UNTITLED && names(self) == names(other)
+    }
+
     /// What the Flatpak app says it plays, made from the Web API's form so that both look the same.
     pub fn playing(
         uri: &str,
@@ -267,7 +278,7 @@ impl Object {
             id: or(self.id.text(), ""),
             uri: or(self.uri.text(), ""),
             kind,
-            title: or(self.name.text(), "Unavailable item"),
+            title: or(self.name.text(), UNTITLED),
             subtitle,
             image: match kind {
                 Kind::Track => self.album.as_ref().and_then(|album| image(&album.images)),

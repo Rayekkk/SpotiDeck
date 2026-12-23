@@ -1051,10 +1051,10 @@ impl Service {
             return None;
         };
         // The owned active local player is the authority: its Connect ID is associated only when the API's track and
-        // device both match, never by name alone.
+        // device both match, never by the device's name alone. The track may have another address there.
         let remote = remote.or(known.as_ref());
-        let uri = local.item.as_ref().map_or("", |item| &item.uri);
-        let same_track = !uri.is_empty() && remote.and_then(Playback::uri) == Some(uri);
+        let track = remote.and_then(|remote| remote.track.as_ref());
+        let same_track = (local.item.as_ref().zip(track)).is_some_and(|(a, b)| a.same_music(b));
         let device = remote.and_then(|remote| remote.device.as_ref());
         let device = device.filter(|device| {
             same_track
@@ -3077,6 +3077,60 @@ mod tests {
                 let next = service.command(&Control::Next).await;
                 assert_eq!(code(&next.unwrap_err()), "local_uncertain");
                 assert_eq!(fake.sent.borrow().len(), answers.len());
+            });
+        }
+    }
+
+    /// Spotify may name another release of the recording that plays here, with an address of its own.
+    #[test]
+    fn a_track_with_two_addresses_still_tells_which_device_this_handheld_is() {
+        let play = control("play", json!({"uri": TRACK, "contextUri": ALBUM})).unwrap();
+        let titled = |title: &str| {
+            let artist = |name: &str| {
+                json!({"entity": {"entity_type": "artist",
+                                  "decorations": {"identity": {"name": name}}}})
+            };
+            json!({"type": "playback_state", "is_active": true, "status": "playing",
+                   "item": {"uri": TRACK, "entity_type": "track", "decorations": {
+                       "identity": {"name": title}, "creators": [artist("One"), artist("Two")]}}})
+        };
+        let song = |title: &str, artists: [&str; 2]| {
+            let artists = artists.map(|name| json!({ "name": name }));
+            json!({"type": "track", "uri": OTHER_TRACK, "name": title, "artists": artists})
+        };
+        let episode = json!({"type": "episode", "uri": "spotify:episode:ABCDEF0123456789abcdef",
+                             "name": "Song", "show": {"name": "One, Two"}});
+        for (what, title, item, played) in [
+            ("the same", "Song", song("Song", ["One", "Two"]), true),
+            (
+                "another title",
+                "Song",
+                song("Other", ["One", "Two"]),
+                false,
+            ),
+            (
+                "another artist",
+                "Song",
+                song("Song", ["One", "Three"]),
+                false,
+            ),
+            ("no title", "", song("", ["One", "Two"]), false),
+            ("an episode", "Song", episode, false),
+        ] {
+            let dir = crate::testing::Scratch::new();
+            let answer = with(on_handheld(), &[("/item", item)]);
+            let (service, fake) = service(&dir, &[(200, answer), accepted()]);
+            crate::testing::block_local(async {
+                let server = Server::start(true).await;
+                play_here(&service, &server).await;
+                local_event(&service, &titled(title));
+                let done = service.command(&play).await;
+                let refused = done.as_ref().map_err(code).err();
+                assert_eq!(refused, (!played).then_some("no_device"), "{what}");
+                let writes = fake.writes();
+                assert_eq!(writes.len(), usize::from(played), "{what}");
+                let here = "PUT /me/player/play?device_id=abc ";
+                assert!(writes.iter().all(|sent| sent.starts_with(here)), "{what}");
             });
         }
     }

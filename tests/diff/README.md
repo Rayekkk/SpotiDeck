@@ -117,6 +117,9 @@ the cases (`soloist`, `local`, `app`, `switch`):
   `Could not save this on your handheld. Check free space and retry.`; 2.1.0 had an unexpected error, and for a sign-in
   a page in the browser without a reason.
   An unsafe path and settings beyond their limit are still unexpected errors.
+- The local player's Connect device is also recognized when the Web API names what plays by another address (another
+  release of the recording) with the same kind, title and artists; 2.1.0 compared only the addresses and refused what
+  the player cannot do itself until the device was chosen by hand.
 - The Flatpak app's Connect device that cannot be saved is used anyway and written later; 2.1.0 failed every read of the
   playback until it was saved.
 - A small number reads `0.000032` in the account file and in what `pw-cli` gets, not `3.2e-05`: the same value.
