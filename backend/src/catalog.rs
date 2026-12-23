@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
+use crate::cache::Forget as _;
 use crate::calls::{Control, PinChange, Pinned, Play, PlaylistChange, Section, Source, Start};
 use crate::media::{
     Item, KINDS, Kind, List, Maybe, Object, cursor_value, item_id, offset_value, uri_value,
@@ -25,8 +26,8 @@ use crate::store::{DISK, not_saved};
 
 /// Playlist items: episodes are left out unless asked for.
 const ITEM_TYPES: (&str, &str) = ("additional_types", "track,episode");
-const REMOVAL_UNCONFIRMED: &str = "Spotify accepted the removal, but it could not be confirmed. Refresh the playlist before trying again.";
-const CHANGED: &str = "This playlist changed. Refresh it before editing.";
+const REMOVAL_UNCONFIRMED: &str = "Spotify accepted the removal, but it could not be confirmed. Leave the playlist and open it again to check.";
+const CHANGED: &str = "This playlist changed. Leave it and open it again before editing.";
 
 /// One page of a list of the Web API.
 #[derive(Deserialize)]
@@ -509,7 +510,7 @@ impl Service {
                     total = count.and_then(|t| t.as_i64()).filter(|t| *t >= 0);
                     if total.is_none() {
                         return Err(sp_retry(
-                            "Spotify could not confirm this playlist's size. Refresh it before editing.",
+                            "Spotify could not confirm this playlist's size. Please try again in a moment.",
                             "pending",
                             1,
                         ));
@@ -600,7 +601,7 @@ impl Service {
             }
         }
         Err(sp(
-            "Spotify accepted the removal, but it is not confirmed yet. Refresh the playlist before trying again.",
+            "Spotify accepted the removal, but it is not confirmed yet. Leave the playlist and open it again to check.",
             "unconfirmed",
         ))
     }
@@ -767,8 +768,9 @@ impl Service {
                 self.check_epoch(epoch)?;
                 let first = page.entries().find(|(index, _)| *index == 0);
                 if pages == 0 && first.and_then(|(_, entry)| entry.uri()) != Some(uri.as_str()) {
+                    self.answers.pages.clear(); // the list opened again must be the new one
                     return Err(sp(
-                        "Liked Songs changed. Refresh the list and choose the track again.",
+                        "Liked Songs changed. Leave the list, open it again and choose the song.",
                         "conflict",
                     ));
                 }
@@ -810,6 +812,17 @@ impl Service {
     }
 
     pub async fn playlist(
+        self: &Rc<Self>,
+        change: &PlaylistChange,
+    ) -> Result<ChangedPlaylist, Error> {
+        let result = self.change_playlist(change).await;
+        if result.as_ref().is_err_and(|e| code(e) == "conflict") {
+            self.invalidate_after(None); // the playlist opened again must be the new one
+        }
+        result
+    }
+
+    async fn change_playlist(
         self: &Rc<Self>,
         change: &PlaylistChange,
     ) -> Result<ChangedPlaylist, Error> {
@@ -973,7 +986,7 @@ impl Service {
             found.extend(here.map(|(place, _)| index + place));
             if found.len() > 1 {
                 return Err(sp(
-                    "This track occurs more than once. Remove the selected copy in Spotify; its API cannot safely remove just this occurrence.",
+                    "This song is in the playlist more than once. One copy cannot be removed here; use Spotify for that.",
                     "unsupported",
                 ));
             }
@@ -1262,6 +1275,39 @@ mod tests {
             assert_eq!(code(&e), "conflict");
         });
         assert!(fake.sent.borrow()[0].contains("offset=4"));
+    }
+
+    #[test]
+    fn a_list_that_changed_is_new_when_it_is_opened_again() {
+        let dir = crate::testing::Scratch::new();
+        let answers = [
+            list("me", "v1"),
+            me(),
+            songs("item", &[SONG, OTHER]),
+            list("me", "v2"),
+            list("me", "v2"),
+            songs("item", &[OTHER]),
+            songs("track", &[SONG]),
+            songs("track", &[OTHER]),
+            songs("track", &[OTHER]),
+        ];
+        let (service, _) = signed_in(&dir, &answers);
+        let value = json!({"id": LIST, "uri": SONG, "position": 0, "snapshotId": "v1"});
+        let change: Named<PlaylistChange> = read(json!(["remove", value])).unwrap();
+        crate::testing::block_local(async {
+            let open = async || service.tracks(Kind::Playlist, LIST, 0).await.unwrap();
+            assert_eq!(open().await.items.len(), 2);
+            let e = service.playlist(&change.what).await.err().unwrap();
+            assert_eq!(code(&e), "conflict");
+            let page = open().await;
+            assert_eq!(page.snapshot_id.as_deref(), Some("v2"));
+            assert_eq!(page.items.len(), 1);
+
+            let open = async || service.library(Section::Liked, Start::At(0)).await.unwrap();
+            assert_eq!(open().await.items[0].item.uri, SONG);
+            service.play_body(&liked(0)).await.unwrap_err();
+            assert_eq!(open().await.items[0].item.uri, OTHER);
+        });
     }
 
     #[test]

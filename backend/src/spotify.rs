@@ -824,7 +824,7 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
                 ))
             }
             404 => Err(sp(
-                "Spotify could not find this item or an active playback device. Check Devices.",
+                "Spotify could not find this item or an active playback device. Check Playback device.",
                 "not_found",
             )),
             401 => Err(sp("Please reconnect your Spotify account.", "auth")),

@@ -149,7 +149,7 @@ describe('Other audio without an account', () => {
 
 describe('The player on this handheld, on the main page', () => {
   const stopped = 'The local player stopped. Check your key and update the player in Settings.';
-  const late = 'The local player is still connecting. Start it again in Settings to retry.';
+  const late = 'The local player is still connecting. Check your internet connection, or stop the player in Settings and start it again.';
   const notes = [stopped, late, 'Reconnecting the local player…', /Select “SpotiDeck” in the Spotify app once to pair/, /choose this computer in Spotify/];
 
   it.each<[string, Partial<Snapshot['player']>, string | RegExp | null]>([

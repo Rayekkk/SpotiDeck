@@ -43,8 +43,7 @@ const UNLOAD_SECONDS: f64 = 3.5;
 /// The most of it that waits for a refresh of the sign-in.
 const REFRESH_SECONDS: f64 = 2.0;
 const BALANCE_HERE_ONLY: &str = "Balance works when Spotify plays on this handheld.";
-const STILL_CONNECTING: &str =
-    "The local player is still connecting. Start it again in Settings to retry.";
+const STILL_CONNECTING: &str = "The local player is still connecting. Check your internet connection, or stop the player in Settings and start it again.";
 const NO_DEVICE: &str = "Choose an available playback device first.";
 /// The key in a cache that keeps one answer.
 pub(crate) const ONLY: &str = "";
@@ -333,7 +332,7 @@ impl Service {
         let result = dk::caught_async(self.auto_select_steps(generation)).await;
         if result.is_err() {
             *self.auto_select_error.borrow_mut() = Some(
-                "The local playback device could not be selected. Start it again in Settings."
+                "The local playback device could not be selected. Stop the player in Settings and start it again."
                     .into(),
             );
         }
@@ -1769,7 +1768,7 @@ impl Service {
         let id = id.filter(|id| *id != self.local_device());
         id.map(str::to_owned).ok_or_else(|| {
             sp(
-                "Spotify has not identified the local playback device yet. Refresh playback and retry.",
+                "Spotify has not identified the local playback device yet. Please try again in a moment.",
                 "no_device",
             )
         })
@@ -3845,7 +3844,7 @@ mod tests {
         with_desktop(&[(PANIC, Value::Null)], false, async |service, fake| {
             fake.gate.add_permits(1);
             let error = start_ends(service).await;
-            assert!(error.unwrap().contains("Start it again in Settings"));
+            assert!(error.unwrap().contains("Stop the player in Settings"));
         });
     }
 

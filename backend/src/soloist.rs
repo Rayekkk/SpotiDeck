@@ -551,7 +551,7 @@ impl SoloistClient {
             }
             Message::Error => {
                 self.answer(Err(sp(
-                    "The local player rejected this command. Refresh playback and retry.",
+                    "The local player rejected this command. Please try again in a moment.",
                     "player",
                 )));
                 return;
