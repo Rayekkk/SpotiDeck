@@ -175,7 +175,7 @@ Access menu or start a game.
 
 **More → Sleep timer** pauses the music after 1 to 240 minutes, also while the Quick Access
 menu is closed. It ends when you sign out or SpotiDeck stops, and does not survive a restart. A
-timer that runs out while the handheld sleeps pauses nothing after it wakes.
+timer that ran out more than a minute before the handheld wakes from sleep pauses nothing.
 
 ### About
 

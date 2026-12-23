@@ -63,7 +63,7 @@
 - A playback command Spotify cannot do right now says so, instead of blaming Premium, your app or the playlist.
 
 **Sleep timer**
-- A timer that runs out while the handheld sleeps no longer pauses music after wake, for example on your phone.
+- A timer that ran out more than a minute before the handheld wakes no longer pauses music, for example on your phone.
 - **Update permissions** no longer ends a running timer.
 
 **Balance**
