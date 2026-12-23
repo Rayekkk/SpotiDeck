@@ -119,6 +119,8 @@ Known differences from 2.1.0, not in the cases:
 - The Flatpak app's Connect device that cannot be saved is used anyway and written later; 2.1.0 failed every read of the
   playback until it was saved.
 - A small number reads `0.000032` in the account file and in what `pw-cli` gets, not `3.2e-05`: the same value.
+- In Balance mode a player that is not running gives the other apps their volume back at the panel's next read; 2.1.0
+  waited for Spotify's answer first, which never came without a network or an account.
 - Playback accepted from a command is compared with the last snapshot by value; 2.1.0 compared the same object.
 - A new refresh token that cannot be saved is used anyway and written later (every 30 s until it is saved, and at the
   unload); one that arrives after a new sign-in was opened, after its caller gave up, or within 2 s of the unload (which

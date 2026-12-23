@@ -1271,10 +1271,15 @@ impl Service {
             self.quick_epoch.set(self.spotify.epoch());
             self.quick_startup_until.set(None);
         }
+        let running = self.player.status().running;
+        if !running {
+            // Nothing plays here, also when Spotify does not answer or the account is signed out.
+            self.schedule_balance(None, self.identity());
+        }
         if !self.spotify.connected() || self.closed.get() || self.selection_pending() {
             return self.state();
         }
-        if self.quick_startup_until.get().is_none() && self.player.status().running {
+        if self.quick_startup_until.get().is_none() && running {
             // Soloist may register with Connect shortly after its process starts: a brief negative-cache window
             // finds it without choosing a device.
             self.quick_startup_until.set(Some(mono() + 20.0));
@@ -1285,7 +1290,7 @@ impl Service {
         let identity = self.identity();
         let kept = self.answers.playback.get(ONLY);
         let known = kept.as_ref().and_then(|kept| kept.value.as_ref());
-        if kept.is_some() {
+        if kept.is_some() && running {
             self.schedule_balance(known, identity);
         }
         if let Some(local) = self.local_playback(None, false) {
@@ -2182,6 +2187,40 @@ mod tests {
         the_game_is_loud_again_after(Engine::Flatpak, start, |service| {
             closed(&service.player.flatpak);
         });
+    }
+
+    /// The player ended while Spotify does not answer, or after the account was signed out.
+    #[test]
+    fn the_game_is_loud_again_without_an_answer_from_spotify() {
+        for signed_in in [true, false] {
+            let dir = crate::testing::Scratch::new();
+            let (service, fake, pipewire) = balancing(&dir);
+            fake.gate.forget_permits(99);
+            crate::testing::block_local(async {
+                let server = Server::start(true).await;
+                play_here(&service, &server).await;
+                service.mixer.clone().unwrap().set_volume(40).await.unwrap();
+                let here = Some((service.spotify.epoch(), true));
+                service.balance_target.set(here);
+                let polls = async || {
+                    for _ in 0..5 {
+                        service.quick_snapshot();
+                        tokio::time::sleep(secs(0.02)).await;
+                    }
+                };
+                polls().await;
+                if !signed_in {
+                    let ended = [("refresh_token", Value::Null)];
+                    service.spotify.store.update(&ended).unwrap();
+                    polls().await;
+                }
+                assert_eq!(pipewire.gain(10), 0.4, "it still plays");
+                *service.player.soloist.local.borrow_mut() = None;
+                *service.player.soloist.process.borrow_mut() = None;
+                polls().await;
+                assert_eq!(pipewire.gain(10), 1.0, "signed in: {signed_in}");
+            });
+        }
     }
 
     /// Spotify can say that nothing plays while the music moves to the handheld.

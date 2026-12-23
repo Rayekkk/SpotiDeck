@@ -45,6 +45,8 @@
 
 **Balance**
 - A game gets its own volume back also after a volume change that failed or was cut short, instead of staying quiet.
+- A game gets its own volume back also when the player stops by itself while Spotify cannot be reached, or after your
+  sign-in ended.
 
 **Search**
 - Search shows its results on a full disk too; the search history is saved once there is space again.
