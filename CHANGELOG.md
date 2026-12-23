@@ -16,7 +16,8 @@
 - Choosing **Balance** while Spotify plays here sets the slider to the current volume; the music no longer jumps to 100%.
 - **Sign out** brings other apps back to full volume in **Separate** too. While no account is connected, **Other audio**
   stays on the main page as long as it is below 100%.
-- **Music volume** says when a device does not allow volume control from here, and shows — instead of a made-up 50%.
+- **Music volume** says when a device does not allow volume control from here, and shows `—` instead of a made-up 50%
+  when the volume is unknown.
 
 **Library**
 - **X** adds songs and episodes to the queue in **Your library** too.
@@ -25,8 +26,6 @@
 
 **Panel**
 - **Sign out** says what else it removes before you confirm, and has a **Cancel** button.
-- On a full disk, pinning, changing the balance mode, clearing the search history, saving the player key, signing in
-  or out and opening or changing playlists after a new account say to check free space, not an unexpected error.
 - An unexpected error says `Unexpected error. Details are in the Decky log.`, without an internal error name.
 
 **Search**
@@ -41,12 +40,9 @@
 
 **Sign-in**
 - A renewed sign-in is no longer lost on a full disk, when Decky restarts or the plugin updates during the renewal, or
-  when you open a new sign-in and cancel it. Before, SpotiDeck could ask you to connect again later.
-- SpotiDeck signs you out only when Spotify says your sign-in is no longer valid. After any other error the account
-  stays, the panel shows the error and SpotiDeck tries again.
-- An incomplete answer from Spotify when it renews your sign-in no longer signs you out, and one damaged value in the
-  saved account no longer stops the library until you connect again.
-- **Paste from phone** on a full disk says to check free space, and you can send again from the same page.
+  when you open a new sign-in and cancel it.
+- SpotiDeck signs you out only when Spotify says your sign-in is no longer valid, not after another error or an
+  incomplete answer.
 - The **Paste from phone** page stops working after five minutes also when the handheld slept meanwhile.
 
 **Library**
@@ -54,31 +50,34 @@
   name is no longer shown as `None`.
 - A list shows a change also when you go back to it before Spotify has answered, and that answer no longer takes you
   one page further back.
+- A playlist or **Liked Songs** that changed elsewhere is up to date as soon as you open it again after the error.
 
 **Player**
-- Installing or updating the player on a full disk says to check free space instead of your connection.
-- **Start** and **Stop** work on a full disk too, instead of showing an error after the player started or stopped.
-- On a full disk the panel shows what the Spotify app (Flatpak) plays also before the app is linked, not an error.
 - The message that the player is still connecting goes away once it has connected, and the one to check your key once
   you save a new key.
+- An error about the Spotify app (Flatpak) goes away when the app is closed.
 - Playing from a list works also when Spotify knows the current song under another release, instead of asking you to
-  refresh playback until you chose this handheld in **Devices**.
+  refresh playback until you chose this handheld in **Playback device**.
 - The first song after the Soloist player starts no longer jumps back to an earlier volume, louder than the one you set.
-- After Decky crashed while the player was on, the player starts again without restarting the device.
+- After Decky crashed while the player was on, you can start the player again without restarting the device.
 - A playback command Spotify cannot do right now says so, instead of blaming Premium, your app or the playlist.
+
+**Sleep timer**
+- A timer that runs out while the handheld sleeps no longer pauses music after wake, for example on your phone.
+- **Update permissions** no longer ends a running timer.
 
 **Balance**
 - A game gets its own volume back also after a volume change that failed or was cut short, instead of staying quiet.
-- A game gets its own volume back also when the player stops by itself while Spotify cannot be reached, and when it
-  stops or the music moves to another device after your sign-in ended.
-- An app whose own volume was never changed gets quieter too, in **Balance** and **Separate**, instead of staying loud.
-- A game that just started gets quieter also when the first try to change its volume fails, instead of staying loud.
+- A game gets its own volume back also when the player stops by itself while Spotify cannot be reached, or the music
+  moves to another device after your sign-in ended, once SpotiDeck is open in the Quick Access menu.
+- A game that just started, or an app whose own volume was never changed, gets quieter too, instead of staying loud.
+- An error about the desktop audio goes away once the audio works again, also with **Other audio** at 100%.
 
-**Search**
-- Search shows its results on a full disk too; the search history is saved once there is space again.
+**Panel**
+- Errors name the page or button to use next, instead of ones the panel does not have.
 
 **Plugin**
-- SpotiDeck starts on a full disk also when the player was on, or the balance lowered other apps, before the restart.
+- On a full disk SpotiDeck still starts, **Start**, **Stop** and search work, and errors say to check free space.
 
 ## [2.1.0] - 2026-12-08
 

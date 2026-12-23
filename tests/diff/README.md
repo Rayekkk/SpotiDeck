@@ -180,3 +180,10 @@ runs inside `side.py`), so the first answer after it differs too:
 - Spotify's Flatpak app is started in its own process group; 2.1.0 started it in its own session (no terminal either
   way).
 - A process found by the owner check is signalled by its pid after the check; 2.1.0 pinned it with a pidfd first.
+- A sleep timer that ran out more than a minute ago (the handheld slept) pauses nothing, and opening a sign-in does not
+  end a running one; 2.1.0 paused whatever played after wake, and ended the timer.
+- After a refused change of a playlist, or of a song chosen in Liked Songs, that had changed elsewhere, the next read asks
+  Spotify again; 2.1.0 showed the old list for up to two minutes.
+- Refusals that sent the user to a page or a button the panel does not have (`Refresh the playlist`, `Refresh playback`,
+  `Check Devices`, `Start it again` for a player that runs) say what the panel can do, and the one about a song that is
+  in a playlist twice is in plain words.

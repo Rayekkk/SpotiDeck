@@ -130,7 +130,7 @@ this mode on this handheld, the first time at 50%. **Other audio** stays as you 
 **Sign out** sets it back to 100%, and while no account is connected the main page shows its slider
 as long as it is below 100%.
 
-**Balance**: one **Game / Spotify balance** slider. In the centre both play at 100%; moving
+**Balance**: one **Game / Spotify balance** slider. In the center both play at 100%; moving
 left lowers only Spotify, moving right lowers only other audio. When you choose Balance while
 Spotify plays on the handheld, the slider starts at the current volume of the music; if both were
 lowered, other audio goes to 100%.
@@ -139,7 +139,7 @@ lowered, other audio goes to 100%.
 |---|---|---|
 | Fully left | 100% | 0% |
 | Halfway to the left | 100% | 50% |
-| **Centre** | **100%** | **100%** |
+| **Center** | **100%** | **100%** |
 | Halfway to the right | 50% | 100% |
 | Fully right | 0% | 100% |
 
@@ -174,11 +174,12 @@ Access menu or start a game.
 <a href="screenshots/sleep-timer.png"><img src="screenshots/sleep-timer.png" alt="Sleep timer with 15 to 90 minutes or your own time" width="360"></a>
 
 **More → Sleep timer** pauses the music after 1 to 240 minutes, also while the Quick Access
-menu is closed. It ends when you sign out or SpotiDeck stops, and does not survive a restart.
+menu is closed. It ends when you sign out or SpotiDeck stops, and does not survive a restart. A
+timer that runs out while the handheld sleeps pauses nothing after it wakes.
 
 ### About
 
-**More → Settings → About** shows the installed version, author and licence, Rayek's store and
+**More → Settings → About** shows the installed version, author and license, Rayek's store and
 the update check described in [Updates](#updates).
 
 **Use Rayek's store** sets Decky's store channel to Rayek's store (`https://decky.rayek.workers.dev`)
