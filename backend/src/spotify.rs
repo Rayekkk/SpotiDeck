@@ -1172,7 +1172,8 @@ pub(crate) mod tests {
             let before = spotify.epoch();
             spotify.begin_auth(id).await.unwrap();
             assert_ne!(spotify.epoch(), before); // reads of the account before it do not count
-            spotify.begin_auth(id).await.unwrap();
+            let shown = spotify.begin_auth(id).await.unwrap().expires_at - now_ms();
+            assert!((280_000..=300_000).contains(&shown), "{shown}");
             let left = spotify.pending.borrow().as_ref().unwrap().expires - mono();
             assert!((280.0..=300.0).contains(&left), "{left}");
 
@@ -1362,6 +1363,25 @@ pub(crate) mod tests {
             assert_eq!(*spotify.auth_error.borrow(), None);
             assert_ne!(spotify.epoch(), before); // reads of the previous account do not count
             assert!((3500.0..=3600.0).contains(&token_lasts(&spotify)));
+        });
+    }
+
+    #[test]
+    fn a_sign_in_that_ends_in_a_bug_shows_no_details() {
+        let dir = crate::testing::Scratch::new();
+        let (_, mut answer) = rotated();
+        answer["refresh_token"] = json!("x".repeat(65536)); // more than the account file may hold
+        let (spotify, _) = signed_in(dir.path(), 9, &[(200, answer)]);
+        crate::testing::block_local(async {
+            open_sign_in(&spotify);
+            let page = visit(&spotify, "code=c&state=the-state").await;
+            assert!(page.starts_with("HTTP/1.1 400"), "{page}");
+            assert!(
+                page.contains("Unable to complete Spotify sign-in."),
+                "{page}"
+            );
+            assert_eq!(*spotify.auth_error.borrow(), None);
+            assert_eq!(on_disk(dir.path()), json!("old"));
         });
     }
 
@@ -1567,6 +1587,20 @@ pub(crate) mod tests {
             body,
         };
         read_answer(method, &format!("{API}{path}"), Ok(response))
+    }
+
+    #[test]
+    fn an_empty_answer_is_no_state() {
+        let state =
+            |data| super::read::<crate::media::PlayerState>(data).map(|state| state.is_some());
+        for (data, some) in [
+            (Value::Null, false),
+            (json!({}), false),
+            (json!({"new": 1}), true),
+        ] {
+            assert_eq!(state(data.clone()).unwrap(), some, "{data}");
+        }
+        assert!(state(json!([])).is_err());
     }
 
     #[test]
