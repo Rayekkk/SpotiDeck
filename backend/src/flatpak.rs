@@ -1048,7 +1048,7 @@ pub mod tests {
     use crate::sp::tests::{any_json, cut, few, generated, odd};
     use proptest::prelude::*;
 
-    fn mpris(props: Value) -> Mpris {
+    pub fn mpris(props: Value) -> Mpris {
         Maybe::read(props).0.unwrap_or_default()
     }
 
@@ -1137,6 +1137,7 @@ pub mod tests {
         instance("1", "org.mozilla.firefox", "10", "bwrap");
         instance("2", APP, "20", "bash"); // its pid belongs to another program now
         std::fs::create_dir_all(run.join(".flatpak/3")).unwrap(); // just starting
+        instance("31", APP, "self", "bwrap"); // no PID
         assert_eq!(running_instance(&run, &proc), None);
         instance("4", APP, "40", "bwrap");
         assert_eq!(running_instance(&run, &proc).as_deref(), Some("4"));
@@ -1180,8 +1181,245 @@ pub mod tests {
         assert_eq!(saved.get("flatpak_device_id"), json!("desk"));
     }
 
+    fn new_player(dir: &crate::testing::Scratch) -> Rc<FlatpakPlayer> {
+        FlatpakPlayer::new(Store::new(&dir.path().join("settings")).unwrap())
+    }
+
+    #[test]
+    fn everything_the_app_tells_is_shown() {
+        let props = |status: &str, repeat: &str| {
+            mpris(
+                json!({"PlaybackStatus": status, "Volume": 0.5, "Position": 5_000_000, "Shuffle": true,
+                "LoopStatus": repeat, "CanPlay": true, "CanSeek": true,
+                "Metadata": {"xesam:url": "spotify:track:0123456789abcdefABCDEF", "xesam:title": "T",
+                             "mpris:length": 90_000_000}}),
+            )
+        };
+        for (repeat, shown) in [("Track", "track"), ("Playlist", "context"), ("None", "off")] {
+            let before = now_ms();
+            let state = convert_state(&props("Paused", repeat), "Desk", 3, mono() - 2.0);
+            assert!((before..=now_ms()).contains(&state.received_at));
+            let shown = json!({"playing": false, "progress": 5000, "shuffle": true, "repeat": shown,
+                "source": "flatpak", "revision": 3});
+            let state = json!(state.playback(LOCAL));
+            for (key, value) in shown.as_object().unwrap() {
+                assert_eq!(&state[key], value, "{repeat} {key}");
+            }
+            assert_eq!(state["device"]["name"], "Desk");
+            assert_eq!(state["track"]["title"], "T");
+            assert_eq!(state["track"]["duration"].as_f64(), Some(90_000.0));
+        }
+        // read two seconds ago, and it plays on
+        let state = convert_state(&props("Playing", "None"), "Desk", 3, mono() - 2.0);
+        let state = state.playback(LOCAL);
+        assert!(state.playing);
+        let progress = state.progress.as_i64().unwrap();
+        assert!((7000..12_000).contains(&progress), "{progress}");
+    }
+
+    #[test]
+    fn only_whole_bus_wrappers_are_taken_off() {
+        for value in [
+            json!({"data": 1}),
+            json!({"type": "s", "other": 1}),
+            json!({"type": "s", "data": 1, "other": 2}),
+        ] {
+            assert_eq!(unpack(value.clone()), value);
+        }
+    }
+
+    #[test]
+    fn a_connect_device_id_has_only_safe_characters() {
+        for (id, valid) in [
+            ("aZ09_-", true),
+            (&*"a".repeat(128), true),
+            (&*"a".repeat(129), false),
+            ("", false),
+            ("a b", false),
+            ("a/b", false),
+        ] {
+            assert_eq!(valid_connect_id(id), valid, "{id:?}");
+        }
+    }
+
+    #[test]
+    fn the_status_tells_what_is_known_of_the_app() {
+        let dir = crate::testing::Scratch::new();
+        let mut player = new_player(&dir);
+        Rc::get_mut(&mut player).unwrap().supported = true;
+        plays(&player);
+        player.installed.set(true);
+        *player.connect_id.borrow_mut() = Some("desk".into());
+        *player.error.borrow_mut() = Some("odd".into());
+        assert_eq!(
+            json!(player.status()),
+            json!({"engine": "flatpak", "supported": true, "installed": true, "hasKey": true, "paired": true,
+                "linked": true, "running": true, "wsConnected": true, "ready": true, "active": true,
+                "recovering": false, "error": "odd"})
+        );
+    }
+
+    #[test]
+    fn the_app_plays_here_only_while_it_answers_and_sounds() {
+        let dir = crate::testing::Scratch::new();
+        let player = new_player(&dir);
+        let (now, old) = (0.0, 6.0); // seconds ago
+        for (what, owner, control, read, audio, other, expected) in [
+            ("plays", true, true, now, true, None, (true, true)),
+            ("no owner", false, true, now, true, None, (false, false)),
+            ("no control", true, false, now, true, None, (false, false)),
+            ("an old answer", true, true, old, true, None, (false, false)),
+            ("silent", true, true, now, false, None, (true, false)),
+            (
+                "another device plays",
+                true,
+                true,
+                now,
+                true,
+                Some(now),
+                (true, false),
+            ),
+            (
+                "another device played",
+                true,
+                true,
+                now,
+                true,
+                Some(old),
+                (true, true),
+            ),
+        ] {
+            plays(&player);
+            *player.owner.borrow_mut() = owner.then(|| ":1.2".into());
+            *player.props.borrow_mut() = mpris(json!({"CanControl": control}));
+            player.received.set(mono() - read);
+            player.audio_running.set(audio);
+            player.remote_other.set(other.is_some());
+            player.remote_observed.set(mono() - other.unwrap_or(now));
+            assert_eq!(
+                (player.controllable(), player.local_active()),
+                expected,
+                "{what}"
+            );
+        }
+    }
+
+    /// What the account plays on the device `id`: the track of `plays`, 30 seconds in.
+    fn remote(id: &str) -> Playback {
+        let state = json!({"is_playing": true, "progress_ms": 30_000,
+            "item": {"type": "track", "uri": "spotify:track:0123456789abcdefABCDEF"},
+            "device": {"id": id, "name": "Desk", "type": "Computer", "is_active": true}});
+        Maybe::<PlayerState>::read(state).0.unwrap().playback()
+    }
+
+    #[test]
+    fn a_silent_paused_or_distant_app_is_not_linked() {
+        let dir = crate::testing::Scratch::new();
+        let player = new_player(&dir);
+        for (what, audio, status, position, id, linked) in [
+            ("silent", false, "Playing", 30_000, "desk", false),
+            ("paused", true, "Paused", 30_000, "desk", false),
+            ("five seconds away", true, "Playing", 35_000, "desk", false),
+            ("this player itself", true, "Playing", 30_000, LOCAL, false),
+            ("the same", true, "Playing", 34_999, "desk", true),
+        ] {
+            player.audio_running.set(audio);
+            *player.props.borrow_mut() = mpris(
+                json!({"PlaybackStatus": status, "Position": position * 1000,
+                "Metadata": {"xesam:url": "spotify:track:0123456789abcdefABCDEF"}}),
+            );
+            crate::testing::block_local(async { player.observe_remote(Some(&remote(id))) });
+            assert_eq!(player.owned_device_id().is_some(), linked, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_account_tells_whether_the_linked_app_plays() {
+        let dir = crate::testing::Scratch::new();
+        let player = new_player(&dir);
+        for (what, linked, audio, id, active) in [
+            ("the app, not heard yet", Some("desk"), false, "desk", true),
+            ("the app", Some("desk"), true, "desk", true),
+            ("a phone", Some("desk"), true, "phone", false),
+            ("a phone, no app linked", None, true, "phone", true),
+            (
+                "a phone, no app linked or heard",
+                None,
+                false,
+                "phone",
+                false,
+            ),
+        ] {
+            plays(&player);
+            player.audio_running.set(audio);
+            // paused, so that nothing is linked now
+            *player.props.borrow_mut() = mpris(json!({"CanControl": true}));
+            *player.connect_id.borrow_mut() = linked.map(str::to_owned);
+            player.observe_remote(Some(&remote(id)));
+            assert_eq!(player.local_active(), active, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_forgotten_session_leaves_no_link() {
+        let dir = crate::testing::Scratch::new();
+        let settings = dir.path().join("settings");
+        let link = [
+            ("flatpak_device_id", json!("desk")),
+            ("flatpak_device_name", json!("Desk")),
+        ];
+        Store::new(&settings).unwrap().update(&link).unwrap();
+        let player = new_player(&dir);
+        assert_eq!(player.owned_device_id().as_deref(), Some("desk"));
+        plays(&player);
+        crate::testing::block_local(player.forget_session()).unwrap();
+        assert_eq!(player.owned_device_id(), None);
+        assert!(!player.local_active());
+        let saved = Store::new(&settings).unwrap();
+        for (key, _) in link {
+            assert_eq!(saved.get(key), Value::Null, "{key}");
+        }
+    }
+
+    #[test]
+    fn a_silent_app_is_selected_through_the_account() {
+        let dir = crate::testing::Scratch::new();
+        let answers = [(204, Value::Null), (404, json!({})), (500, json!({}))];
+        let (api, fake) = crate::spotify::tests::online(dir.path(), &answers);
+        let player = FlatpakPlayer::new(api.store.clone());
+        *player.api.borrow_mut() = Some(api);
+        let put = r#"PUT /me/player {"device_ids":["desk"],"play":false}"#;
+        for (what, linked, audio, allowed, code, sent) in [
+            ("cancelled at once", true, true, 0, "local_cancelled", false),
+            ("cancelled later", true, false, 1, "local_cancelled", false),
+            ("plays already", true, true, 1, "", false),
+            ("not linked", false, false, 9, "player", false),
+            ("selected", true, false, 9, "", true),
+            (
+                "not registered yet",
+                true,
+                false,
+                9,
+                "local_unavailable",
+                true,
+            ),
+            ("another error", true, false, 9, "spotify_error", true),
+        ] {
+            plays(&player);
+            player.audio_running.set(audio);
+            *player.connect_id.borrow_mut() = linked.then(|| "desk".into());
+            let left = Cell::new(allowed);
+            let allowed = || left.replace(left.get() - 1) > 0;
+            let done = crate::testing::block_local(player.activate_local(&allowed));
+            let done = done.as_ref().map_err(crate::sp::code);
+            assert_eq!(done.err().unwrap_or(""), code, "{what}");
+            let sent = if sent { vec![put] } else { vec![] };
+            assert_eq!(fake.sent.take(), sent, "{what}");
+        }
+    }
+
     /// A value as busctl writes it.
-    fn wrapped(value: &Value) -> Value {
+    pub fn wrapped(value: &Value) -> Value {
         let data = match value {
             Value::Array(list) => list.iter().map(wrapped).collect(),
             Value::Object(map) => {
@@ -1302,5 +1540,577 @@ pub mod tests {
             std::fs::write(proc.join("4000001/comm"), "bwrap\n").unwrap();
             prop_assert_eq!(running_instance(&run, &proc), Some("4".into()));
         }
+    }
+}
+
+/// The player with programs of the test's own in place of busctl, flatpak, pw-dump and systemctl.
+#[cfg(all(test, target_os = "linux"))]
+mod program_tests {
+    use super::tests::{mpris, plays, wrapped};
+    use super::*;
+    use crate::player::tests::{soon, until};
+    use crate::sp::code;
+    use crate::testing::{Scratch, block_local};
+
+    const WORLD: &str = "SPOTIDECK_TEST_WORLD";
+    const PROGRAM: &str = "#!/bin/sh
+cd \"${0%/*}/..\" || exit 1
+name=${0##*/}
+printf '%s\\n' \"$name $*\" >> calls
+. \"./$name\"
+";
+    const PROPERTIES: &str = ":1.2 /org/mpris/MediaPlayer2 org.freedesktop.DBus.Properties";
+    const NAME: &str = "org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus \
+                        GetNameOwner s org.mpris.MediaPlayer2.spotify";
+
+    /// Each program runs the script of its name in this folder; busctl prints the file with the called method's name and
+    /// fails without one. This process stands in for the app (`opens_app`) and for Steam (`is_called`).
+    struct World {
+        dir: PathBuf,
+        /// Where Flatpak keeps its instances, and the lock that keeps other tests out of it.
+        session: RefCell<Option<(PathBuf, std::fs::File)>>,
+        player: Rc<FlatpakPlayer>,
+    }
+
+    /// Runs `test`, whose full name is `name`, in a process of its own: PATH and HOME belong to the whole process.
+    fn alone(name: &str, test: impl AsyncFnOnce(&World)) {
+        let Some(dir) = std::env::var_os(WORLD).map(PathBuf::from) else {
+            let dir = Scratch::new();
+            let path = format!("{}:/usr/bin:/bin", dir.path().join("bin").display());
+            let mut again = std::process::Command::new(std::env::current_exe().unwrap());
+            again.arg("--include-ignored").env(WORLD, dir.path());
+            again.env("PATH", path).env("HOME", "/nowhere");
+            again.env("XDG_RUNTIME_DIR", dir.path()); // used where the user has no session
+            again.env("DISPLAY", ":9").env("WAYLAND_DISPLAY", "");
+            again.env("XAUTHORITY", "/steams");
+            crate::testing::run_alone(again, &format!("flatpak::program_tests::{name}"));
+            return;
+        };
+        std::fs::create_dir(dir.join("bin")).unwrap();
+        for program in ["busctl", "flatpak", "pw-dump", "systemctl"] {
+            let path = dir.join("bin").join(program);
+            std::fs::write(&path, PROGRAM).unwrap();
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+            std::fs::set_permissions(&path, mode).unwrap();
+        }
+        let stream = json!({"id": 1, "type": "PipeWire:Interface:Node", "info": {"state": "running", "props":
+            {"media.class": "Stream/Output/Audio", "application.process.binary": "spotify"}}});
+        let player = FlatpakPlayer::new(Store::new(&dir.join("settings")).unwrap());
+        let world = World {
+            dir,
+            session: RefCell::new(None),
+            player,
+        };
+        for (name, text) in [
+            ("calls", ""),
+            ("busctl", "cat \"$8\""),
+            ("flatpak", "[ \"$1\" != run ] || env > ran"),
+            ("pw-dump", "[ -z \"$1\" ] || exec sh ./monitor; cat graph"),
+            ("monitor", "cat graph; exec sleep 60"),
+            ("graph", &json!([stream]).to_string()),
+            ("systemctl", "cat display"),
+            ("display", "DISPLAY=:1"),
+        ] {
+            world.write(name, text);
+        }
+        world.answers("GetNameOwner", json!(":1.2"));
+        world.answers("GetConnectionUnixProcessID", json!(std::process::id()));
+        world.tells("Playing");
+        block_local(async { soon(test(&world)).await });
+    }
+
+    impl World {
+        /// Whole at once: a program may be reading the file.
+        fn write(&self, name: &str, text: &str) {
+            std::fs::write(self.dir.join("new"), text).unwrap();
+            std::fs::rename(self.dir.join("new"), self.dir.join(name)).unwrap();
+        }
+
+        fn remove(&self, name: &str) {
+            std::fs::remove_file(self.dir.join(name)).unwrap();
+        }
+
+        fn answers(&self, method: &str, value: Value) {
+            let answer = json!({"type": "v", "data": [wrapped(&value)]});
+            self.write(method, &answer.to_string());
+        }
+
+        /// The app's properties from now on.
+        fn tells(&self, status: &str) {
+            self.answers(
+                "GetAll",
+                json!({"PlaybackStatus": status, "CanControl": true}),
+            );
+        }
+
+        /// What ran since the last look; for busctl only what it called.
+        fn calls(&self) -> Vec<String> {
+            let calls = std::fs::read_to_string(self.dir.join("calls")).unwrap();
+            self.write("calls", "");
+            let bus = "busctl --user --timeout=3 --json=short call ";
+            let calls = calls.lines();
+            calls
+                .map(|c| c.strip_prefix(bus).unwrap_or(c).trim_end().to_owned())
+                .collect()
+        }
+
+        /// Keeps the other tests' apps and Steam out, also those of another run of the tests on this computer.
+        fn owns_session(&self) {
+            let lock = std::fs::File::open(std::env::temp_dir()).unwrap();
+            lock.lock().unwrap();
+            let env = dk::process::session_env(&[]);
+            let runtime = PathBuf::from(&env[std::ffi::OsStr::new("XDG_RUNTIME_DIR")]);
+            *self.session.borrow_mut() = Some((runtime.join(".flatpak"), lock));
+        }
+
+        fn is_called(&self, name: &str) {
+            std::fs::write("/proc/self/comm", name).unwrap();
+        }
+
+        /// The app runs, as the first of all instances.
+        fn opens_app(&self) {
+            self.is_called("bwrap");
+            let folder = self.session.borrow().as_ref().unwrap().0.join("0");
+            std::fs::create_dir_all(&folder).unwrap();
+            let info = format!("[Application]\nname={APP}\n");
+            std::fs::write(folder.join("info"), info).unwrap();
+            std::fs::write(folder.join("pid"), std::process::id().to_string()).unwrap();
+        }
+
+        fn closes_app(&self) {
+            if let Some((folder, _)) = self.session.borrow().as_ref() {
+                let _ = std::fs::remove_dir_all(folder.join("0"));
+                let _ = std::fs::remove_dir(folder); // only an empty one
+            }
+        }
+
+        /// The player saw the app `seconds` ago and trusts its bus name.
+        fn known(&self, seconds: f64) -> &Rc<FlatpakPlayer> {
+            plays(&self.player);
+            *self.player.instance.borrow_mut() = Some("0".into());
+            self.player.owner_checked.set(mono() - seconds);
+            &self.player
+        }
+    }
+
+    impl Drop for World {
+        fn drop(&mut self) {
+            self.player.abandon();
+            self.closes_app();
+        }
+    }
+
+    fn message<T>(done: Result<T, Error>) -> String {
+        done.err().map_or(String::new(), |e| e.message().to_owned())
+    }
+
+    const FOREIGN: &str = "The Spotify media interface does not belong to the Flatpak app.";
+    const UNKNOWN: &str = "Cannot identify Spotify desktop.";
+    const UNAVAILABLE: &str =
+        "Spotify desktop is unavailable. Open the app and check that you are signed in.";
+
+    #[test]
+    fn a_program_that_fails_hangs_or_floods_is_refused() {
+        let name = "a_program_that_fails_hangs_or_floods_is_refused";
+        alone(name, async |world| {
+            const MOST: usize = 2 * 1024 * 1024;
+            let flood = "Spotify returned an oversized desktop response.";
+            let late = "Spotify desktop did not respond in time.";
+            for (script, limit, check, expected) in [
+                ("exit 0", 30.0, true, Ok((0, 0))),
+                ("exit 3", 30.0, false, Ok((3, 0))),
+                ("exit 3", 30.0, true, Err(UNAVAILABLE)),
+                ("exec sleep 30", 0.2, false, Err(late)),
+                ("head -c 2097152 /dev/zero", 30.0, true, Ok((0, MOST))),
+                ("head -c 2097153 /dev/zero", 30.0, true, Err(flood)),
+                ("head -c 65536 /dev/zero >&2", 30.0, true, Ok((0, 0))),
+                ("head -c 65537 /dev/zero >&2", 30.0, true, Err(flood)),
+            ] {
+                let done = world.player.run(&["sh", "-c", script], limit, check).await;
+                let done = done.map(|(code, output)| (code, output.len()));
+                let done = done.map_err(|e| e.message().to_owned());
+                assert_eq!(done, expected.map_err(str::to_owned), "{script}");
+            }
+            let missing = world.player.run(&["no-such-program"], 30.0, true).await;
+            assert!(!missing.unwrap_err().is_refusal());
+            let home = ["sh", "-c", "echo \"$HOME\""];
+            let (_, home) = world.player.run(&home, 30.0, true).await.unwrap();
+            assert_ne!(home, b"/nowhere\n"); // the user's own, not the one of this process
+        });
+    }
+
+    #[test]
+    fn only_a_unique_bus_name_is_an_owner() {
+        alone("only_a_unique_bus_name_is_an_owner", async |world| {
+            assert_eq!(world.player.bus_owner().await.unwrap(), ":1.2");
+            assert_eq!(world.calls(), [NAME]);
+            for odd in [
+                "", "1.2", ":12", ":.2", ":1.", ":1.x", ":x.2", ":1.2.3", ":1.2 ",
+            ] {
+                world.answers("GetNameOwner", json!(odd));
+                assert_eq!(message(world.player.bus_owner().await), UNKNOWN, "{odd:?}");
+            }
+            for (answer, expected) in [
+                (r#"{"type": "s", "data": []}"#, UNKNOWN),
+                (r#"{"type": "s", "data": ":1.2"}"#, UNKNOWN),
+                ("no", "Spotify returned an invalid desktop response."),
+            ] {
+                world.write("GetNameOwner", answer);
+                assert_eq!(message(world.player.bus_owner().await), expected);
+            }
+            world.remove("GetNameOwner");
+            assert_eq!(message(world.player.bus_owner().await), UNAVAILABLE);
+        });
+    }
+
+    #[test]
+    fn a_program_outside_the_app_is_not_trusted() {
+        alone("a_program_outside_the_app_is_not_trusted", async |world| {
+            for (pid, expected) in [
+                (json!(std::process::id()), FOREIGN),
+                (json!(1), UNKNOWN),
+                (json!(0), UNKNOWN),
+                (json!("2"), UNKNOWN),
+            ] {
+                world.answers("GetConnectionUnixProcessID", pid.clone());
+                let done = world.player.verify_owner(":1.2").await;
+                assert_eq!(message(done), expected, "{pid}");
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "needs root"]
+    fn owners_as_root_only_the_users_own_flatpak_app_is_trusted() {
+        let name = "owners_as_root_only_the_users_own_flatpak_app_is_trusted";
+        alone(name, async |world| {
+            let user = std::env::var("UNPRIVILEGED_UID").unwrap();
+            // a root folder of its own, as an app has it
+            let script = "cd \"$1\" && mkdir usr && ln -s usr/bin usr/lib usr/lib64 . && mount --bind /usr usr && \
+                          exec /usr/sbin/chroot --userspec=\"$2:$2\" . /usr/bin/sleep 60";
+            let spotify = format!("[Application]\nname={APP}\n");
+            for (what, info, user, expected) in [
+                ("spotify", &*spotify, "0", ""),
+                ("other", "[Application]\nname=org.other\n", "0", FOREIGN),
+                ("theirs", &*spotify, &*user, FOREIGN),
+            ] {
+                let root = world.dir.join(what);
+                std::fs::create_dir(&root).unwrap();
+                std::fs::write(root.join(".flatpak-info"), info).unwrap();
+                let mut app = tokio::process::Command::new("unshare");
+                app.args(["-m", "sh", "-c", script, "sh"]);
+                let app = app.arg(&root).arg(user).kill_on_drop(true).spawn().unwrap();
+                let pid = app.id().unwrap();
+                let comm = format!("/proc/{pid}/comm");
+                until("the app", || {
+                    std::fs::read_to_string(&comm).is_ok_and(|c| c == "sleep\n")
+                })
+                .await;
+                world.answers("GetConnectionUnixProcessID", json!(pid));
+                let done = world.player.verify_owner(":1.2").await;
+                assert_eq!(message(done), expected, "{what}");
+            }
+        });
+    }
+
+    #[test]
+    fn the_app_is_read_from_its_own_bus_name_only() {
+        alone(
+            "the_app_is_read_from_its_own_bus_name_only",
+            async |world| {
+                world.owns_session();
+                world.opens_app();
+                let get_all = format!("{PROPERTIES} GetAll s {INTERFACE}");
+                // (seconds since the name was checked, whether it is asked for again)
+                for (read, (seconds, asked)) in [(0.0, false), (6.0, true)].into_iter().enumerate()
+                {
+                    let player = world.known(seconds);
+                    *player.props.borrow_mut() = Mpris::default();
+                    player.received.set(0.0);
+                    player.audio_running.set(false);
+                    *player.error.borrow_mut() = Some("old".into());
+                    soon(player.refresh()).await.unwrap();
+                    let calls = world.calls();
+                    let bus: Vec<&String> = calls.iter().filter(|c| c.contains("/org/")).collect();
+                    let expected = [NAME, &get_all];
+                    assert_eq!(bus, expected[usize::from(!asked)..], "{seconds}");
+                    assert!(player.local_active());
+                    assert!(player.props.borrow().playing());
+                    assert_eq!(player.revision.get(), read as i64 + 1);
+                    assert_eq!(*player.error.borrow(), None);
+                }
+
+                world.answers("GetNameOwner", json!(":1.3"));
+                let another_name = message(world.known(6.0).refresh().await);
+                assert_eq!(another_name, FOREIGN);
+                world.answers("GetNameOwner", json!(":1.2"));
+                *world.known(0.0).instance.borrow_mut() = Some("7".into());
+                let another_instance = message(world.player.refresh().await);
+                assert_eq!(another_instance, FOREIGN);
+                world.answers("GetAll", json!(5));
+                let odd = message(world.known(0.0).refresh().await);
+                assert_eq!(odd, "Spotify returned invalid playback properties.");
+
+                let graph = world.player.graph.borrow().clone().unwrap();
+                assert!(graph.alive.get());
+                world.closes_app();
+                world.known(0.0).refresh().await.unwrap();
+                assert!(!world.player.status().running && !world.player.local_active());
+                assert!(!graph.alive.get());
+            },
+        );
+    }
+
+    #[test]
+    fn a_graph_monitor_that_ended_is_opened_again_after_a_while() {
+        let name = "a_graph_monitor_that_ended_is_opened_again_after_a_while";
+        alone(name, async |world| {
+            let player = &world.player;
+            let monitor = "pw-dump --monitor --no-colors";
+            for (what, open, seconds, expected) in [
+                ("the first", None, None, &[monitor, "pw-dump"][..]),
+                ("one that runs", Some(true), Some(31.0), &[]),
+                ("one that just ended", Some(false), Some(1.0), &["pw-dump"]),
+                (
+                    "one that ended",
+                    Some(false),
+                    Some(31.0),
+                    &[monitor, "pw-dump"],
+                ),
+                ("one that never opened", None, Some(1.0), &["pw-dump"]),
+            ] {
+                player.close_graph();
+                if let Some(runs) = open {
+                    let graph = GraphMonitor::open().unwrap();
+                    until("the graph", || graph.ready.get()).await;
+                    if !runs {
+                        graph.close();
+                    }
+                    *player.graph.borrow_mut() = Some(graph);
+                }
+                player.graph_opened.set(seconds.map(|s| mono() - s));
+                world.calls();
+                let graph = player.audio_graph().await.unwrap();
+                assert!(desktop_audio(&graph), "{what}");
+                let opened = |calls: &[&str]| calls.contains(&monitor);
+                if opened(expected) {
+                    // it starts beside the first whole dump
+                    let graph = player.graph.borrow().clone().unwrap();
+                    until("the new graph", || graph.ready.get()).await;
+                }
+                let mut calls = world.calls();
+                calls.sort_by_key(|call| call == "pw-dump");
+                assert_eq!(calls, expected, "{what}");
+            }
+            world.write("graph", "{}");
+            player.close_graph();
+            assert!(!player.audio_graph().await.unwrap_err().is_refusal());
+        });
+    }
+
+    #[test]
+    fn the_app_starts_on_the_display_in_use() {
+        alone("the_app_starts_on_the_display_in_use", async |world| {
+            world.owns_session();
+            let player = &world.player;
+            let installed = std::fs::read_to_string(world.dir.join("flatpak")).unwrap();
+            world.write("flatpak", "exit 1");
+            let done = message(player.start(false, false).await);
+            assert_eq!(
+                done,
+                "Install Spotify from Discover first, then start it here."
+            );
+            world.write("flatpak", &installed);
+
+            let steams = &["DISPLAY=:9", "XAUTHORITY=/steams"][..];
+            for (comm, session, expected) in [
+                ("sh", "", &[][..]),
+                ("sh", "XAUTHORITY=/x", &[]),
+                ("sh", "DISPLAY=\nOTHER=x", &[]),
+                ("sh", "DISPLAY=:1", &["DISPLAY=:1"]),
+                ("sh", "DISPLAY=:1\nDISPLAY=:2", &["DISPLAY=:2"]),
+                ("sh", "WAYLAND_DISPLAY=w", &["WAYLAND_DISPLAY=w"]),
+                (
+                    "sh",
+                    "DISPLAY=:1\nOTHER=x\nWAYLAND_DISPLAY=w\nXAUTHORITY=/x",
+                    &["DISPLAY=:1", "WAYLAND_DISPLAY=w", "XAUTHORITY=/x"],
+                ),
+                ("steam", "DISPLAY=:1", steams),
+            ] {
+                world.is_called(comm);
+                world.write("display", session);
+                world.write("ran", "");
+                let done = soon(player.start(false, false)).await;
+                player.stop(false, false).await.unwrap();
+                let ran = std::fs::read_to_string(world.dir.join("ran")).unwrap();
+                let names = ["DISPLAY=", "WAYLAND_DISPLAY=", "XAUTHORITY=", "OTHER="];
+                let mut display: Vec<&str> = ran
+                    .lines()
+                    .filter(|line| names.iter().any(|name| line.starts_with(name)))
+                    .collect();
+                display.sort();
+                assert_eq!(display, expected, "{comm} {session:?}");
+                let refusal =
+                    "No desktop display is available. Start Steam before opening Spotify.";
+                let refusal = if expected.is_empty() { refusal } else { "" };
+                assert_eq!(message(done), refusal, "{comm} {session:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_running_app_is_watched_until_the_unload() {
+        alone("a_running_app_is_watched_until_the_unload", async |world| {
+            world.owns_session();
+            world.opens_app();
+            let player = world.known(0.0);
+            soon(player.start(false, false)).await.unwrap();
+            assert!(player.local_active());
+            world.tells("Paused");
+            until("a pause", || !player.props.borrow().playing()).await;
+            let graph = player.graph.borrow().clone().unwrap();
+            assert!(graph.alive.get());
+            player.abandon();
+            assert!(player.monitor.borrow().is_none() && !graph.alive.get());
+            let calls = world.calls().join("\n");
+            assert!(!calls.contains("flatpak run") && !calls.contains("flatpak kill"));
+        });
+    }
+
+    #[test]
+    fn a_watch_shows_refusals_and_hides_faults() {
+        alone("a_watch_shows_refusals_and_hides_faults", async |world| {
+            world.owns_session();
+            world.opens_app();
+            world.write("monitor", "exit 1");
+            let graph = std::fs::read_to_string(world.dir.join("graph")).unwrap();
+            for (what, graph, name, expected) in [
+                ("no list of streams", "{}", ":1.2", None),
+                ("another program", &*graph, ":1.3", Some(FOREIGN)),
+            ] {
+                world.write("graph", graph);
+                world.answers("GetNameOwner", json!(name));
+                let player = world.known(6.0);
+                *player.error.borrow_mut() = Some("old".into());
+                let watch = tokio::task::spawn_local(player.clone().watch());
+                until(what, || player.owner.borrow().is_none()).await;
+                assert_eq!(player.error.borrow().as_deref(), expected, "{what}");
+                watch.abort();
+            }
+        });
+    }
+
+    #[test]
+    fn a_start_or_stop_goes_on_without_mpris_but_not_after_a_fault() {
+        let name = "a_start_or_stop_goes_on_without_mpris_but_not_after_a_fault";
+        alone(name, async |world| {
+            world.owns_session();
+            world.opens_app();
+            world.write("monitor", "exit 1");
+            let kills = || world.calls().iter().any(|c| c == "flatpak kill 0");
+            for (persist, close, killed) in [
+                (false, false, false),
+                (true, false, true),
+                (false, true, true),
+            ] {
+                soon(world.known(0.0).stop(persist, close)).await.unwrap();
+                assert_eq!(kills(), killed, "{persist} {close}");
+            }
+
+            let graph = std::fs::read_to_string(world.dir.join("graph")).unwrap();
+            world.write("graph", "{}");
+            assert!(soon(world.known(0.0).start(false, false)).await.is_err());
+            assert!(world.player.monitor.borrow().is_none());
+            assert!(soon(world.known(0.0).stop(false, true)).await.is_err());
+            assert!(!kills());
+
+            world.write("graph", &graph);
+            world.remove("GetAll"); // the sign-in window
+            soon(world.known(0.0).start(false, false)).await.unwrap();
+            assert!(world.player.monitor.borrow().is_some());
+            soon(world.known(0.0).stop(false, true)).await.unwrap();
+            assert!(kills());
+        });
+    }
+
+    #[test]
+    fn an_app_that_does_not_sign_in_is_given_up_after_eight_seconds() {
+        let name = "an_app_that_does_not_sign_in_is_given_up_after_eight_seconds";
+        alone(name, async |world| {
+            world.remove("GetNameOwner");
+            let began = std::time::Instant::now();
+            let done = soon(world.player.activate_local(&|| true)).await;
+            assert_eq!(code(&done.unwrap_err()), "local_unavailable");
+            assert!(began.elapsed() > Duration::from_secs(7));
+        });
+    }
+
+    #[test]
+    fn each_command_calls_its_own_method_once() {
+        alone("each_command_calls_its_own_method_once", async |world| {
+            for method in ["Pause", "Play", "Next", "Previous", "Set", "SetPosition"] {
+                world.write(method, "");
+            }
+            let set = |what: &str| format!("{PROPERTIES} Set ssv {INTERFACE} {what}");
+            let call = |what: &str| format!(":1.2 {OBJECT} {INTERFACE} {what}");
+            let good = "/com/spotify/track/a_B9";
+            let seek = Control::Seek(1500.5);
+            let run = async |control: &Control, track: &str| {
+                let player = world.known(0.0);
+                let props = json!({"CanControl": true, "Metadata": {"mpris:trackid": track}});
+                *player.props.borrow_mut() = mpris(props);
+                world.calls();
+                let done = soon(player.local_command(control)).await;
+                let writes = world
+                    .calls()
+                    .into_iter()
+                    .filter(|c| c.starts_with(":1.2 ") && !c.contains(" GetAll "));
+                let done = done.as_ref().map_err(code).err().unwrap_or("").to_owned();
+                (done, writes.collect::<Vec<_>>())
+            };
+            for (control, expected) in [
+                (Control::Pause, call("Pause")),
+                (Control::Resume, call("Play")),
+                (Control::Next, call("Next")),
+                (Control::Previous, call("Previous")),
+                (Control::Volume(0.0), set("Volume d 0.0")),
+                (Control::Volume(50.0), set("Volume d 0.5")),
+                (Control::Volume(100.0), set("Volume d 1.0")),
+                (Control::Shuffle(true), set("Shuffle b true")),
+                (Control::Repeat(Repeat::Off), set("LoopStatus s None")),
+                (Control::Repeat(Repeat::Track), set("LoopStatus s Track")),
+                (
+                    Control::Repeat(Repeat::Context),
+                    set("LoopStatus s Playlist"),
+                ),
+                (
+                    seek.clone(),
+                    call(&format!("SetPosition ox {good} 1500500")),
+                ),
+            ] {
+                assert_eq!(run(&control, good).await, (String::new(), vec![expected]));
+            }
+
+            let refused = ("local_unavailable".to_owned(), vec![]);
+            for control in [
+                Control::Volume(-1.0),
+                Control::Volume(100.5),
+                Control::Volume(f64::NAN),
+                Control::Seek(-1.0),
+                Control::Seek(f64::from(i32::MAX) + 1.0),
+                Control::Save("spotify:track:0123456789abcdefABCDEF".into()),
+            ] {
+                assert_eq!(run(&control, good).await, refused);
+            }
+            for track in ["", "/", "com/a", "/a-b", "/a b"] {
+                assert_eq!(run(&seek, track).await, refused, "{track:?}");
+            }
+
+            world.remove("Pause");
+            let uncertain = ("local_uncertain".to_owned(), vec![call("Pause")]);
+            assert_eq!(run(&Control::Pause, good).await, uncertain);
+            world.answers("GetNameOwner", json!(":1.3"));
+            assert_eq!(run(&Control::Next, good).await, refused);
+        });
     }
 }
