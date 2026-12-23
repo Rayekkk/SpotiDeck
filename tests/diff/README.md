@@ -80,8 +80,10 @@ child gets SIGTERM from the kernel). Not in a case (it needs the real app or dep
 recovery after a stuck login, a sleep timer that runs out, the 30 s reassertion of other apps' volume, the updater
 (shared `dk::update`, compared in DeckyLS's cases). These are tested on the device or covered by the unit tests.
 
-Known differences from 2.1.0; only those of the volume (`music_volume`, the balance chosen while music plays) show in
-the cases (`soloist`, `local`, `app`, `switch`):
+Known differences from 2.1.0. The cases show those of refused calls (`rpc`, `local`), of the volume (`soloist`, `local`,
+`app`, `switch`, `suspend`), of fields left out (`account`), of damaged and edited files (`damaged`, `settings`) and of
+the refresh (`tokens`, `disk`, `later`). In `suspend` only the Rust backend stands still (`frozen 0` for 2.1.0, which
+runs inside `side.py`), so the first answer after it differs too:
 
 - JSON nested deeper than 128 levels, from Spotify, Soloist, PipeWire or the session bus, is refused as invalid data;
   2.1.0 read it. Integers beyond 64 bits in it are read as floats (every number SpotiDeck reads is range-checked far
