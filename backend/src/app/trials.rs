@@ -93,7 +93,7 @@ impl World {
         }
         let answer = call!(
             pin playlist timer preferences command audio connect cancel_connect paste_start paste_cancel
-            disconnect player search library
+            disconnect player search library tracks
         );
         let ended = async {
             let state = || self.service.state();
@@ -237,7 +237,7 @@ fn changes() -> Vec<Change> {
         Change {
             answers: vec![list(), me(), (201, json!({"snapshot_id": "v2"}))],
             refused: spotify,
-            disk_full: Some(UNEXPECTED), // whose account this is; nothing was sent yet
+            disk_full: Some(NOT_SAVED), // whose account this is; nothing was sent yet
             ..change("playlist", json!(["add", {"id": LIST, "uris": [SONG]}]))
         },
         change("timer", json!([5])),
@@ -310,7 +310,7 @@ fn changes() -> Vec<Change> {
         change("player", json!(["stop", null])),
         change("player", json!(["start", null])), // refused always: there is none here
         change("paste_start", json!([])),         // refused always without a private network
-        // two that read, and save something on the way
+        // three that read, and save something on the way
         Change {
             answers: vec![(
                 200,
@@ -328,8 +328,17 @@ fn changes() -> Vec<Change> {
                 me(),
             ],
             refused: spotify,
-            disk_full: Some(UNEXPECTED),
+            disk_full: Some(NOT_SAVED),
             ..change("library", json!(["playlists", 0]))
+        },
+        Change {
+            answers: vec![
+                list(),
+                me(),
+                (200, json!({"items": [], "next": null, "total": 0})),
+            ],
+            disk_full: Some(NOT_SAVED),
+            ..change("tracks", json!(["playlist", LIST, 0]))
         },
     ]
 }

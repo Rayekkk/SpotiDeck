@@ -30,7 +30,7 @@ use crate::router::{Engine, Player};
 use crate::sp::{code, mono, now_ms, retry_after, sp, spe};
 use crate::spotify::{Connection, Spotify};
 use crate::state::{ChosenDevice, LocalPlayer, Page, Profile, State, Volumes};
-use crate::store::not_saved;
+use crate::store::{DISK, not_saved};
 
 const DEVICE_SELECTION_TIMEOUT: f64 = 20.0;
 const DEVICE_SELECTION_POLL: f64 = 0.75;
@@ -1088,11 +1088,12 @@ impl Service {
             && saved.as_deref() != Some(id)
         {
             if saved.is_some() {
-                self.clear_personal_data().await?;
+                self.clear_personal_data().await.map_err(not_saved)?;
             }
             self.spotify
                 .store
-                .update(&[("catalog_account_id", json!(id))])?;
+                .update(&[("catalog_account_id", json!(id))])
+                .map_err(not_saved)?;
         }
         let name = account.display_name.text().unwrap_or("Spotify listener");
         Ok(Profile {
@@ -1208,7 +1209,7 @@ impl Service {
         // longer pause.
         let least = match code(&error) {
             "rate_limit" => 1.0,
-            "auth" | "restricted" | "tls" | "setup" | "not_found" => 15.0,
+            "auth" | "restricted" | "tls" | "setup" | "not_found" | DISK => 15.0,
             _ => 3.0,
         };
         let until = mono() + (retry_after(&error) as f64).max(least);

@@ -21,7 +21,7 @@ use crate::media::{
 use crate::service::{ONLY, PROFILE_SECONDS, Service};
 use crate::sp::{code, mono, now_ms, retry_after, sp, sp_retry, spe, wall};
 use crate::state::{self, ChangedPlaylist, Listed, SleepTimer};
-use crate::store::not_saved;
+use crate::store::{DISK, not_saved};
 
 /// Playlist items: episodes are left out unless asked for.
 const ITEM_TYPES: (&str, &str) = ("additional_types", "track,episode");
@@ -663,7 +663,9 @@ impl Service {
             params.push((ITEM_TYPES.0, ITEM_TYPES.1.into()));
             let info = match self.playlist_info(&id, false).await {
                 Ok(info) => Some(info),
-                Err(e) if !e.is_refusal() || code(&e) == "pending" => return Err(e),
+                Err(e) if !e.is_refusal() || ["pending", DISK].contains(&code(&e)) => {
+                    return Err(e);
+                }
                 Err(e) if self.denied(&e) => return Ok(hidden(shown)),
                 Err(_) => None,
             };

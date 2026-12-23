@@ -9,8 +9,8 @@
 ### 🔧 Changed
 
 - **Search:** recent searches that differ only in special letters, such as `straße` and `STRASSE`, count as two.
-- **Panel:** on a full disk, pinning, changing the balance mode, clearing the search history, saving the player key and
-  signing out say to check free space instead of showing an unexpected error.
+- **Panel:** on a full disk, pinning, changing the balance mode, clearing the search history, saving the player key,
+  signing out and opening or changing playlists after a new account say to check free space, not an unexpected error.
 - **Panel:** an unexpected error says `Unexpected error. Details are in the Decky log.`, without Python's name for it.
 
 ### 🐛 Fixed
