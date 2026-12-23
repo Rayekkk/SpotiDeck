@@ -37,6 +37,36 @@ describe('Sign out', () => {
   });
 });
 
+describe('Other audio without an account', () => {
+  const signedOut = (change: Partial<Snapshot['audio']>) => withState(state => {
+    state.connected = false;
+    state.playback = null;
+    Object.assign(state.audio, change);
+  });
+
+  it('can be made louder while it is lowered, and the slider stays until the page closes', async () => {
+    vi.useFakeTimers();
+    const client = await signedOut({ otherVolume: 30 });
+    const state = await client.snapshot();
+    client.audio = vi.fn(async (_action, value) => ({ ...state, audio: { ...state.audio, otherVolume: Number(value) } }));
+    render(<App client={client}/>);
+    await act(async () => {});
+    fireEvent.change(screen.getByRole('slider', { name: 'Other audio' }), { target: { value: '100' } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(350); });
+    expect(client.audio).toHaveBeenCalledExactlyOnceWith('other', 100);
+    expect((screen.getByRole('slider', { name: 'Other audio' }) as HTMLInputElement).value).toBe('100');
+  });
+
+  it('is not shown when there is nothing to undo', async () => {
+    for (const change of [{ otherVolume: 100 }, { otherVolume: 30, supported: false }, { otherVolume: 30, mode: 'balance' as const }]) {
+      render(<App client={await signedOut(change)}/>);
+      await screen.findByRole('button', { name: 'Connect Spotify' });
+      expect(screen.queryByRole('slider')).toBeNull();
+      cleanup();
+    }
+  });
+});
+
 describe('The player on this handheld, on the main page', () => {
   const stopped = 'The local player stopped. Check your key and update the player in Settings.';
   const late = 'The local player is still connecting. Start it again in Settings to retry.';

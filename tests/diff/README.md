@@ -124,6 +124,7 @@ the cases (`soloist`, `local`, `app`, `switch`):
   waited for Spotify's answer first, which never came without a network or an account.
 - The last volume of Soloist on this handheld is kept (`music_volume` in the account file) and is its
   `--initial-volume` in Separate; 2.1.0 always started it at 50.
+- A sign-out gives the other apps their volume back in Separate too; 2.1.0 left them lowered.
 - A start stops waiting for the player when it ended for good; 2.1.0 waited two minutes and then said that it was still
   connecting.
 - The phone page also ends at the time the panel counts down to; 2.1.0 did not count a sleep of the handheld.

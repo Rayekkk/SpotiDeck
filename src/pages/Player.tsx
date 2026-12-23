@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
+import { useEffect, useState } from 'react';
 import { Action, Group } from '../platform';
 import { Icon } from '../icons';
 import { Cover, MenuRow } from '../components/media';
@@ -79,6 +80,17 @@ export function Player({ playback, playbackPending, visible, canControl, command
       {balance && playsHere && audio.supported && !volumeSupported &&<p className="sp-audio-message">{player.balanceNeedsVolume}</p>}
     </div>
   </section>;
+}
+
+/** Without an account there is no player page: other apps left quiet can still be made louder. */
+export function QuietApps({ audio, adjustAudio }: { audio: AudioState; adjustAudio(action: 'other', value: number): Promise<void> }) {
+  const quiet = audio.supported && audio.mode === 'separate' && audio.otherVolume < 100;
+  // Once shown it stays, so it does not leave the focus behind at 100%.
+  const [shown, setShown] = useState(quiet);
+  useEffect(() => { if (quiet) setShown(true); }, [quiet]);
+  return shown || quiet ? <div className="sp-volume">
+    <DeferredRange value={audio.otherVolume} max={100} step={5} label={player.other} change={value => adjustAudio('other', value)}/>
+  </div> : null;
 }
 
 export function PlaybackOptions({ playback, canControl, command, client, run, busy }: {

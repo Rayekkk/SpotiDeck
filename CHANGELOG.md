@@ -12,6 +12,10 @@
 - The Soloist player starts at the volume it had last on this handheld instead of always 50%.
 - The main page says why the player on this handheld stopped and how to pair it, and stops waiting when it has ended.
 
+**Volume**
+- **Sign out** brings other apps back to full volume in **Separate** too. While no account is connected, **Other audio**
+  stays on the main page as long as it is below 100%.
+
 **Panel**
 - **Sign out** says what else it removes before you confirm, and has a **Cancel** button.
 - On a full disk, pinning, changing the balance mode, clearing the search history, saving the player key, signing in

@@ -593,10 +593,11 @@ impl Service {
         Ok(())
     }
 
-    /// The handheld stopped playing: the other apps get full volume now, not after the next Spotify read.
-    async fn release_here(&self) {
+    /// The handheld stopped playing: the other apps get full volume now, not after the next Spotify read. A volume of
+    /// their own (Separate) stays, but not when `signed_out`: the panel shows no player then.
+    async fn release_here(&self, signed_out: bool) {
         let _audio = self.audio_lock.lock().await;
-        if self.audio_status().mode != Mode::Balance {
+        if !signed_out && self.audio_status().mode != Mode::Balance {
             return;
         }
         if let Err(e) = self.release_balance().await {
@@ -1451,9 +1452,9 @@ impl Service {
         self.clear_personal_data().await.map_err(not_saved)?;
         self.spotify.disconnect().await.map_err(not_saved)?;
         self.invalidate();
-        self.player.forget_session().await?;
-        self.release_here().await;
-        Ok(())
+        let forgotten = self.player.forget_session().await;
+        self.release_here(true).await;
+        forgotten
     }
 
     /// Switch the local player; everything bound to the previous receiver is dropped.
@@ -1486,7 +1487,7 @@ impl Service {
         self.cancel_device_selection().await;
         self.cancel_auto_select().await;
         self.player.stop(true).await?;
-        self.release_here().await;
+        self.release_here(false).await;
         Ok(())
     }
 
@@ -2007,11 +2008,18 @@ mod tests {
 
     #[test]
     fn signing_out_forgets_the_account_and_keeps_the_settings() {
+        for mode in [Mode::Balance, Mode::Separate] {
+            signing_out(mode);
+        }
+    }
+
+    fn signing_out(mode: Mode) {
         let dir = crate::testing::Scratch::new();
         let (service, _, pipewire) = balancing(&dir);
         let store = service.spotify.store.clone();
         store
             .update(&[
+                ("audio_mode", json!(mode)),
                 ("audio_balance", json!(80)),
                 ("soloist_key", json!("key")),
                 ("search_history", json!(["jazz"])),
@@ -2020,9 +2028,14 @@ mod tests {
         crate::testing::block_local(async {
             let mixer = service.mixer.clone().unwrap();
             mixer.set_volume(40).await.unwrap();
-            assert_eq!(pipewire.gain(10), 0.4);
+            service.player_action(PlayerAction::Stop).await.unwrap();
+            let stopped = if mode == Mode::Separate { 0.4 } else { 1.0 };
+            assert_eq!(pipewire.gain(10), stopped);
+            mixer.set_volume(40).await.unwrap();
             service.disconnect().await.unwrap();
         });
+        assert_eq!(store.get("audio_mode"), json!(mode));
+        assert_eq!(store.get("audio_other_volume"), json!(100));
         for key in ["access_token", "refresh_token", "soloist_key"] {
             assert_eq!(store.get(key), Value::Null, "{key}");
         }

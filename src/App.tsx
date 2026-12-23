@@ -18,6 +18,7 @@ import { Devices } from './pages/Devices';
 import { AddToPlaylist, CreatePlaylist, ItemActions } from './pages/ItemActions';
 import { Collection, Library, LibraryMenu, Queue } from './pages/Library';
 import { Home, More, localPlayerNote } from './pages/Home';
+import { QuietApps } from './pages/Player';
 import { Search } from './pages/Search';
 import { Settings } from './pages/Settings';
 import { Timer } from './pages/Timer';
@@ -140,6 +141,7 @@ export function App({ client, updates, visible = true }: { client: Client; updat
           : !snapshot.connected ? <Empty icon="spotify" title={home.connect}>
             <p>{home.connectIntro}</p>
             <Action label={home.connect} className="sp-primary" preferredFocus onClick={() => navigate('settings', home.connect)}>{home.connect}</Action>
+            <QuietApps audio={snapshot.audio} adjustAudio={adjustAudio}/>
           </Empty>
             : page(snapshot)}
         {snapshot.needsReauthorization && !setup && <div className="sp-message" role="status">
