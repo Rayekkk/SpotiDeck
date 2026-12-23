@@ -253,7 +253,7 @@ Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n
         }
     }
 
-    /// `writer.close()` without awaiting.
+    /// Closes the connection without waiting for it.
     pub fn close_now(&self) {
         self.closed.set(true);
         self.closing.notify_waiters();
@@ -447,7 +447,7 @@ impl SoloistClient {
         *self.task.borrow_mut() = Some(tokio::task::spawn_local(async move { this.run().await }));
     }
 
-    /// The connection task is running (`task and not task.done()`), or None without one.
+    /// The connection task is running, or None without one.
     pub fn task_running(&self) -> Option<bool> {
         self.task.borrow().as_ref().map(|t| !t.is_finished())
     }
@@ -810,7 +810,7 @@ impl SoloistClient {
         Ok(Stop::Retry)
     }
 
-    /// The `finally` of a connection: nothing of it stays.
+    /// After a connection ended: nothing of it stays.
     fn disconnected(&self) {
         self.connected.set(false);
         self.logged_in.set(false);

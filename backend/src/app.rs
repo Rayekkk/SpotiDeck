@@ -19,7 +19,6 @@ use crate::audio::AudioMixer;
 use crate::calls::{
     Audio, Control, Named, PinChange, PlayerAction, PlaylistChange, Preference, Section, Start,
 };
-use crate::env_path;
 use crate::media::Kind;
 use crate::router::Player;
 use crate::service::Service;
@@ -104,8 +103,7 @@ impl Spotideck {
         config.flags = Some(vec![]);
         let updates = Rc::new(Updates::new(config));
         *self.updates.borrow_mut() = Some(updates);
-        let runtime =
-            env_path("DECKY_PLUGIN_RUNTIME_DIR").unwrap_or_else(|| self.settings.join("runtime"));
+        let runtime = dk::plugin::runtime_dir().unwrap_or_else(|| self.settings.join("runtime"));
         let store = Store::new(&self.settings)?;
         match store.status {
             dk::fs::Status::Recovered => {
@@ -225,7 +223,7 @@ impl Spotideck {
         done(&service)
     }
 
-    /// The second argument is the panel's, without a use so far.
+    /// The second argument, which 2.1.0 also took, has no use.
     pub async fn preferences(
         self: Rc<Self>,
         (action, _): (Preference, Value),

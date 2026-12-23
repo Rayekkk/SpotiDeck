@@ -954,8 +954,7 @@ impl Service {
     }
 
     async fn select_device(self: &Rc<Self>, id: &str) -> Result<(), Error> {
-        let allowed = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
-        if id != self.local_device() && !crate::sp::full_match(id, 1, 128, allowed) {
+        if id != self.local_device() && !crate::flatpak::valid_connect_id(id) {
             return Err(spe("Invalid playback device."));
         }
         let devices = self.devices().await?;

@@ -37,12 +37,6 @@ use serde_json::{Value, json};
 
 use crate::app::Spotideck;
 
-fn env_path(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-}
-
 fn plugin(app: Rc<Spotideck>) -> Plugin {
     let (state, start, unload) = (app.clone(), app.clone(), app.clone());
     // private: errors may hold tokens, OAuth callbacks or keys, so only their name is logged
@@ -182,9 +176,7 @@ fn plugin(app: Rc<Spotideck>) -> Plugin {
 
 fn main() {
     let plugin_dir = dk::plugin::plugin_dir().unwrap_or_default();
-    let home = env_path("DECKY_USER_HOME")
-        .or_else(|| env_path("HOME"))
-        .unwrap_or_else(|| PathBuf::from("/"));
+    let home = dk::user_home().unwrap_or_else(|_| PathBuf::from("/"));
     let settings = dk::plugin::settings_dir().unwrap_or_default();
     let app = Spotideck::new(plugin_dir, home, settings);
     plugin(app).run()

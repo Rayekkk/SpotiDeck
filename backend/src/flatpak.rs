@@ -359,7 +359,7 @@ pub struct FlatpakPlayer {
     closed: Cell<bool>,
 }
 
-fn valid_connect_id(id: &str) -> bool {
+pub fn valid_connect_id(id: &str) -> bool {
     let allowed = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
     crate::sp::full_match(id, 1, 128, allowed)
 }

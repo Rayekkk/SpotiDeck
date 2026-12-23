@@ -74,25 +74,8 @@ pub fn build_date(text: &str) -> Option<i64> {
                 value(i + 5, i + 7)?,
                 value(i + 8, i + 10)?,
             );
-            let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
-            let days = [
-                31,
-                if leap { 29 } else { 28 },
-                31,
-                30,
-                31,
-                30,
-                31,
-                31,
-                30,
-                31,
-                30,
-                31,
-            ];
-            if !(1..=12).contains(&m) || d < 1 || d > days[(m - 1) as usize] {
-                return None;
-            }
-            return Some(dk::time::days(y, m, d));
+            let day = dk::time::days(y, m, d);
+            return (dk::time::civil(day) == (y, m, d)).then_some(day); // None for a day no month has
         }
     }
     for i in 0..b.len() {
@@ -129,7 +112,7 @@ fn download_error(e: &NetError) -> Error {
     if e.kind == dk::net::TOO_LARGE {
         return sp("The player download exceeded the size limit.", "player");
     }
-    if e.message.starts_with("the file could not be saved") {
+    if e.message.starts_with(dk::net::NOT_SAVED) {
         return not_saved();
     }
     if dk::net::is_certificate_error(e) {
@@ -374,10 +357,7 @@ impl Soloist {
     }
 
     fn key(&self) -> Option<String> {
-        let key = self.store.get("soloist_key");
-        key.as_str()
-            .filter(|key| !key.is_empty())
-            .map(str::to_owned)
+        self.store.text("soloist_key")
     }
 
     pub fn local_active(&self) -> bool {
@@ -1549,7 +1529,7 @@ pub(crate) mod tests {
         };
         let size = failed("TooLarge", "the answer is too large", false);
         assert_eq!(size, "The player download exceeded the size limit.");
-        let disk = failed("NetError", "the file could not be saved", false);
+        let disk = failed("NetError", dk::net::NOT_SAVED, false);
         assert_eq!(disk, not_saved().message());
         let certificate = failed("NetError", "could not connect", true);
         assert!(certificate.contains("date and system certificates"));
