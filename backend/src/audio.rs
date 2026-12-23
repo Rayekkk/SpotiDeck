@@ -1029,11 +1029,18 @@ impl AudioMixer {
         }
     }
 
+    /// Streams are lowered, or the panel shows an error: only another look at PipeWire tells that it has passed.
+    fn to_watch(&self) -> bool {
+        self.volume.get() < 100
+            || !self.records.borrow().is_empty()
+            || self.error.borrow().is_some()
+    }
+
     fn ensure_monitor(self: &Rc<Self>) {
         if self.started.get()
             && !self.closed.get()
             && self.supported
-            && (self.volume.get() < 100 || !self.records.borrow().is_empty())
+            && self.to_watch()
             && self
                 .monitor
                 .borrow()
@@ -1144,7 +1151,7 @@ impl AudioMixer {
     async fn watch_loop(&self) {
         let mut reassert_at = mono() + REASSERT_SECONDS;
         let mut seen = None;
-        while !self.closed.get() && (self.volume.get() < 100 || !self.records.borrow().is_empty()) {
+        while !self.closed.get() && self.to_watch() {
             let graph = self.open_graph();
             *self.graph.borrow_mut() = graph.clone();
             match &graph {
@@ -2730,6 +2737,30 @@ pub(crate) mod tests {
             assert_eq!(*mixer.error.borrow(), None);
             mixer.close().await;
         });
+    }
+
+    #[test]
+    fn at_full_volume_an_error_goes_away_once_pipewire_answers() {
+        for lowered in [false, true] {
+            let dir = crate::testing::Scratch::new();
+            let (mixer, pipewire) = over(store(&dir), two_games());
+            crate::testing::block_local(async {
+                tokio::time::pause();
+                let mut objects = pipewire.objects.take();
+                mixer.start().await.unwrap();
+                if lowered {
+                    mixer.set_volume(50).await.unwrap_err();
+                }
+                pass(20.0).await;
+                assert!(mixer.error.borrow().is_some());
+
+                pipewire.objects.borrow_mut().append(&mut objects);
+                pass(20.0).await;
+                assert_eq!(*mixer.error.borrow(), None);
+                assert!(!watching(&mixer));
+                assert_eq!(pipewire.writes.get(), 0);
+            });
+        }
     }
 
     #[test]
