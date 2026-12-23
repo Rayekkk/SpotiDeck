@@ -9,7 +9,13 @@ import { failureText } from '../state/snapshot';
 import type { Run } from '../state/snapshot';
 import { usePage } from '../state/usePage';
 import { actions, common, media } from '../texts';
-import type { Client, Media, Snapshot } from '../types';
+import type { Client, Media, MediaKind, Snapshot } from '../types';
+
+/** The lists an item enters or leaves when it is saved. The others keep the pages already loaded. */
+const savedLists: Record<MediaKind, string[]> = {
+  track: ['library-liked', 'collection-liked'], album: ['library-albums'], playlist: ['library-playlists'],
+  artist: ['library-artists'], show: ['library-shows'], episode: ['library-episodes'],
+};
 
 export function SaveRow({ client, item, run, busy }: { client: Client; item: Media; run: Run; busy: boolean }) {
   const [saved, setSaved] = useState<boolean | null>(null);
@@ -29,7 +35,7 @@ export function SaveRow({ client, item, run, busy }: { client: Client; item: Med
   return <>
     <MenuRow label={saved ? actions.remove(target) : actions.save(target)} icon={saved ? 'check' : 'heart'}
       value={saved === null ? actions.checking : saved ? actions.saved : common.add} disabled={busy || saved === null}
-      onClick={() => void run(() => client.command(saved ? 'unsave' : 'save', item.uri), () => { forget(); setSaved(!saved); })}/>
+      onClick={() => void run(() => client.command(saved ? 'unsave' : 'save', item.uri), () => { forget(...savedLists[item.kind]); setSaved(!saved); })}/>
     {failure && <div className="sp-message" role="alert">
       {failure}
       <Action label={actions.retrySaved} className="sp-small-link" onClick={() => setAttempt(value => value + 1)}>{actions.checkAgain}</Action>
@@ -58,7 +64,7 @@ export function ItemActions({ client, item, context, snapshot, run, busy, addPla
     </div>
     <SaveRow client={client} item={item} run={run} busy={busy}/>
     {!isPlayable(item) && <MenuRow label={pinned ? actions.unpin : actions.pin} icon="pin" value={pinned ? actions.pinned : common.add}
-      disabled={busy} onClick={() => void run(() => client.pin(pinned ? 'remove' : 'add', item), forget)}/>}
+      disabled={busy} onClick={() => void run(() => client.pin(pinned ? 'remove' : 'add', item), () => forget('library-pinned'))}/>}
     {isPlayable(item) && <>
       <MenuRow label={actions.addToQueue} icon="queue" disabled={busy} onClick={() => void run(() => client.command('queue', item.uri), done)}/>
       <MenuRow label={actions.addToPlaylist} icon="plus" disabled={busy} onClick={addPlaylist}/>

@@ -16,7 +16,7 @@ const PAGE = 'page:';
 const home = (): Entry => ({ route: 'main', focus: '', params: {}, memory: new Map() });
 
 /** The state a page keeps while a subpage covers it, and a way to drop loaded lists after a change. */
-interface Memory { values: Map<string, unknown>; forget(): void }
+interface Memory { values: Map<string, unknown>; forget(...lists: string[]): void }
 export const PageMemory = createContext<Memory>({ values: new Map(), forget() {} });
 
 /** The panel's page stack: going back shows the page as it was left and focuses the control that opened the subpage. */
@@ -35,10 +35,11 @@ export function useNavigation() {
     return [...old.slice(0, -2), focus ? { ...previous, focus } : previous];
   }));
   const reset = useStable(() => setStack([home()]));
-  // A change made on a subpage (pin, save, playlist edit) makes the lists below it load again.
-  const forget = useStable(() => {
+  // A change made on a subpage makes the lists below it load again: those named, by default all (a playlist edit).
+  const forget = useStable((...lists: string[]) => {
     for (const page of latest.current)
-      for (const key of [...page.memory.keys()]) if (key.startsWith(PAGE)) page.memory.delete(key);
+      for (const key of [...page.memory.keys()])
+        if (key.startsWith(PAGE) && (!lists.length || lists.includes(key.slice(PAGE.length)))) page.memory.delete(key);
   });
   const memory = useMemo(() => ({ values: entry.memory, forget }), [entry.memory, forget]);
   return { entry, depth: stack.length, navigate, back, reset, memory };

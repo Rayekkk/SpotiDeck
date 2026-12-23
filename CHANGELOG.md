@@ -21,6 +21,7 @@
 **Library**
 - **X** adds songs and episodes to the queue in **Your library** too.
 - A song chosen from **Up next** plays inside its playlist, so the rest of it stays next.
+- Saving or pinning an item no longer takes you back to the top of a long playlist, search or library list.
 
 **Panel**
 - **Sign out** says what else it removes before you confirm, and has a **Cancel** button.

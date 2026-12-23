@@ -113,6 +113,49 @@ describe('X in Your library', () => {
     });
 });
 
+describe('Saving and pinning from a long list', () => {
+  /** Two items a page. */
+  const paged = (all: Media[]) => vi.fn(async (_: unknown, offset: number | string = 0): Promise<Page> => {
+    const start = Number(offset);
+    return { items: structuredClone(all.slice(start, start + 2)), total: all.length, next: start + 2 < all.length ? start + 2 : null };
+  });
+
+  it('keeps the loaded pages of a playlist and loads Liked Songs again', async () => {
+    const client = previewClient();
+    client.tracks = paged(tracks.slice(0, 4));
+    const liked = paged(tracks.slice(0, 4));
+    client.library = vi.fn((kind, offset) => kind === 'liked' ? liked(kind, offset) : previewClient().library(kind, offset));
+    render(<App client={client}/>);
+    const save = async () => {
+      await press('Load more', 'Options for Low Tide', 'Save to Liked Songs');
+      await screen.findByRole('button', { name: 'Remove from Liked Songs' });
+      await press('Go back');
+    };
+    await press('Playlists', 'Open Night Drive');
+    await save();
+    expect(screen.getByRole('button', { name: 'Play Low Tide' })).toBeTruthy();
+    expect(client.tracks).toHaveBeenCalledTimes(2);
+
+    await press('Go back', 'Open Liked Songs', 'Load more', 'Options for Low Tide', 'Remove from Liked Songs');
+    await screen.findByRole('button', { name: 'Save to Liked Songs' });
+    await press('Go back');
+    await screen.findByRole('button', { name: 'Play Silver Horizon' });
+    expect(screen.queryByRole('button', { name: 'Play Low Tide' })).toBeNull();
+    expect(liked).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps the loaded playlists when one is pinned', async () => {
+    const client = previewClient();
+    client.library = paged(playlists.slice(0, 4));
+    render(<App client={client}/>);
+    await press('Playlists', 'Load more', 'Options for Golden Hour', 'Pin collection');
+    await screen.findByRole('button', { name: 'Unpin collection' });
+    await press('Go back');
+    expect(screen.getByRole('button', { name: 'Open Golden Hour' })).toBeTruthy();
+    expect(client.library).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe('Music volume', () => {
   const said = 'This device does not allow volume control from here.';
 
