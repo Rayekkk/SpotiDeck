@@ -31,6 +31,7 @@
 - An incomplete answer from Spotify when it renews your sign-in no longer signs you out, and one damaged value in the
   saved account no longer stops the library until you connect again.
 - **Paste from phone** on a full disk says to check free space, and you can send again from the same page.
+- The **Paste from phone** page stops working after five minutes also when the handheld slept meanwhile.
 
 **Library**
 - One entry Spotify sends in an unexpected form no longer keeps the whole list from opening, and an artist without a

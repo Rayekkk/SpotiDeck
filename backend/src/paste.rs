@@ -320,6 +320,7 @@ impl PhonePaste {
         let session = self.session.borrow().clone();
         let Some(session) = session.filter(|s| {
             mono() <= s.deadline
+                && crate::sp::now_ms() <= s.expires_at // the deadline's clock stops during a sleep
                 && ["HTTP/1.0", "HTTP/1.1"].contains(&protocol)
                 && hosts == [s.host.as_str()]
                 && crate::sp::compare_digest(target.as_bytes(), s.path.as_bytes())
@@ -558,7 +559,7 @@ mod tests {
             used: Cell::new(0),
             attempts: Cell::new(0),
             deadline: mono() + 60.0,
-            expires_at: 0,
+            expires_at: crate::sp::now_ms() + 60_000,
         }));
         paste
     }
@@ -643,6 +644,20 @@ mod tests {
             assert!(ask(&paste, &next).await.starts_with("HTTP/1.1 404"));
             let values = (Some("my-id".into()), Some("my-key".into()));
             assert_eq!(*saved.borrow(), [values]);
+        });
+    }
+
+    /// A sleeping handheld stops the clock of the deadline, but not the one the panel counts down with.
+    #[test]
+    fn a_page_that_expired_during_a_sleep_takes_nothing() {
+        crate::testing::block_local(async {
+            let (paste, saved) = open_page();
+            let mut session = paste.session.borrow_mut().take().unwrap();
+            Rc::get_mut(&mut session).unwrap().expires_at = crate::sp::now_ms() - 1;
+            *paste.session.borrow_mut() = Some(session);
+            let answer = ask(&paste, &sealed(0, "my-id", "my-key")).await;
+            assert!(answer.starts_with("HTTP/1.1 404"), "{answer}");
+            assert!(saved.borrow().is_empty());
         });
     }
 
@@ -814,7 +829,7 @@ mod tests {
     fn an_unload_closes_the_page_and_its_open_connections() {
         crate::testing::block_local(async {
             let (paste, _) = open_page();
-            assert_eq!(json!(paste.status()), json!({"expiresAt": 0}));
+            assert!(paste.status().is_some());
             let (mut phone, page) = crate::testing::connection().await;
             let handler = paste.clone();
             let task = tokio::task::spawn_local(async move { handler.handle(page).await });
