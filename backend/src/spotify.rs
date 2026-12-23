@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 
 use crate::media::Maybe;
 use crate::sp::{code, mono, now_ms, retry_after, sp, sp_retry, spe, urlencode, wall};
-use crate::store::Store;
+use crate::store::{Store, not_saved};
 
 pub const API: &str = "https://api.spotify.com/v1";
 const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
@@ -519,7 +519,7 @@ impl Spotify {
                     message = e.message().to_owned();
                     *self.auth_error.borrow_mut() = Some(message.clone());
                 }
-                Err(_) => {} // a bug or a store that cannot be written: the generic page
+                Err(_) => {} // a bug: the generic page
             }
         }
         let body = format!(
@@ -635,7 +635,7 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
         if self.epoch.get() != pending.epoch {
             return Err(sp("This sign-in session was cancelled.", "auth"));
         }
-        self.store.update(&[
+        let saved = self.store.update(&[
             ("client_id", json!(pending.client_id)),
             ("access_token", json!(access)),
             ("refresh_token", json!(refresh)),
@@ -645,7 +645,8 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
                 json!(tokens.scope.as_deref().unwrap_or(SCOPES)),
             ),
             ("setup_client_id", Value::Null),
-        ])?;
+        ]);
+        saved.map_err(not_saved)?;
         // Reads made with the previous account while the sign-in was open must not fill the new account's caches.
         self.epoch.set(self.epoch.get() + 1);
         *self.auth_error.borrow_mut() = None;
@@ -1340,14 +1341,15 @@ pub(crate) mod tests {
             assert!(page.starts_with("HTTP/1.1 400") && page.contains(why));
             assert_eq!(spotify.auth_error.borrow().as_deref(), Some(why));
 
-            // not Spotify's refusal: the page does not show the error, which may hold a path
+            // the browser and the panel say why, without the path in the error
             dk::fs::fault::fail_after_bytes(0, dk::fs::fault::ENOSPC);
             let page = visit(&spotify, good).await;
             dk::fs::fault::clear();
             assert!(page.starts_with("HTTP/1.1 400"), "{page}");
-            assert!(
-                page.contains("Unable to complete Spotify sign-in."),
-                "{page}"
+            assert!(page.contains(crate::store::NOT_SAVED), "{page}");
+            assert_eq!(
+                spotify.auth_error.borrow().as_deref(),
+                Some(crate::store::NOT_SAVED)
             );
             assert_eq!(on_disk(dir.path()), json!("old"));
 

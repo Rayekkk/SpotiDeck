@@ -111,9 +111,10 @@ Known differences from 2.1.0, not in the cases:
   (`1_0`).
 - An unexpected error, also a call with a wrong number of arguments, is `Unexpected error. Details are in the Decky log.`;
   2.1.0 named Python's exception class there.
-- A disk that refuses a pin, the balance mode, clearing the searches, the player key, a sign-out or the ID of another
-  account (saved by the first read of playlists or change of one) is named, with the text of the phone page: `Could not
-  save this on your handheld. Check free space and retry.`; 2.1.0 had an unexpected error.
+- A disk that refuses a pin, the balance mode, clearing the searches, the player key, a sign-in, a sign-out or the ID of
+  another account (saved by the first read of playlists or change of one) is named, with the text of the phone page:
+  `Could not save this on your handheld. Check free space and retry.`; 2.1.0 had an unexpected error, and for a sign-in
+  a page in the browser without a reason.
   An unsafe path and settings beyond their limit are still unexpected errors.
 - A small number reads `0.000032` in the account file and in what `pw-cli` gets, not `3.2e-05`: the same value.
 - Playback accepted from a command is compared with the last snapshot by value; 2.1.0 compared the same object.

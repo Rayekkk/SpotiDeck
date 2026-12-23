@@ -9,8 +9,8 @@
 ### 🔧 Changed
 
 **Panel**
-- On a full disk, pinning, changing the balance mode, clearing the search history, saving the player key, signing out
-  and opening or changing playlists after a new account say to check free space, not an unexpected error.
+- On a full disk, pinning, changing the balance mode, clearing the search history, saving the player key, signing in
+  or out and opening or changing playlists after a new account say to check free space, not an unexpected error.
 - An unexpected error says `Unexpected error. Details are in the Decky log.`, without an internal error name.
 
 **Search**
