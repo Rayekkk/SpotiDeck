@@ -130,8 +130,9 @@ runs inside `side.py`), so the first answer after it differs too:
   tells that the music moved to another device, which gives it back too.
 - The last volume Soloist had here in Separate is kept (`music_volume` in the account file) and is its
   `--initial-volume` in Separate; 2.1.0 always started it at 50.
-- The volume that Soloist brings back from its saved session at the first playback of its process is replaced at once,
-  one time, by the one it had just before, and is not shown or saved; 2.1.0 left the jump.
+- A louder volume that Soloist brings back from its saved session at the first playback of its process is replaced at
+  once, one time, by the one it had just before, and is not shown or saved, unless Soloist refuses that: then the jump is
+  shown. A quieter one stays, and is shown and saved. 2.1.0 left the jump.
 - Choosing Balance while music plays here takes the balance from the current volumes, never louder for the music; 2.1.0
   applied the saved one.
 - `selectionError` that the player is still connecting ends when it has connected, and `error` when a new key is saved;

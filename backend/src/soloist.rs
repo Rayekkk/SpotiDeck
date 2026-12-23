@@ -31,7 +31,8 @@ const RETRIES: [f64; 6] = [0.2, 0.5, 1.0, 2.0, 4.0, 8.0];
 const HEALTH_INTERVAL: f64 = 10.0;
 const HEALTH_TIMEOUT: f64 = 5.0;
 const COMMAND_TIMEOUT: f64 = 3.0;
-/// How long after its first playback starts Soloist may bring back the volume of its saved session.
+/// How long after its first playback is heard (`playing`, not `buffering`) Soloist may bring back the volume of its
+/// saved session.
 const FIRST_PLAY_WINDOW: f64 = 3.0;
 
 /// A flag that any number of tasks can wait for.
@@ -388,15 +389,15 @@ pub enum Command {
 }
 
 /// The first playback of a Soloist process: it brings back the volume of the saved session, whatever was set since the
-/// start. That one change is undone, and not shown.
+/// start. That one change is undone, and not shown, when it is louder; a quieter volume stays.
 #[derive(Clone, Copy)]
 enum FirstPlay {
     /// Nothing has played yet; the volume Soloist told while this was the active device.
     Waiting(Option<i64>),
-    /// It has just begun, at this volume.
+    /// It has just begun, at this volume; the window ends at `until`, not known while it has only been buffering.
     Begun {
         volume: i64,
-        until: f64,
+        until: Option<f64>,
     },
     /// Soloist went from `volume` to `jumped`; `volume` is being set again.
     Restoring {
@@ -628,33 +629,50 @@ impl SoloistClient {
     fn follow_first_play(&self, tells_volume: bool) {
         let mut state = self.state.borrow_mut();
         let Some(state) = state.as_mut().filter(|_| self.active.get()) else {
-            if let FirstPlay::Waiting(_) = self.first_play.get() {
+            if let FirstPlay::Waiting(_) | FirstPlay::Begun { until: None, .. } =
+                self.first_play.get()
+            {
                 self.first_play.set(FirstPlay::Waiting(None)); // the volume of another device
             }
             return;
         };
         let now = state.volume.as_ref().and_then(|v| v.as_f64());
         let now = now.map(|v| v as i64);
+        let playing = matches!(*state.status, Some(Status::Playing));
+        let begun = playing || matches!(*state.status, Some(Status::Buffering));
+        if let FirstPlay::Begun {
+            volume,
+            until: None,
+        } = self.first_play.get()
+            && !begun
+        {
+            self.first_play.set(FirstPlay::Waiting(Some(volume))); // stopped before it played
+        }
         if let FirstPlay::Waiting(known) = self.first_play.get() {
-            let begun = matches!(*state.status, Some(Status::Playing | Status::Buffering));
             self.first_play.set(match known {
                 _ if !begun => FirstPlay::Waiting(if tells_volume { now } else { known }),
                 Some(volume) => FirstPlay::Begun {
                     volume,
-                    until: mono() + FIRST_PLAY_WINDOW,
+                    until: None,
                 },
                 None => FirstPlay::Done, // it played before this connection, or on another device
             });
         }
-        if let FirstPlay::Begun { volume, until } = self.first_play.get()
-            && let Some(jumped) = now.filter(|now| *now != volume)
-        {
+        if let FirstPlay::Begun { volume, until } = self.first_play.get() {
+            let until = until.or_else(|| playing.then(|| mono() + FIRST_PLAY_WINDOW));
             let setting = matches!(*self.pending.borrow(), Some((Command::SetVolume { .. }, _)));
-            if mono() > until {
-                self.first_play.set(FirstPlay::Done);
-            } else if !setting {
-                self.first_play.set(FirstPlay::Restoring { volume, jumped });
-            }
+            self.first_play.set(match now {
+                _ if until.is_some_and(|until| mono() > until) => FirstPlay::Done,
+                Some(jumped) if jumped > volume && !setting => {
+                    FirstPlay::Restoring { volume, jumped }
+                }
+                // turned down: a later jump goes back to this one
+                Some(lower) if lower < volume && tells_volume => FirstPlay::Begun {
+                    volume: lower,
+                    until,
+                },
+                _ => FirstPlay::Begun { volume, until },
+            });
         }
         if let FirstPlay::Restoring { volume, jumped } = self.first_play.get() {
             if now == Some(jumped) {
@@ -1483,10 +1501,11 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
             server.idle.set(true);
             let client = client(&server).await;
             server.refuse.set("set_volume");
-            server.tells(&first_playback(55));
+            server.tells(&[playback_state("paused", 10)]);
+            server.tells(&first_playback(10));
             until("real volume", || shown(&client) == Some(40)).await;
             tokio::time::sleep(secs(0.05)).await;
-            assert_eq!((server.volumes(), shown(&client)), (vec![55], Some(40)));
+            assert_eq!((server.volumes(), shown(&client)), (vec![10], Some(40)));
             client.close().await;
         });
     }
@@ -1496,7 +1515,7 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
         let playing = || first_playback(10).to_vec();
         let idle = || playback_state("paused", 10);
         let device = |active: bool| json!({"type": "device_changed", "is_active": active});
-        let mut elsewhere = playback_state("paused", 90);
+        let mut elsewhere = playback_state("paused", 20);
         elsewhere["is_active"] = json!(false);
         // what Soloist told before the playback -> the volume to set again
         for (before, expected) in [
@@ -1507,7 +1526,7 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
             ),
             (vec![playback_state("paused", 40)], None), // set again only when it changes
             (vec![], None),                             // it played before this connection
-            (vec![elsewhere, device(true)], None),      // 90 is the volume of another device
+            (vec![elsewhere, device(true)], None),      // 20 is the volume of another device
             (vec![idle(), device(false), device(true)], None),
         ] {
             let client = SoloistClient::new(Box::new(|| None), Box::new(|| true));
@@ -1531,7 +1550,7 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
                 client.event(&idle());
             };
             connect();
-            client.event(&playing()[0]);
+            playing()[..4].iter().for_each(|event| client.event(event));
             let clock = crate::sp::tests::Clock;
             match case {
                 "late" => clock.pass(FIRST_PLAY_WINDOW + 0.1, FIRST_PLAY_WINDOW + 0.1),
@@ -1551,6 +1570,114 @@ Sec-WebSocket-Accept: {}\r\n\r\n",
             assert_eq!(client.volume_to_restore(), expected, "{case}");
             assert_eq!(shown(&client), expected.or(Some(40)), "{case}");
         }
+    }
+
+    #[test]
+    fn the_first_playback_never_gets_louder() {
+        let device = |active: bool| json!({"type": "device_changed", "is_active": active});
+        let (buffering, playing) = (playback_changed("buffering"), playback_changed("playing"));
+        let paused = playback_changed("paused");
+        // the volume before; then after so many seconds an event -> the volume to set again, the volume shown
+        for (case, before, steps) in [
+            (
+                "a quieter session",
+                50,
+                vec![
+                    (0.0, buffering.clone(), None, 50),
+                    (0.0, playing.clone(), None, 50),
+                    (0.0, volume_changed(20), None, 20),
+                    (0.0, playback_state("playing", 20), None, 20),
+                ],
+            ),
+            (
+                "turned down on a phone, then the jump",
+                50,
+                vec![
+                    (0.0, playing.clone(), None, 50),
+                    (2.0, volume_changed(15), None, 15),
+                    (0.5, volume_changed(40), Some(15), 15),
+                ],
+            ),
+            (
+                "a long buffering, then the jump",
+                10,
+                vec![
+                    (0.0, buffering.clone(), None, 10),
+                    (4.0, playing.clone(), None, 10),
+                    (2.0, volume_changed(40), Some(10), 10),
+                ],
+            ),
+            (
+                "the jump in a long buffering",
+                10,
+                vec![
+                    (0.0, buffering.clone(), None, 10),
+                    (60.0, volume_changed(40), Some(10), 10),
+                ],
+            ),
+            (
+                "buffering again does not start the window again",
+                10,
+                vec![
+                    (0.0, playing.clone(), None, 10),
+                    (2.0, buffering.clone(), None, 10),
+                    (2.0, playing.clone(), None, 10),
+                    (0.0, volume_changed(40), None, 40),
+                ],
+            ),
+            (
+                "paused before it played, and turned up on a phone",
+                10,
+                vec![
+                    (0.0, buffering.clone(), None, 10),
+                    (0.0, paused, None, 10),
+                    (60.0, volume_changed(30), None, 30),
+                    (0.0, buffering.clone(), None, 30),
+                    (0.0, playing, None, 30),
+                    (0.0, volume_changed(40), Some(30), 30),
+                ],
+            ),
+            (
+                "moved to another device before it played",
+                10,
+                vec![
+                    (0.0, buffering, None, 10),
+                    (0.0, device(false), None, 10),
+                    (60.0, device(true), None, 10),
+                    (0.0, volume_changed(40), None, 40),
+                ],
+            ),
+        ] {
+            let client = SoloistClient::new(Box::new(|| None), Box::new(|| true));
+            client.connected.set(true);
+            client.event(&hello(true)[0]);
+            client.event(&playback_state("paused", before));
+            let clock = crate::sp::tests::Clock;
+            for (seconds, event, again, volume) in steps {
+                clock.pass(seconds, seconds);
+                client.event(&event);
+                let now = (client.volume_to_restore(), client.volume.get());
+                assert_eq!(now, (again, Some(volume)), "{case}: {event}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_volume_confirmed_before_it_is_told_stays() {
+        let client = SoloistClient::new(Box::new(|| None), Box::new(|| true));
+        client.connected.set(true);
+        client.event(&hello(true)[0]);
+        client.event(&playback_state("paused", 10));
+        client.event(&playback_changed("playing"));
+        let ours = (Command::SetVolume { volume: 20 }, oneshot::channel().0);
+        *client.pending.borrow_mut() = Some(ours);
+        client.event(&json!({"type": "command_result", "command": "set_volume"}));
+        client.event(&json!({"type": "position_sync", "position": 1}));
+        client.event(&volume_changed(20));
+        assert_eq!(
+            (client.volume_to_restore(), shown(&client)),
+            (None, Some(20))
+        );
     }
 
     type Connected = Result<(Rc<LocalSocket>, BufReader<OwnedReadHalf>), Broken>;
