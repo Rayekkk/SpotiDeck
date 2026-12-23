@@ -871,6 +871,82 @@ mod tests {
         let after = |text: &str| cursor_value(&Start::After(text.into()), false);
         assert_eq!(after("17").unwrap(), Some("17".into()));
         assert!(after("").is_err() && after("x").is_err());
+        let id = "0123456789abcdefABCDEF";
+        let artist = |start| cursor_value(&start, true).map_err(|e| e.message().to_owned());
+        assert_eq!(artist(Start::After(id.into())), Ok(Some(id.into())));
+        assert_eq!(artist(Start::At(1)), Err("Invalid Spotify item.".into()));
+        let history = cursor_value(&Start::At(1), false).unwrap_err();
+        assert_eq!(history.message(), "Invalid history cursor.");
+    }
+
+    #[test]
+    fn what_the_flatpak_app_plays_looks_like_spotifys() {
+        let item = |uri: &str, title: Value| {
+            let cover = Maybe(Some("https://cover".to_owned()));
+            let artists = List::read(json!(["A", "B"]));
+            json!(Item::playing(
+                uri,
+                &Maybe::read(title),
+                &artists,
+                cover,
+                9.0
+            ))
+        };
+        assert_eq!(
+            item("spotify:track:abc", json!("T")),
+            json!({"id": "abc", "uri": "spotify:track:abc", "kind": "track", "title": "T", "subtitle": "A, B",
+                   "image": "https://cover", "duration": 9.0, "total": null, "explicit": false, "playable": true})
+        );
+        let episode = item("spotify:episode:abc", Value::Null);
+        assert_eq!(
+            [&episode["kind"], &episode["title"], &episode["image"]],
+            ["episode", "Spotify", "https://cover"]
+        );
+        assert_eq!(item("spotify:ad:abc", json!("Ad")), Value::Null);
+    }
+
+    #[test]
+    fn a_chosen_device_waits_for_what_plays_next() {
+        let state = json!({"item": {"type": "track", "uri": "spotify:track:a"},
+                           "device": {"id": "d", "name": "D", "is_active": true}});
+        let playing = Maybe::<PlayerState>::read(state).0.unwrap().playback();
+        assert_eq!(
+            (playing.device_id(), playing.uri()),
+            (Some("d"), Some("spotify:track:a"))
+        );
+        assert!(!playing.is_choice());
+
+        let device = playing.device.unwrap();
+        let chosen = Playback::chosen(&device);
+        assert!(chosen.is_choice() && !chosen.plays_here());
+        assert_eq!((chosen.device_id(), chosen.uri()), (Some("d"), None));
+        let waiting = Device {
+            active: false,
+            ..device
+        };
+        assert_eq!(chosen.device, Some(waiting));
+    }
+
+    #[test]
+    fn the_progress_moves_on_while_it_plays_and_ends_with_the_track() {
+        for (playing, progress, duration, passed, expected) in [
+            (true, json!(100), 1000, 50, 150.0),
+            (true, json!(100.5), 1000, 50, 150.5),
+            (false, json!(100), 1000, 50, 100.0),
+            (true, json!(100), 1000, -50, 100.0), // the clock was set back
+            (true, json!(100), 1000, 5000, 1000.0),
+            (true, json!(100), 0, 5000, 5100.0), // an unknown length
+        ] {
+            let state = json!({"item": {"type": "track", "duration_ms": duration}, "is_playing": playing,
+                               "progress_ms": progress});
+            let state = Maybe::<PlayerState>::read(state).0.unwrap().playback();
+            let now = state.progress_at(state.updated_at + passed);
+            assert_eq!(
+                now.as_f64(),
+                Some(expected),
+                "{progress} of {duration}, {passed} later"
+            );
+        }
     }
 
     #[test]
