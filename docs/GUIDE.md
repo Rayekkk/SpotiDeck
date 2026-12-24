@@ -285,7 +285,11 @@ Version 3.0.0 was also checked on the Legion Go 2 with SteamOS 3.9.10 and Decky 
 pages, search, queue, update channel and sleep timer. I listened to the player on the handheld with a game: the
 balance both ways, and the game back at full volume after **Stop player**. Not repeated with 3.0.0: signing in,
 **Paste from phone** from a real phone, pairing from scratch, a second Spotify Connect device, listening through
-Spotify (Flatpak), Legion Go S and AYANEO 3. No ARM device has been tested.
+Spotify (Flatpak), Legion Go S and AYANEO 3.
+
+On an Odin 3 (ARM) with Armada 20261224 and Decky Loader 4.0.0: installation, the panel without an account, installing the
+Soloist player, and that its ARM program starts and reports its version. Not checked there: signing in, playing music and the
+volume balance.
 
 Automated tests use simulated Spotify, player and audio backends. The backend's tests run on Linux and Windows for
 every change.
