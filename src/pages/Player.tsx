@@ -2,6 +2,7 @@
 // Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 import { useEffect, useState } from 'react';
 import { Action, Group } from '../platform';
+import { FocusTarget } from '../control-types';
 import { Icon } from '../icons';
 import { Cover, MenuRow } from '../components/media';
 import { DeferredRange } from '../components/DeferredRange';
@@ -19,10 +20,10 @@ function useProgress(playback: Playback | null, visible: boolean) {
   return playbackPosition(playback, useClock(visible && !!playback?.playing, playback));
 }
 
-export function Player({ playback, playbackPending, visible, canControl, command, audio, adjustMusic, adjustAudio, busy, onStop }: {
+export function Player({ playback, playbackPending, visible, canControl, command, audio, adjustMusic, adjustAudio, busy, onStop, stopTarget }: {
   playback: Playback | null; playbackPending: boolean; visible: boolean; canControl: boolean; command(name: string, value?: unknown): void;
   audio: AudioState; adjustMusic(name: 'seek' | 'volume', value: number): Promise<void>; adjustAudio(action: 'other' | 'balance', value: number): Promise<void>;
-  busy: boolean; onStop?(): void;
+  busy: boolean; onStop?(): void; stopTarget: string;
 }) {
   const progress = useProgress(playback, visible);
   const track = playback?.track ?? null;
@@ -61,9 +62,11 @@ export function Player({ playback, playbackPending, visible, canControl, command
         <Icon name="next" size={24}/>
       </Action>
       {/* Only this handheld's player, so it works also when Spotify does not answer. */}
-      {onStop && <Action label={settings.stopPlayer} className="sp-transport-button" onClick={onStop} disabled={busy}>
-        <Icon name="stop" size={24}/>
-      </Action>}
+      {onStop && <FocusTarget.Provider value={stopTarget}>
+        <Action label={settings.stopPlayer} className="sp-transport-button" onClick={onStop} disabled={busy}>
+          <Icon name="stop" size={24}/>
+        </Action>
+      </FocusTarget.Provider>}
     </Group>
     {track?.kind === 'episode' && <Group flow="row" className="sp-podcast-skip">
       <Action label={player.rewindLabel} className="sp-secondary" disabled={seekDisabled}

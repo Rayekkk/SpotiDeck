@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../src/App';
@@ -140,6 +140,74 @@ describe('Stop on the main page', () => {
     render(<App client={client}/>);
     const button = await start();
     expect(screen.queryByRole('button', {name: 'Stop player'})).toBeNull();
+    expect(document.activeElement).not.toBe(button);
+  });
+});
+
+describe('Focus after Start on the main page', () => {
+  const stop = () => screen.findByRole('button', {name: 'Stop player'});
+  const start = () => screen.findByRole('button', {name: 'Start player on this handheld'});
+  const search = () => screen.getByRole('button', {name: 'Search'});
+  const stopped = async (engine = 'soloist') => {
+    const client = previewClient();
+    await client.player('engine', engine);
+    await client.player('stop');
+    return client;
+  };
+  /** A client that sees the player run only when the test says so, after Start has answered (as Flatpak does). */
+  const lateRunning = async () => {
+    const client = await stopped('flatpak');
+    const {snapshot, player} = client;
+    let running = false;
+    const seen = async () => { const state = await snapshot(); return {...state, player: {...state.player, running}}; };
+    client.snapshot = seen;
+    client.player = vi.fn(async (action, value) => { await player(action, value); return seen(); });
+    const {rerender} = render(<App client={client}/>);
+    return {client, run: () => {
+      running = true;
+      rerender(<App client={client} visible={false}/>);
+      rerender(<App client={client}/>);
+    }};
+  };
+
+  it.each(['soloist', 'flatpak'])('goes to Stop for %s, also while Play has no device, and back to Start', async engine => {
+    const client = await stopped(engine);
+    const {snapshot, player} = client;
+    client.snapshot = async () => ({...await snapshot(), playback: null});
+    client.player = async (action, value) => ({...await player(action, value), playback: null});
+    render(<App client={client}/>);
+    await userEvent.click(await start());
+    expect(document.activeElement).toBe(await stop());
+    expect((screen.getByRole('button', {name: 'Play'}) as HTMLButtonElement).disabled).toBe(true);
+    await userEvent.click(await stop());
+    expect(document.activeElement).toBe(await start());
+  });
+
+  it('goes to Stop when the player is seen running only after the answer', async () => {
+    const {run} = await lateRunning();
+    await userEvent.click(await start());
+    await waitFor(() => expect((screen.getByRole('button', {name: 'Start player on this handheld'}) as HTMLButtonElement).disabled).toBe(false));
+    run();
+    const button = await stop();
+    expect(document.activeElement).toBe(button);
+  });
+
+  it('stays on a control chosen before the player was seen running', async () => {
+    const {run} = await lateRunning();
+    await userEvent.click(await start());
+    search().focus();
+    run();
+    await stop();
+    expect(document.activeElement).toBe(search());
+  });
+
+  it('takes nothing when Start failed or the player started by other means', async () => {
+    const {client, run} = await lateRunning();
+    client.player = vi.fn().mockRejectedValue(new Error('Could not start.'));
+    await userEvent.click(await start());
+    await screen.findByText('Could not start.');
+    run();
+    const button = await stop();
     expect(document.activeElement).not.toBe(button);
   });
 });

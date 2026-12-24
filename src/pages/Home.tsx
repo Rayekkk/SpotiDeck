@@ -33,15 +33,19 @@ export function Home({ snapshot, client, run, busy, visible, canControl, command
   const validUntil = player.buildValidUntil;
   // No player on this handheld yet: the way to set one up (Flatpak needs no key).
   const setUp = player.supported && !(player.installed && (player.engine === 'flatpak' || player.hasKey));
-  // Stop goes away with the player: Start takes the focus it leaves, once.
+  // Start and Stop replace each other: the one that appears takes the focus the pressed one leaves, once.
   const menu = useRef<HTMLDivElement>(null);
-  const [focusStart, setFocusStart] = useState(false);
-  useEffect(() => setFocusStart(false), [player.running]);
-  const stop = () => void run(() => client.player('stop'), () => {
-    const focused = menu.current?.ownerDocument.activeElement;
-    // Moved to another control while the player was stopping: it stays there.
-    setFocusStart(!focused || focused === focused.ownerDocument.body || focused.getAttribute('aria-label') === settings.stopPlayer);
-  });
+  const [pressed, setPressed] = useState<'start' | 'stop' | null>(null);
+  useEffect(() => setPressed(null), [player.running]);
+  const press = (action: 'start' | 'stop') => {
+    setPressed(null);
+    void run(() => client.player(action), () => setPressed(action));
+  };
+  // Read as they swap, which can be a later read than the answer (Flatpak): a focus moved elsewhere by then stays there.
+  const focused = menu.current?.ownerDocument.activeElement;
+  const left = !focused || focused === focused.ownerDocument.body
+    || focused.getAttribute('aria-label') === (pressed === 'start' ? home.startPlayer : settings.stopPlayer);
+  const swapTarget = !pressed || !left ? '' : pressed === 'start' ? settings.stopPlayer : home.startPlayer;
   return <>
     {player.engine !== 'flatpak' && player.installed && player.buildExpiring && <div className="sp-message" role="status">
       <p>{player.buildExpired || !validUntil ? home.buildExpired : home.buildExpires(formatDate(validUntil))}</p>
@@ -51,8 +55,8 @@ export function Home({ snapshot, client, run, busy, visible, canControl, command
       {player.running && <p className="sp-hint">{home.updateRestarts}</p>}
     </div>}
     {!player.running && player.installed && player.supported && player.hasKey && <>
-      <FocusTarget.Provider value={focusStart ? home.startPlayer : ''}>
-        <Action label={home.startPlayer} className="sp-primary" disabled={busy} onClick={() => void run(() => client.player('start'))}>
+      <FocusTarget.Provider value={swapTarget}>
+        <Action label={home.startPlayer} className="sp-primary" disabled={busy} onClick={() => press('start')}>
           {home.startPlayer}
         </Action>
       </FocusTarget.Provider>
@@ -60,7 +64,7 @@ export function Home({ snapshot, client, run, busy, visible, canControl, command
     </>}
     <Player playback={playback} playbackPending={!!snapshot.playbackPending || (selectingLocal && !playback?.device)} visible={visible}
       canControl={canControl} command={command} audio={snapshot.audio} adjustMusic={adjustMusic} adjustAudio={adjustAudio}
-      busy={busy} onStop={player.running ? stop : undefined}/>
+      busy={busy} onStop={player.running ? () => press('stop') : undefined} stopTarget={swapTarget}/>
     <div className="sp-menu" ref={menu}>
       <MenuRow label={home.playlists} icon="library" onClick={() => navigate('playlists', home.playlists)}
         preferredFocus={!playback?.device || playback.device.restricted}/>
