@@ -234,6 +234,9 @@ SpotiDeck installs nothing without your confirmation. It asks GitHub for a new r
 then once a day, and shows a green banner and Decky's update badge when there is one. Updating the plugin does not update Soloist: that is **Update player** (see
 [Listen on this handheld](#listen-on-this-handheld)).
 
+**Check automatically** in About turns these checks off; **Check for updates** still works. **Hide update banner**
+removes only the green banner: updates stay in About and in Decky's plugin list.
+
 **Update channel** says which versions are offered: **Stable**, the default, only full releases; **Beta** also test
 versions such as `3.1.0-pre.1` before their full release. Back on **Stable** you keep the installed version until a
 newer full release is out.
@@ -268,8 +271,8 @@ to remove everything. The Spotify (Flatpak) app is yours and stays installed.
 
 ## What was tested
 
-Consoles: Legion Go 2, Legion Go S and AYANEO 3 on SteamOS, with Decky Loader 3.3.1 and a real Spotify account.
-I tested SpotiDeck in Gaming Mode:
+Versions before 3.0.0: Legion Go 2, Legion Go S and AYANEO 3 on SteamOS, with Decky Loader 3.3.1 and a real Spotify
+account. I tested them in Gaming Mode:
 
 - sign-in in the handheld's browser and **Paste from phone** from a real phone;
 - library, search, queue, playlists you only follow and playback devices;
@@ -277,6 +280,12 @@ I tested SpotiDeck in Gaming Mode:
 - the Spotify (Flatpak) player with a signed-in account;
 - the balance during a game, by ear, also with DeckyEQ on;
 - sleep and wake, longer listening, Decky restarts and plugin updates.
+
+Version 3.0.0 was also checked on the Legion Go 2 with SteamOS 3.9.10 and Decky Loader 4.0.0: installation, the panel
+pages, search, queue, update channel and sleep timer. I listened to the player on the handheld with a game: the
+balance both ways, and the game back at full volume after **Stop player**. Not repeated with 3.0.0: signing in,
+**Paste from phone** from a real phone, pairing from scratch, a second Spotify Connect device, listening through
+Spotify (Flatpak), Legion Go S and AYANEO 3. No ARM device has been tested.
 
 Automated tests use simulated Spotify, player and audio backends. The backend's tests run on Linux and Windows for
 every change.

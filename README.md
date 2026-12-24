@@ -49,11 +49,13 @@ turned off. Your account keys stay in a private file and never reach the logs or
 |---|---|
 | **Spotify** | A **Premium** account and your own free Spotify developer app, see [Quick start](#quick-start) |
 | **Device** | A SteamOS handheld. Tested on the **Legion Go 2**, **Legion Go S** and **AYANEO 3** |
-| **System** | SteamOS in Gaming Mode, tested on 3.9.10 |
+| **System** | SteamOS in Gaming Mode, tested on 3.9.5 and 3.9.10 |
 | **Plugin loader** | The newest stable [Decky Loader](https://decky.xyz) |
 | **Music on the handheld** | Soloist, Spotify's small player (recommended), or the Spotify app from Discover |
 
-Not checked yet: other handhelds.
+Version 3.0.0 has been tested only on the Legion Go 2 with SteamOS 3.9.10 so far; the Legion Go S and AYANEO 3 were tested with earlier versions.
+
+Processors: x86_64 and ARM (aarch64). Not checked yet: any ARM device and other handhelds.
 
 ## Installation
 
