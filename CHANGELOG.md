@@ -5,6 +5,7 @@
 ### ✨ Added
 
 - **Updates:** **Update channel** in About, Stable or Beta. Beta also offers test versions before their full release.
+- **Player:** a **Stop player** button (square) next to **Next** on the main page while the player on this handheld runs.
 
 ### 🔧 Changed
 

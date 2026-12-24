@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
+import { useEffect, useRef, useState } from 'react';
 import { Action } from '../platform';
+import { FocusTarget } from '../control-types';
 import { MenuRow } from '../components/media';
 import type { Params, Route } from '../state/navigation';
 import type { Run } from '../state/snapshot';
@@ -31,6 +33,15 @@ export function Home({ snapshot, client, run, busy, visible, canControl, command
   const validUntil = player.buildValidUntil;
   // No player on this handheld yet: the way to set one up (Flatpak needs no key).
   const setUp = player.supported && !(player.installed && (player.engine === 'flatpak' || player.hasKey));
+  // Stop goes away with the player: Start takes the focus it leaves, once.
+  const menu = useRef<HTMLDivElement>(null);
+  const [focusStart, setFocusStart] = useState(false);
+  useEffect(() => setFocusStart(false), [player.running]);
+  const stop = () => void run(() => client.player('stop'), () => {
+    const focused = menu.current?.ownerDocument.activeElement;
+    // Moved to another control while the player was stopping: it stays there.
+    setFocusStart(!focused || focused === focused.ownerDocument.body || focused.getAttribute('aria-label') === settings.stopPlayer);
+  });
   return <>
     {player.engine !== 'flatpak' && player.installed && player.buildExpiring && <div className="sp-message" role="status">
       <p>{player.buildExpired || !validUntil ? home.buildExpired : home.buildExpires(formatDate(validUntil))}</p>
@@ -40,14 +51,17 @@ export function Home({ snapshot, client, run, busy, visible, canControl, command
       {player.running && <p className="sp-hint">{home.updateRestarts}</p>}
     </div>}
     {!player.running && player.installed && player.supported && player.hasKey && <>
-      <Action label={home.startPlayer} className="sp-primary" disabled={busy} onClick={() => void run(() => client.player('start'))}>
-        {home.startPlayer}
-      </Action>
+      <FocusTarget.Provider value={focusStart ? home.startPlayer : ''}>
+        <Action label={home.startPlayer} className="sp-primary" disabled={busy} onClick={() => void run(() => client.player('start'))}>
+          {home.startPlayer}
+        </Action>
+      </FocusTarget.Provider>
       <p className="sp-hint">{home.startPlayerHint}</p>
     </>}
     <Player playback={playback} playbackPending={!!snapshot.playbackPending || (selectingLocal && !playback?.device)} visible={visible}
-      canControl={canControl} command={command} audio={snapshot.audio} adjustMusic={adjustMusic} adjustAudio={adjustAudio}/>
-    <div className="sp-menu">
+      canControl={canControl} command={command} audio={snapshot.audio} adjustMusic={adjustMusic} adjustAudio={adjustAudio}
+      busy={busy} onStop={player.running ? stop : undefined}/>
+    <div className="sp-menu" ref={menu}>
       <MenuRow label={home.playlists} icon="library" onClick={() => navigate('playlists', home.playlists)}
         preferredFocus={!playback?.device || playback.device.restricted}/>
       <MenuRow label={home.search} icon="search" onClick={() => navigate('search', home.search)}/>

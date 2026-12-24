@@ -24,6 +24,7 @@ export const DropdownItem = ({ label, description, rgOptions, selectedOption, on
     <select aria-label={label} value={selectedOption} onChange={e => onChange?.(rgOptions[e.target.selectedIndex])}>
       {rgOptions.map((option: any) => <option key={option.data} value={option.data}>{option.label}</option>)}</select>
     {description && <small>{description}</small>}</label>;
+export const Navigation = { OpenQuickAccessMenu() {} };
 export const Spinner = () => <div role="progressbar" aria-label="Loading"/>;
 export const Focusable = ({ children, className }: any) => <div className={className}>{children}</div>;
 export const ConfirmModal = ({ strTitle, strDescription, strOKButtonText, strCancelButtonText, onOK, onCancel, closeModal }: any) =>

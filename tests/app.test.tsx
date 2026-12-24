@@ -45,7 +45,7 @@ describe('SpotiDeck interface', () => {
     expect(screen.queryByRole('button', { name: 'Go back' })).toBeNull();
     expect(screen.getByRole('slider', { name: 'Track position' })).toBeTruthy();
     expect(screen.getByRole('slider', { name: 'Other audio' })).toBeTruthy();
-    expect(screen.getAllByRole('button')).toHaveLength(7);
+    expect(screen.getAllByRole('button')).toHaveLength(8);
   });
 
   it('searches only on submit, then adds a result to queue with feedback', async () => {

@@ -37,7 +37,7 @@
 | **[Sleep timer](docs/GUIDE.md#sleep-timer)** | Pause the music after 1 to 240 minutes, also while the Quick Access menu is closed |
 | **[Paste from phone](docs/GUIDE.md#connect-spotify)** | Scan a QR code and paste the Client ID and player key on your phone instead of typing them on the handheld |
 
-The player on the handheld never starts by itself, and once started it keeps playing when you close the menu or start a game.
+The player on the handheld never starts by itself, and once started it keeps playing when you close the menu or start a game, until you stop it.
 
 **Safety:** **Other audio** lowers only the playback streams of other apps, never the system volume or microphones.
 App volumes are never saved at the lowered level, and every stream goes back when SpotiDeck stops, updates or is

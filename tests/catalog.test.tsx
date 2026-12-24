@@ -130,7 +130,7 @@ describe('Expanded native music library', () => {
     await screen.findByRole('button', { name: 'Unpin collection' });
     expect((await client.library('pinned')).items[0].uri).toBe(playlists[0].uri);
     for (let i = 0; i < 3; i++) await userEvent.click(screen.getByRole('button', { name: 'Go back' }));
-    expect(screen.getAllByRole('button')).toHaveLength(7);
+    expect(screen.getAllByRole('button')).toHaveLength(8);
     await library('Pinned collections');
     expect(await screen.findByRole('button', { name: 'Open Night Drive' })).toBeTruthy();
   });

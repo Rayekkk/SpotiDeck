@@ -35,8 +35,9 @@ To listen on the handheld:
    once to pair the player.
 
 From then on, **Start player on this handheld** on the main page starts the player and
-selects it, which pauses music playing on another device; choose a song when you are ready. If the
-player stops by itself, the main page says why.
+selects it, which pauses music playing on another device; choose a song when you are ready.
+While it runs, the square button after **Next** stops it. If the player stops by itself, the main
+page says why.
 
 ## Using SpotiDeck
 
@@ -48,7 +49,7 @@ account and your own free Spotify developer app are needed.
 
 | Feature | What you can do |
 |---|---|
-| [Player](#player) | Artwork, track position, previous, play/pause and next, shuffle, repeat and save to Liked Songs |
+| [Player](#player) | Artwork, track position, previous, play/pause, next and stop, shuffle, repeat and save to Liked Songs |
 | [Library and search](#library-and-search) | Playlists, Liked Songs, albums, artists, podcasts, recent and top items, up to 12 pinned collections, and search with history |
 | [Queue and playlists](#queue-and-playlists) | Add songs to the queue with **X**, create playlists, and add, remove or move items in playlists you can edit |
 | [Playback device](#playback-device) | Choose the handheld or any of your Spotify Connect devices |
@@ -145,9 +146,9 @@ lowered, other audio goes to 100%.
 
 Balance works only while the handheld is Spotify's playback device; otherwise the slider waits, and
 SpotiDeck never changes another device's volume in this mode. Pausing the music keeps the balance.
-**Stop player** brings other audio back to 100% at once. When the music moves to another device or the
-player ends by itself, that happens while SpotiDeck is open in the Quick Access menu, so open it if a
-game stays quiet.
+**Stop player**, also the square button on the main page, brings other audio back to 100% at once.
+When the music moves to another device or the player ends by itself, that happens while SpotiDeck is
+open in the Quick Access menu, so open it if a game stays quiet.
 
 ### Listen on this handheld
 
