@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### 🔧 Changed
+
+- **Memory:** the plugin takes about 25 MB less on Decky Loader 4.0.0.
+
 ## [3.0.0] - 2026-12-24
 
 ### ✨ Added
