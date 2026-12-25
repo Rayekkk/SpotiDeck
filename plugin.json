@@ -5,7 +5,7 @@
   "api_version": 1,
   "main": "main.py",
   "bin": "dist/index.js",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "publish": {
     "tags": [
       "audio",
